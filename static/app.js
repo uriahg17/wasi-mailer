@@ -102,6 +102,10 @@
       .replace(/"/g, "&quot;");
 
   const ICO = {
+    inbox: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16l2 10v5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-5L4 4z"/><path d="M2 14h6l2 3h4l2-3h6"/></svg>',
+    star: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9L12 3z"/></svg>',
+    starFilled: '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9L12 3z"/></svg>',
+    inbox: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 4h16l2 10v5a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-5L4 4z"/><path d="M2 14h6l2 3h4l2-3h6"/></svg>',
     archive: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="5" rx="1"/><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9"/><path d="M10 13h4"/></svg>',
     trash: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>',
     mail: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><polyline points="22,6 12,13 2,6"/></svg>',
@@ -124,6 +128,60 @@
     el.classList.add("show");
     clearTimeout(el._t);
     el._t = setTimeout(() => el.classList.remove("show"), 2600);
+  }
+
+  function appDialog({ title, message, input, confirmLabel = "Confirm", danger = false }) {
+    return new Promise((resolve) => {
+      const backdrop = document.createElement("div");
+      backdrop.className = "modal-backdrop open app-dialog-backdrop";
+      const inputMarkup = input
+        ? '<input class="input app-dialog-input" type="' + esc(input.type || "text") +
+          '" value="' + esc(input.value || "") + '" placeholder="' + esc(input.placeholder || "") + '">'
+        : "";
+      backdrop.innerHTML =
+        '<div class="modal-card app-dialog-card" role="dialog" aria-modal="true" aria-labelledby="app-dialog-title" aria-describedby="app-dialog-message">' +
+        '<div class="modal-head"><strong id="app-dialog-title">' + esc(title || "") + '</strong></div>' +
+        '<div class="app-dialog-body"><p id="app-dialog-message">' + esc(message || "") + '</p>' + inputMarkup + '</div>' +
+        '<div class="app-dialog-actions"><button type="button" class="pill-btn" data-dialog-cancel>Cancel</button>' +
+        '<button type="button" class="pill-btn ' + (danger ? "danger" : "primary") +
+        '" data-dialog-confirm>' + esc(confirmLabel) + "</button></div></div>";
+      document.body.append(backdrop);
+      const field = backdrop.querySelector(".app-dialog-input");
+      const cancel = backdrop.querySelector("[data-dialog-cancel]");
+      const confirm = backdrop.querySelector("[data-dialog-confirm]");
+      let settled = false;
+      const finish = (value) => {
+        if (settled) return;
+        settled = true;
+        document.removeEventListener("keydown", onKeydown, true);
+        backdrop.remove();
+        resolve(value);
+      };
+      const onKeydown = (event) => {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          finish(null);
+        } else if (event.key === "Enter" && !event.shiftKey) {
+          event.preventDefault();
+          event.stopImmediatePropagation();
+          finish(input ? field.value : true);
+        } else if (event.key === "Tab") {
+          const focusable = [field, cancel, confirm].filter(Boolean);
+          const current = focusable.indexOf(document.activeElement);
+          const next = (current + (event.shiftKey ? -1 : 1) + focusable.length) % focusable.length;
+          event.preventDefault();
+          focusable[next].focus();
+        }
+      };
+      document.addEventListener("keydown", onKeydown, true);
+      backdrop.addEventListener("click", (event) => {
+        if (event.target === backdrop) finish(null);
+      });
+      cancel.addEventListener("click", () => finish(null));
+      confirm.addEventListener("click", () => finish(input ? field.value : true));
+      (field || confirm).focus();
+    });
   }
 
   /* 1. Persistent Theme (default dark; never resets on PJAX) */
@@ -473,6 +531,62 @@
   }
 
   /* 3. Live Seamless Dark Canvas Reader */
+  function messageActionMatrix(summary, now = Math.floor(Date.now() / 1000)) {
+    const role = summary.folder_role || null;
+    const snoozed = Number(summary.snoozed_until) > now;
+    if (snoozed) return { star: true, actions: ["archive", "trash", "unsnooze", "read"] };
+    if (role === "archive") return { star: true, actions: ["inbox", "trash", "spam", "read"] };
+    if (role === "sent") return { star: true, actions: ["trash"] };
+    if (role === "drafts" || role === "scheduled") return { star: false, actions: ["trash"] };
+    if (role === "spam") return { star: false, actions: ["not_spam", "delete_forever", "read"] };
+    if (role === "trash") return { star: false, actions: ["inbox", "delete_forever", "read"] };
+    return { star: true, actions: ["archive", "trash", "spam", "snooze", "read"] };
+  }
+
+  function renderReaderMessageActions(summary) {
+    const { star, actions } = messageActionMatrix(summary);
+    const id = esc(summary.id);
+    let html = "";
+    if (star) {
+      const starred = !!summary.is_starred;
+      html += '<button type="button" class="ico-btn sm' + (starred ? " starred" : "") +
+        '" data-star-btn="' + id + '" data-starred="' + (starred ? "1" : "0") + '" title="' +
+        (starred ? "Unstar" : "Star") + '">' + (starred ? ICO.starFilled : ICO.star) + "</button>";
+    }
+    actions.forEach((action) => {
+      const title = action === "inbox"
+        ? (summary.folder_role === "trash" ? "Restore" : "Move to Inbox")
+        : ({ archive: "Archive", trash: "Delete", spam: "Report spam", snooze: "Snooze",
+          unsnooze: "Unsnooze", not_spam: "Not spam", delete_forever: "Delete forever",
+          read: summary.is_read ? "Mark unread" : "Mark read" })[action];
+      const icon = action === "archive" ? ICO.archive
+        : action === "trash" || action === "delete_forever" ? ICO.trash
+          : action === "spam" ? ICO.shield
+            : action === "inbox" || action === "not_spam" ? ICO.inbox
+              : action === "read" ? (summary.is_read ? ICO.mail : ICO.mailOpen)
+                : "◷";
+      const danger = action === "trash" || action === "delete_forever";
+      if (action === "read") {
+        html += '<button type="button" class="ico-btn sm" data-msg-action="toggle-read" data-msg-id="' +
+          id + '" data-is-read="' + (summary.is_read ? "1" : "0") + '" title="' + title + '" aria-label="' +
+          title + '">' + icon + "</button>";
+      } else {
+        html += '<button type="button" class="ico-btn sm' + (danger ? " danger" : "") +
+          '" data-msg-action="' + action + '" data-msg-id="' + id + '" title="' + title +
+          '" aria-label="' + title + '">' + icon + "</button>";
+      }
+    });
+    return html;
+  }
+
+  function messageActionAllowed(action, role, snoozedUntil) {
+    const matrix = messageActionMatrix({
+      folder_role: role || null,
+      snoozed_until: Number(snoozedUntil) || null,
+    });
+    return action === "star" ? matrix.star : matrix.actions.includes(action);
+  }
+
   async function loadMessageIntoReader(id, allowImages) {
     const reader = document.getElementById("live-reader");
     if (!reader) return false;
@@ -517,9 +631,7 @@
       let html = '<div class="reader-toolbar">';
       html += '<div class="reader-toolbar-left">';
       html += '<button type="button" class="ico-btn sm reader-back-btn" id="reader-back-btn" title="Back to inbox" aria-label="Back to inbox"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg></button>';
-      html += '<button type="button" class="ico-btn sm" data-msg-action="archive" data-msg-id="' + esc(s.id) + '" title="Archive">' + ICO.archive + "</button>";
-      html += '<button type="button" class="ico-btn sm danger" data-msg-action="trash" data-msg-id="' + esc(s.id) + '" title="Delete">' + ICO.trash + "</button>";
-      html += '<button type="button" class="ico-btn sm" data-msg-action="toggle-read" data-msg-id="' + esc(s.id) + '" data-is-read="' + (s.is_read ? "1" : "0") + '" title="' + (s.is_read ? "Mark unread" : "Mark read") + '">' + (s.is_read ? ICO.mail : ICO.mailOpen) + "</button>";
+      html += renderReaderMessageActions(s);
       html += '<span class="toolbar-sep"></span>';
       html += '<a class="ico-btn sm" href="/compose?reply_to=' + encodeURIComponent(s.id) + '" title="Reply">' + ICO.reply + "</a>";
       html += "</div>";
@@ -1551,7 +1663,12 @@
       body: JSON.stringify(data),
     });
     document.getElementById("drive-new-folder")?.addEventListener("click", async () => {
-      const name = window.prompt("Folder name");
+      const name = await appDialog({
+        title: "New Drive folder",
+        message: "Choose a name for the new folder.",
+        input: { value: "", placeholder: "Folder name" },
+        confirmLabel: "Create",
+      });
       if (!name?.trim()) return;
       const response = await sendJson("/api/drive/folders", "POST", { name, parent_id: currentFolder });
       if (response.ok) pjaxNavigate(location.pathname + location.search);
@@ -1560,7 +1677,12 @@
     drop.querySelectorAll("[data-rename-folder]").forEach((button) => {
       button.addEventListener("click", async () => {
         const folder = button.closest("[data-drive-folder]");
-        const name = window.prompt("Rename folder", folder?.dataset.name || "");
+        const name = await appDialog({
+          title: "Rename folder",
+          message: "Choose a new folder name.",
+          input: { value: folder?.dataset.name || "", placeholder: "Folder name" },
+          confirmLabel: "Save",
+        });
         if (!name?.trim() || !folder) return;
         const response = await sendJson(`/api/drive/folders/${encodeURIComponent(button.dataset.renameFolder)}`, "PUT", {
           name, parent_id: folder.dataset.parentId || null,
@@ -1571,7 +1693,7 @@
     });
     drop.querySelectorAll("[data-delete-folder]").forEach((button) => {
       button.addEventListener("click", async () => {
-        if (!window.confirm("Delete this empty folder?")) return;
+        if (!await appDialog({ title: "Delete folder?", message: "Delete this empty folder?", confirmLabel: "Delete", danger: true })) return;
         const response = await fetch(`/api/drive/folders/${encodeURIComponent(button.dataset.deleteFolder)}`, { method: "DELETE" });
         if (response.ok) pjaxNavigate(location.pathname + location.search);
         else toast("Move or delete folder contents first");
@@ -1701,7 +1823,12 @@
       ).join("");
     }).catch(() => {});
     document.getElementById("drive-bulk-delete")?.addEventListener("click", async () => {
-      if (!selected.size || !window.confirm(`Delete ${selected.size} selected files?`)) return;
+      if (!selected.size || !await appDialog({
+        title: "Delete selected files?",
+        message: `Delete ${selected.size} selected files?`,
+        confirmLabel: "Delete",
+        danger: true,
+      })) return;
       const response = await sendJson("/api/drive/bulk", "POST", { action: "delete", file_ids: [...selected] });
       if (response.ok) pjaxNavigate(location.pathname + location.search);
       else toast("Could not delete selected files");
@@ -2102,7 +2229,7 @@
       };
       const reset = document.getElementById("admin-spam-reset");
       if (reset) reset.onclick = async () => {
-        if (!confirm("Reset all Bayesian training feedback?")) return;
+        if (!await appDialog({ title: "Reset spam training?", message: "Reset all Bayesian training feedback?", confirmLabel: "Reset", danger: true })) return;
         const response = await fetch("/api/admin/spam-filter/reset", { method: "POST" });
         if (response.ok) refreshSpam();
       };
@@ -2142,7 +2269,7 @@
         });
         webhookList.querySelectorAll("[data-webhook-delete]").forEach((button) => {
           button.onclick = async () => {
-            if (!confirm("Delete this webhook and its delivery history?")) return;
+            if (!await appDialog({ title: "Delete webhook?", message: "Delete this webhook and its delivery history?", confirmLabel: "Delete", danger: true })) return;
             const response = await fetch("/api/admin/webhooks/" + encodeURIComponent(button.dataset.webhookDelete), { method: "DELETE" });
             if (response.ok) refreshWebhooks();
           };
@@ -2229,7 +2356,7 @@
         ).join("") || '<p class="settings-empty">No admin API keys.</p>';
         adminApiKeyList.querySelectorAll("[data-admin-key-revoke]").forEach((button) => {
           button.onclick = async () => {
-            if (!confirm("Revoke this admin API key?")) return;
+            if (!await appDialog({ title: "Revoke API key?", message: "Revoke this admin API key?", confirmLabel: "Revoke", danger: true })) return;
             const result = await fetch("/api/admin/api-keys/" + encodeURIComponent(button.dataset.adminKeyRevoke), { method: "DELETE" });
             if (result.ok) refreshAdminKeys();
           };
@@ -2280,7 +2407,7 @@
         ).join("") || '<p class="settings-empty">No backups stored.</p>';
         backupList.querySelectorAll("[data-backup-delete]").forEach((button) => {
           button.onclick = async () => {
-            if (!confirm("Delete this backup and its stored file?")) return;
+            if (!await appDialog({ title: "Delete backup?", message: "Delete this backup and its stored file?", confirmLabel: "Delete", danger: true })) return;
             const result = await fetch("/api/admin/backups/" + encodeURIComponent(button.dataset.backupDelete), { method: "DELETE" });
             if (result.ok) refreshBackups();
           };
@@ -2350,7 +2477,12 @@
         confirmButton.disabled = false;
       };
       if (confirmButton) confirmButton.onclick = async () => {
-        if (!restoreDocument || !confirm("Restore these backup rows? Existing rows are preserved when IDs already exist.")) return;
+        if (!restoreDocument || !await appDialog({
+          title: "Restore backup rows?",
+          message: "Existing rows are preserved when IDs already exist.",
+          confirmLabel: "Restore",
+          danger: true,
+        })) return;
         confirmButton.disabled = true;
         const response = await fetch("/api/admin/backups/restore", {
           method: "POST", headers: { "Content-Type": "application/json" },
@@ -2671,7 +2803,7 @@
     });
     document.querySelectorAll("[data-account-delete]").forEach((button) => {
       button.onclick = async () => {
-        if (!confirm("Soft-delete this account? It can be restored later.")) return;
+        if (!await appDialog({ title: "Delete account?", message: "Soft-delete this account? It can be restored later.", confirmLabel: "Delete account", danger: true })) return;
         const response = await fetch("/api/admin/accounts/" + encodeURIComponent(button.dataset.accountDelete), { method: "DELETE" });
         if (response.ok) pjaxNavigate("/accounts");
         else toast("Could not delete account");
@@ -2686,7 +2818,7 @@
     });
     document.querySelectorAll("[data-account-primary]").forEach((button) => {
       button.onclick = async () => {
-        if (!confirm("Transfer primary admin ownership to this account?")) return;
+        if (!await appDialog({ title: "Transfer admin ownership?", message: "Transfer primary admin ownership to this account?", confirmLabel: "Transfer", danger: true })) return;
         const response = await fetch("/api/admin/accounts/primary", {
           method: "POST", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ user_id: button.dataset.accountPrimary }),
@@ -2877,7 +3009,12 @@
           toast("Type the full mailbox address to confirm");
           return;
         }
-        if (!confirm("Permanently delete " + mailboxAddress + " and its contents?")) return;
+        if (!await appDialog({
+          title: "Permanently delete mailbox?",
+          message: "Permanently delete " + mailboxAddress + " and its contents?",
+          confirmLabel: "Delete mailbox",
+          danger: true,
+        })) return;
         const response = await fetch("/api/admin/mailboxes/" + id, {
           method: "DELETE", headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ confirm_address: confirmAddress }),
@@ -3189,17 +3326,13 @@
   }
 
   let pendingSnoozeIds = [];
-  function openSnoozeMenu(anchor, ids) {
-    document.querySelector(".snooze-menu")?.remove();
-    pendingSnoozeIds = ids;
-    const menu = document.createElement("div");
-    menu.className = "snooze-menu";
-    menu.innerHTML =
-      '<button data-snooze-seconds="10800">Later today</button>' +
-      '<button data-snooze-seconds="86400">Tomorrow morning</button>' +
-      '<button data-snooze-seconds="604800">Next week</button>' +
-      '<button data-snooze-custom>Pick date and time…</button>';
-    document.body.append(menu);
+  function localDateTimeValue(date) {
+    return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+  }
+
+  function positionSnoozeMenu(menu) {
+    const anchor = menu._anchor;
+    if (!anchor) return;
     const anchorRect = anchor.getBoundingClientRect();
     const menuRect = menu.getBoundingClientRect();
     const left = Math.max(
@@ -3214,6 +3347,45 @@
     menu.style.left = `${left}px`;
     menu.style.top = `${top}px`;
   }
+
+  function openSnoozeMenu(anchor, ids) {
+    document.querySelector(".snooze-menu")?.remove();
+    pendingSnoozeIds = ids;
+    const menu = document.createElement("div");
+    menu.className = "snooze-menu";
+    menu.innerHTML =
+      '<button data-snooze-seconds="10800">Later today</button>' +
+      '<button data-snooze-seconds="86400">Tomorrow morning</button>' +
+      '<button data-snooze-seconds="604800">Next week</button>' +
+      '<button data-snooze-custom>Pick date and time…</button>';
+    menu._anchor = anchor;
+    document.body.append(menu);
+    positionSnoozeMenu(menu);
+  }
+
+  async function submitSnooze(until) {
+    const response = await fetch("/api/messages/bulk", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ids: pendingSnoozeIds, action: "snooze", until }),
+    });
+    document.querySelector(".snooze-menu")?.remove();
+    if (response.ok) {
+      toast("Snoozed " + pendingSnoozeIds.length + " message(s)");
+      pendingSnoozeIds = [];
+      pjaxNavigate(window.location.pathname + window.location.search, false);
+    } else {
+      toast("Unable to snooze messages");
+    }
+  }
+
+  document.addEventListener("pointerdown", (event) => {
+    const menu = document.querySelector(".snooze-menu");
+    if (menu && !menu.contains(event.target)) {
+      menu.remove();
+      pendingSnoozeIds = [];
+    }
+  });
 
   let searchGlobal = false;
   function openSearchModal(globalMode) {
@@ -3440,7 +3612,7 @@
     }).join("");
     container.hidden = false;
     container.querySelectorAll(".conversation-summary").forEach((button) => {
-      button.addEventListener("click", () => {
+      button.addEventListener("click", async () => {
         const body = button.nextElementSibling;
         body.hidden = !body.hidden;
         button.setAttribute("aria-expanded", String(!body.hidden));
@@ -3557,25 +3729,25 @@
     });
     document.getElementById("compose-attach")?.addEventListener("click", () => attachmentInput?.click());
     document.querySelectorAll("[data-editor-command]").forEach((button) => {
-      button.addEventListener("click", () => {
+      button.addEventListener("click", async () => {
         editor.focus();
         const command = button.dataset.editorCommand;
         const value = button.dataset.editorValue || (command === "formatBlock" ? "blockquote" : "");
         if (command === "createLink") {
-          const url = window.prompt("Link URL");
+          const url = await appDialog({ title: "Insert link", message: "Enter a URL.", input: { value: "", placeholder: "https://example.com", type: "url" }, confirmLabel: "Insert" });
           if (url && /^https?:\/\//i.test(url)) document.execCommand(command, false, url);
         } else {
           document.execCommand(command, false, value);
         }
       });
     });
-    editor.addEventListener("keydown", (event) => {
+    editor.addEventListener("keydown", async (event) => {
       if (!(event.metaKey || event.ctrlKey)) return;
       const command = ({ b: "bold", i: "italic", u: "underline", k: "createLink" })[event.key.toLowerCase()];
       if (!command) return;
       event.preventDefault();
       if (command === "createLink") {
-        const url = window.prompt("Link URL");
+        const url = await appDialog({ title: "Insert link", message: "Enter a URL.", input: { value: "", placeholder: "https://example.com", type: "url" }, confirmLabel: "Insert" });
         if (url && /^https?:\/\//i.test(url)) document.execCommand(command, false, url);
       } else {
         document.execCommand(command);
@@ -3835,7 +4007,7 @@
       ...inlineFiles.map((entry) => encodeFile(entry.file, entry.cid)),
     ]);
     document.getElementById("compose-discard")?.addEventListener("click", async () => {
-      if (!window.confirm("Discard this draft?")) return;
+      if (!await appDialog({ title: "Discard draft?", message: "Discard this draft?", confirmLabel: "Discard", danger: true })) return;
       if (autosaveId) await settingsJson(`/api/drafts/${encodeURIComponent(autosaveId)}`, { method: "DELETE" }).catch(() => null);
       window.location.href = "/inbox";
     });
@@ -4462,7 +4634,7 @@
     }
   });
 
-  document.addEventListener("click", (event) => {
+  document.addEventListener("click", async (event) => {
     const target = event.target.closest("button");
     if (!target) return;
     if (target.dataset.closeModal) document.getElementById(target.dataset.closeModal)?.classList.remove("open");
@@ -4518,7 +4690,12 @@
     if (target.dataset.signatureCommand) {
       const command = target.dataset.signatureCommand;
       document.getElementById("mailbox-signature")?.focus();
-      document.execCommand(command, false, command === "createLink" ? prompt("Link URL") : undefined);
+      if (command === "createLink") {
+        const url = await appDialog({ title: "Insert link", message: "Enter a URL.", input: { value: "", placeholder: "https://example.com", type: "url" }, confirmLabel: "Insert" });
+        if (url && /^https?:\/\//i.test(url)) document.execCommand(command, false, url);
+      } else {
+        document.execCommand(command);
+      }
     }
     if (target.id === "mailbox-avatar-remove") {
       const mailboxId = document.getElementById("mailbox-settings-detail")?.dataset.mailboxId;
@@ -4554,11 +4731,22 @@
       document.getElementById("totp-modal")?.classList.add("open");
     }).catch((error) => toast(error.message));
     if (target.id === "settings-totp-disable") {
-      const code = prompt("Enter your authenticator or recovery code to disable MFA");
+      const code = await appDialog({
+        title: "Disable MFA",
+        message: "Enter your authenticator or recovery code to disable MFA.",
+        input: { value: "", placeholder: "Authenticator or recovery code" },
+        confirmLabel: "Disable MFA",
+        danger: true,
+      });
       if (code) settingsJson("/api/mfa/totp/disable", { method: "POST", body: JSON.stringify({ code }) }).then(loadMfaStatus).catch((error) => toast(error.message));
     }
     if (target.id === "settings-totp-recovery") {
-      const code = prompt("Enter your authenticator or recovery code");
+      const code = await appDialog({
+        title: "Generate recovery codes",
+        message: "Enter your authenticator or recovery code.",
+        input: { value: "", placeholder: "Authenticator or recovery code" },
+        confirmLabel: "Continue",
+      });
       if (code) settingsJson("/api/mfa/totp/recovery-codes", { method: "POST", body: JSON.stringify({ code }) }).then((data) => {
         document.getElementById("recovery-codes").textContent = data.recovery_codes.join(" · ");
         document.getElementById("recovery-modal")?.classList.add("open");
@@ -4578,15 +4766,26 @@
         } });
         const publicKey = credential.response.getPublicKey?.();
         if (!publicKey) throw new Error("This browser cannot export the passkey public key.");
+        const label = await appDialog({
+          title: "Name this passkey",
+          message: "Choose a recognizable name for this passkey.",
+          input: { value: "", placeholder: "Passkey name" },
+          confirmLabel: "Save",
+        });
         await settingsJson("/api/passkeys/register", { method: "POST", body: JSON.stringify({
-          challenge: challenge.challenge, credential_id: encodeWebAuthn(credential.rawId), label: prompt("Name this passkey") || "Passkey", public_key_cose: encodeWebAuthn(publicKey),
+          challenge: challenge.challenge, credential_id: encodeWebAuthn(credential.rawId), label: label || "Passkey", public_key_cose: encodeWebAuthn(publicKey),
         }) });
         location.reload();
       })().catch((error) => toast(error.message));
     }
     if (target.dataset.deletePasskey) settingsJson("/api/passkeys/" + encodeURIComponent(target.dataset.deletePasskey), { method: "DELETE" }).then(() => location.reload()).catch((error) => toast(error.message));
     if (target.dataset.renamePasskey) {
-      const label = prompt("Passkey name");
+      const label = await appDialog({
+        title: "Rename passkey",
+        message: "Choose a name for this passkey.",
+        input: { value: "", placeholder: "Passkey name" },
+        confirmLabel: "Save",
+      });
       if (label) settingsJson("/api/passkeys/" + encodeURIComponent(target.dataset.renamePasskey), { method: "PUT", body: JSON.stringify({ label }) }).then(() => location.reload()).catch((error) => toast(error.message));
     }
     const deletes = [
@@ -4895,6 +5094,13 @@
       return;
     }
 
+    const openSnoozeMenuNode = document.querySelector(".snooze-menu");
+    if (openSnoozeMenuNode && !e.target.closest(".snooze-menu") &&
+        !e.target.closest("[data-row-act='snooze'], [data-msg-action='snooze'], [data-bulk-act='snooze']")) {
+      openSnoozeMenuNode.remove();
+      pendingSnoozeIds = [];
+    }
+
     // Generic modals
     const openM = e.target.closest("[data-open-modal]");
     if (openM) {
@@ -4936,27 +5142,37 @@
       return;
     }
 
-    const snoozePreset = e.target.closest("[data-snooze-seconds]");
     const snoozeCustom = e.target.closest("[data-snooze-custom]");
-    if (snoozePreset || snoozeCustom) {
-      let until = Math.floor(Date.now() / 1000) + Number(snoozePreset?.dataset.snoozeSeconds || 0);
-      if (snoozeCustom) {
-        const value = prompt("Snooze until (YYYY-MM-DD HH:MM)");
-        if (!value) return;
-        const parsed = Date.parse(value.replace(" ", "T"));
-        if (!Number.isFinite(parsed)) { toast("Enter a valid date and time"); return; }
-        until = Math.floor(parsed / 1000);
+    if (snoozeCustom) {
+      const menu = snoozeCustom.closest(".snooze-menu");
+      if (!menu) return;
+      const now = new Date();
+      const tomorrowMorning = new Date(now);
+      tomorrowMorning.setDate(tomorrowMorning.getDate() + 1);
+      tomorrowMorning.setHours(8, 0, 0, 0);
+      menu.innerHTML =
+        '<label class="snooze-custom-label" for="snooze-custom-until">Pick date and time</label>' +
+        '<input class="input snooze-custom-input" id="snooze-custom-until" type="datetime-local" min="' +
+        esc(localDateTimeValue(now)) + '" value="' + esc(localDateTimeValue(tomorrowMorning)) + '">' +
+        '<button type="button" class="snooze-custom-submit" data-snooze-submit>Snooze</button>';
+      menu.querySelector("input")?.focus();
+      positionSnoozeMenu(menu);
+      return;
+    }
+    const snoozeSubmit = e.target.closest("[data-snooze-submit]");
+    if (snoozeSubmit) {
+      const input = snoozeSubmit.closest(".snooze-menu")?.querySelector("input[type=datetime-local]");
+      const parsed = input?.value ? new Date(input.value).getTime() : NaN;
+      if (!Number.isFinite(parsed) || parsed <= Date.now()) {
+        toast("Choose a future date and time");
+        return;
       }
-      const response = await fetch("/api/messages/bulk", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ids: pendingSnoozeIds, action: "snooze", until }),
-      });
-      document.querySelector(".snooze-menu")?.remove();
-      if (response.ok) {
-        toast("Snoozed " + pendingSnoozeIds.length + " message(s)");
-        pjaxNavigate(window.location.pathname + window.location.search, false);
-      } else toast("Unable to snooze messages");
+      await submitSnooze(Math.floor(parsed / 1000));
+      return;
+    }
+    const snoozePreset = e.target.closest("[data-snooze-seconds]");
+    if (snoozePreset) {
+      await submitSnooze(Math.floor(Date.now() / 1000) + Number(snoozePreset.dataset.snoozeSeconds));
       return;
     }
 
@@ -4964,17 +5180,32 @@
     if (folderOptions) {
       const row = folderOptions.closest("[data-folder-id]");
       const name = row?.querySelector(".nav-label")?.textContent || "";
-      const nextName = prompt("Rename folder (leave blank to delete)", name);
+      const nextName = await appDialog({
+        title: "Rename folder",
+        message: "Leave the name blank to delete this folder.",
+        input: { value: name, placeholder: "Folder name" },
+        confirmLabel: "Continue",
+      });
       if (nextName === null) return;
       const id = folderOptions.dataset.folderOptions;
       if (!nextName.trim()) {
-        if (!confirm("Delete this folder? Its messages will move to Inbox.")) return;
+        if (!await appDialog({
+          title: "Delete folder?",
+          message: "Its messages will move to Inbox.",
+          confirmLabel: "Delete folder",
+          danger: true,
+        })) return;
         const response = await fetch("/api/folders/" + encodeURIComponent(id), { method: "DELETE" });
         if (response.ok) pjaxNavigate("/inbox");
         else toast("Unable to delete folder");
         return;
       }
-      const color = prompt("Folder color (#rrggbb)", row?.querySelector(".folder-dot")?.style.getPropertyValue("--folder-color") || "#94a3b8");
+      const color = await appDialog({
+        title: "Folder color",
+        message: "Enter a hexadecimal color.",
+        input: { value: row?.querySelector(".folder-dot")?.style.getPropertyValue("--folder-color") || "#94a3b8", placeholder: "#94a3b8" },
+        confirmLabel: "Save",
+      });
       if (color === null) return;
       const response = await fetch("/api/folders/" + encodeURIComponent(id), {
         method: "PUT",
@@ -5044,7 +5275,12 @@
     const emptyView = e.target.closest("[data-empty-view]");
     if (emptyView) {
       const view = emptyView.dataset.emptyView;
-      if (!confirm("Permanently delete all messages in " + view + "?")) return;
+      if (!await appDialog({
+        title: "Empty " + view + "?",
+        message: "Permanently delete all messages in " + view + "?",
+        confirmLabel: "Delete forever",
+        danger: true,
+      })) return;
       const response = await fetch("/api/messages/empty", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -5084,6 +5320,9 @@
       });
       starBtn.dataset.starred = next ? "1" : "0";
       starBtn.classList.toggle("starred", next);
+      starBtn.innerHTML = next ? ICO.starFilled : ICO.star;
+      starBtn.title = next ? "Unstar" : "Star";
+      starBtn.setAttribute("aria-label", next ? "Unstar message" : "Star message");
       const row = starBtn.closest(".msg-row");
       if (row) row.dataset.starred = next ? "1" : "0";
       return;
@@ -5096,7 +5335,9 @@
       const id = rowAct.dataset.rowId;
       if (act === "snooze") {
         openSnoozeMenu(rowAct, [id]);
-      } else if (["archive", "trash", "spam", "not_spam", "inbox", "unsnooze"].includes(act)) {
+      } else if (["archive", "trash", "spam", "not_spam", "inbox", "unsnooze", "delete_forever"].includes(act)) {
+        if (act === "delete_forever" &&
+            !await appDialog({ title: "Delete forever?", message: "This message will be permanently deleted.", confirmLabel: "Delete forever", danger: true })) return;
         await fetch("/api/messages/bulk", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -5123,7 +5364,9 @@
       const id = msgAct.dataset.msgId;
       if (act === "snooze") {
         openSnoozeMenu(msgAct, [id]);
-      } else if (["archive", "trash", "spam", "not_spam", "inbox", "unsnooze"].includes(act)) {
+      } else if (["archive", "trash", "spam", "not_spam", "inbox", "unsnooze", "delete_forever"].includes(act)) {
+        if (act === "delete_forever" &&
+            !await appDialog({ title: "Delete forever?", message: "This message will be permanently deleted.", confirmLabel: "Delete forever", danger: true })) return;
         await fetch("/api/messages/bulk", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -5172,6 +5415,8 @@
       const act = bulkBtn.dataset.bulkAct;
       const ids = Array.from(document.querySelectorAll(".row-check:checked")).map((c) => c.dataset.msgCheck);
       if (act === "snooze") { openSnoozeMenu(bulkBtn, ids); return; }
+      if (act === "delete_forever" &&
+          !await appDialog({ title: "Delete forever?", message: "The selected messages will be permanently deleted.", confirmLabel: "Delete forever", danger: true })) return;
       const payload = { ids, action: act };
       if (isConversationThreadList() && ["read", "unread"].includes(act)) payload.thread = true;
       const response = await fetch("/api/messages/bulk", {
@@ -5404,6 +5649,15 @@
       return rows[next];
     };
     const selected = currentRow || rows[0];
+    if (selected && ["star", "spam", "archive", "snooze"].includes(action) &&
+        !messageActionAllowed(action, selected.dataset.folderRole, selected.dataset.snoozedUntil)) {
+      const role = selected.dataset.folderRole || "";
+      const folder = ({ inbox: "Inbox", archive: "Archive", sent: "Sent", drafts: "Drafts",
+        scheduled: "Scheduled", spam: "Spam", trash: "Trash" })[role] || "this folder";
+      const verb = ({ star: "star", spam: "report spam", archive: "archive", snooze: "snooze" })[action];
+      toast("Can't " + verb + " messages in " + folder);
+      return;
+    }
     if (action === "next" || action === "previous") {
       e.preventDefault();
       moveSelection(action === "next" ? 1 : -1);

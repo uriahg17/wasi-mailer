@@ -227,15 +227,28 @@ pub(super) fn render_shell_page(
     ];
     let mut folder_items = String::new();
     for (slug, path, label, ico) in folder_defs {
-        let unread: u64 = ctx
-            .folders
-            .iter()
-            .filter(|f| {
-                f.system_role.as_deref() == Some(slug)
-                    && ctx.active_mailbox_id.is_none_or(|mid| f.mailbox_id == mid)
-            })
-            .map(|f| f.unread_count)
-            .sum();
+        let unread: u64 = if slug == "sent" {
+            0
+        } else {
+            ctx.mailboxes
+                .iter()
+                .filter(|mailbox| {
+                    ctx.active_mailbox_id
+                        .is_none_or(|mailbox_id| mailbox.id == mailbox_id)
+                })
+                .map(|mailbox| match slug {
+                    "inbox" => mailbox.counts.inbox_unread,
+                    "starred" => mailbox.counts.starred,
+                    "snoozed" => mailbox.counts.snoozed,
+                    "scheduled" => mailbox.counts.scheduled,
+                    "drafts" => mailbox.counts.drafts,
+                    "archived" => mailbox.counts.archived_unread,
+                    "spam" => mailbox.counts.spam_unread,
+                    "trash" => mailbox.counts.trash,
+                    _ => 0,
+                })
+                .sum()
+        };
         let active_cls = if ctx.active_nav == slug {
             " active"
         } else {
@@ -249,17 +262,22 @@ pub(super) fn render_shell_page(
         let count_key = match slug {
             "inbox" => "inbox_unread",
             "starred" | "snoozed" | "scheduled" | "drafts" | "trash" => slug,
+            "archived" => "archived_unread",
             "spam" => "spam_unread",
             _ => "",
         };
-        let badge = format!(
-            r#"<span class="nav-badge" data-view-count="{count_key}">{}</span>"#,
-            if unread > 0 {
-                unread.to_string()
-            } else {
-                String::new()
-            }
-        );
+        let badge = if slug == "sent" {
+            String::new()
+        } else {
+            format!(
+                r#"<span class="nav-badge" data-view-count="{count_key}">{}</span>"#,
+                if unread > 0 {
+                    unread.to_string()
+                } else {
+                    String::new()
+                }
+            )
+        };
         folder_items.push_str(&format!(
             r#"<li><a class="nav-link{active_cls}" href="{href}" title="{label}">{ico}<span class="nav-label">{label}</span>{badge}</a></li>"#
         ));

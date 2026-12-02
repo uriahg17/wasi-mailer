@@ -2240,6 +2240,13 @@ input[type="file"]::file-selector-button:hover { background: var(--hover); color
   z-index: 200;
 }
 .modal-backdrop.open { display: flex; }
+.app-dialog-backdrop { align-items: center; padding: 16px; }
+.app-dialog-card { width: min(440px, calc(100vw - 32px)); }
+.app-dialog-body { padding: 16px; color: var(--text-2); font-size: 13px; line-height: 1.5; }
+.app-dialog-body p { margin: 0; }
+.app-dialog-input { width: 100%; margin-top: 12px; }
+.app-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; padding: 0 16px 16px; }
+.app-dialog-actions .danger { border-color: var(--danger); background: var(--danger); color: #fff; }
 .modal-card {
   width: 100%;
   max-width: 540px;
@@ -2691,6 +2698,9 @@ input[type="file"]::file-selector-button:hover { background: var(--hover); color
 }
 .snooze-menu button { padding: 8px 10px; border: 0; border-radius: 5px; background: transparent; color: var(--text); text-align: left; cursor: pointer; }
 .snooze-menu button:hover { background: var(--hover); }
+.snooze-custom-label { padding: 5px 7px 3px; color: var(--text-2); font-size: 11px; font-weight: 600; }
+.snooze-custom-input { width: 100%; min-width: 0; }
+.snooze-menu .snooze-custom-submit { margin-top: 5px; background: var(--accent); color: var(--accent-text); text-align: center; }
 .key-sequence-hint { position: absolute; right: 20%; top: 58px; z-index: 100; padding: 4px 9px; border-radius: 8px; background: var(--surface); color: var(--accent-text); box-shadow: var(--shadow-md); font: 12px var(--font-mono); }
 .palette-category { padding: 7px 11px 4px; color: var(--muted); font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
 .modal-item kbd { flex: 0 0 auto; padding: 3px 6px; border: 1px solid var(--border); border-radius: 5px; color: var(--muted); font: 10px var(--font-mono); }

@@ -35,11 +35,82 @@ fn delivery_status_chip(message: &MessageSummary, banner: bool) -> String {
     )
 }
 
+fn row_action_buttons(message: &MessageSummary, now: i64) -> (String, bool) {
+    let id = encode_text(&message.id);
+    let read_act = if message.is_read { "unread" } else { "read" };
+    let read_ico = if message.is_read {
+        ICO_MAIL
+    } else {
+        ICO_MAIL_OPEN
+    };
+    let read_title = if message.is_read {
+        "Mark as unread"
+    } else {
+        "Mark as read"
+    };
+    let button = |action: &str, title: &str, icon: &str, danger: bool| {
+        format!(
+            r#"<button type="button" class="ico-btn sm{danger_class}" data-row-act="{action}" data-row-id="{id}" title="{title}" aria-label="{title}">{icon}</button>"#,
+            danger_class = if danger { " danger" } else { "" }
+        )
+    };
+    let read = button(read_act, read_title, read_ico, false);
+    let snoozed = message.snoozed_until.is_some_and(|until| until > now);
+    let starred = snoozed
+        || !matches!(
+            message.folder_role.as_deref(),
+            Some("drafts" | "scheduled" | "spam" | "trash")
+        );
+    let actions = if snoozed {
+        format!(
+            "{}{}{}{}",
+            button("archive", "Archive", ICO_ARCHIVE, false),
+            button("trash", "Delete", ICO_TRASH, true),
+            button("unsnooze", "Unsnooze", "◷", false),
+            read
+        )
+    } else {
+        match message.folder_role.as_deref() {
+            Some("archive") => format!(
+                "{}{}{}{}",
+                button("inbox", "Move to Inbox", ICO_INBOX, false),
+                button("trash", "Delete", ICO_TRASH, true),
+                button("spam", "Report spam", ICO_SHIELD, false),
+                read
+            ),
+            Some("sent") => button("trash", "Delete", ICO_TRASH, true),
+            Some("drafts" | "scheduled") => button("trash", "Delete", ICO_TRASH, true),
+            Some("spam") => format!(
+                "{}{}{}",
+                button("not_spam", "Not spam", ICO_INBOX, false),
+                button("delete_forever", "Delete forever", ICO_TRASH, true),
+                read
+            ),
+            Some("trash") => format!(
+                "{}{}{}",
+                button("inbox", "Restore", ICO_INBOX, false),
+                button("delete_forever", "Delete forever", ICO_TRASH, true),
+                read
+            ),
+            _ => format!(
+                "{}{}{}{}{}",
+                button("archive", "Archive", ICO_ARCHIVE, false),
+                button("trash", "Delete", ICO_TRASH, true),
+                button("spam", "Report spam", ICO_SHIELD, false),
+                button("snooze", "Snooze", "◷", false),
+                read
+            ),
+        }
+    };
+    (actions, starred)
+}
+
 fn render_message_rows(
     messages: &[MessageSummary],
     mailboxes: &[MailboxSummary],
     show_mailbox_pill: bool,
     empty_msg: &str,
+    now: i64,
 ) -> String {
     if messages.is_empty() {
         return format!(
@@ -96,12 +167,15 @@ fn render_message_rows(
         } else {
             ICO_STAR
         };
-        let read_act = if m.is_read { "unread" } else { "read" };
-        let read_ico = if m.is_read { ICO_MAIL } else { ICO_MAIL_OPEN };
-        let read_title = if m.is_read {
-            "Mark as unread"
+        let (row_actions, show_star) = row_action_buttons(m, now);
+        let star_button = if show_star {
+            format!(
+                r#"<button type="button" class="{star_cls}" data-star-btn="{id}" data-starred="{is_starred}" title="Star" aria-label="Star message">{star_ico}</button>"#,
+                id = encode_text(&m.id),
+                is_starred = if m.is_starred { "1" } else { "0" },
+            )
         } else {
-            "Mark as read"
+            String::new()
         };
         let delivery_chip = if m.folder_slug == "sent" {
             delivery_status_chip(m, false)
@@ -130,9 +204,9 @@ fn render_message_rows(
             format!("/messages/{}", encode_text(&m.id))
         };
         rows.push_str(&format!(
-            r#"<div class="msg-row{unread_cls}" data-msg-row="{id}" data-unread="{is_unread}" data-starred="{is_starred}" data-has-att="{has_att}">
+            r#"<div class="msg-row{unread_cls}" data-msg-row="{id}" data-unread="{is_unread}" data-starred="{is_starred}" data-has-att="{has_att}" data-folder-role="{folder_role}" data-snoozed-until="{snoozed_until}">
   <label class="row-check-wrap" title="Select"><input type="checkbox" class="row-check" data-msg-check="{id}" aria-label="Select message"></label>
-  <button type="button" class="{star_cls}" data-star-btn="{id}" data-starred="{is_starred}" title="Star" aria-label="Star message">{star_ico}</button>
+  {star_button}
   <a class="msg-link" href="{href}" data-live-msg="{id}" data-msg-subject="{subject}">
     <span class="msg-sender-line"><span class="msg-sender">{sender}</span>{acct_pill}{att_ico}</span>
     <span class="msg-subject">{subject}{thread_count}{delivery_chip}{open_chip}{follow_up_chip}</span>
@@ -141,11 +215,7 @@ fn render_message_rows(
   <span class="msg-right">
     <span class="msg-time" data-ts="{ts}"></span>
     <span class="msg-hover-actions">
-      <button type="button" class="ico-btn sm" data-row-act="archive" data-row-id="{id}" title="Archive" aria-label="Archive">{ICO_ARCHIVE}</button>
-      <button type="button" class="ico-btn sm danger" data-row-act="trash" data-row-id="{id}" title="Delete" aria-label="Delete">{ICO_TRASH}</button>
-      <button type="button" class="ico-btn sm" data-row-act="spam" data-row-id="{id}" title="Report spam" aria-label="Report spam">{ICO_SHIELD}</button>
-      <button type="button" class="ico-btn sm" data-row-act="snooze" data-row-id="{id}" title="Snooze" aria-label="Snooze">◷</button>
-      <button type="button" class="ico-btn sm" data-row-act="{read_act}" data-row-id="{id}" title="{read_title}" aria-label="{read_title}">{read_ico}</button>
+      {row_actions}
     </span>
   </span>
 </div>"#,
@@ -153,6 +223,10 @@ fn render_message_rows(
             is_unread = if m.is_read { "0" } else { "1" },
             is_starred = if m.is_starred { "1" } else { "0" },
             has_att = if m.attachment_count > 0 { "1" } else { "0" },
+            folder_role = encode_text(m.folder_role.as_deref().unwrap_or("")),
+            snoozed_until = m.snoozed_until.unwrap_or(0),
+            star_button = star_button,
+            row_actions = row_actions,
             href = href,
             sender = encode_text(sender),
             subject = encode_text(&m.subject),
@@ -167,6 +241,44 @@ fn render_message_rows(
     rows
 }
 
+fn bulk_button(action: &str, title: &str, icon: &str, danger: bool) -> String {
+    format!(
+        r#"<button type="button" class="ico-btn sm{danger_class}" data-bulk-act="{action}" title="{title}" aria-label="{title}">{icon}</button>"#,
+        danger_class = if danger { " danger" } else { "" }
+    )
+}
+
+fn render_bulk_actions(view: &str, move_options: &str) -> String {
+    let archive = bulk_button("archive", "Archive selected", ICO_ARCHIVE, false);
+    let trash = bulk_button("trash", "Delete selected", ICO_TRASH, true);
+    let spam = bulk_button("spam", "Report spam", ICO_SHIELD, false);
+    let inbox = bulk_button("inbox", "Move to Inbox", ICO_INBOX, false);
+    let restore = bulk_button("inbox", "Restore", ICO_INBOX, false);
+    let delete_forever = bulk_button("delete_forever", "Delete forever", ICO_TRASH, true);
+    let not_spam = bulk_button("not_spam", "Not spam", ICO_INBOX, false);
+    let read = bulk_button("read", "Mark as read", ICO_MAIL_OPEN, false);
+    let unread = bulk_button("unread", "Mark as unread", ICO_MAIL, false);
+    let star = bulk_button("star", "Star selected", ICO_STAR, false);
+    let unstar = bulk_button("unstar", "Unstar selected", ICO_STAR_FILL, false);
+    let snooze = bulk_button("snooze", "Snooze selected", "◷", false);
+    let unsnooze = bulk_button("unsnooze", "Unsnooze selected", "◷", false);
+    let move_action = format!(
+        r#"<select class="bulk-move-select" data-bulk-move aria-label="Move selected to folder"><option value="">Move to…</option>{move_options}</select>"#
+    );
+    match view {
+        "spam" => format!("{not_spam}{delete_forever}{read}{unread}"),
+        "trash" => format!("{restore}{delete_forever}{read}{unread}"),
+        "drafts" | "scheduled" => trash,
+        "sent" => format!("{trash}{star}{unstar}"),
+        "starred" => format!("{archive}{trash}{spam}{snooze}{move_action}{read}{unread}{unstar}"),
+        "archived" | "archive" => {
+            format!("{inbox}{trash}{spam}{read}{unread}{star}{unstar}{move_action}")
+        }
+        "snoozed" => format!("{archive}{trash}{unsnooze}{read}{unread}{star}{unstar}"),
+        _ => format!("{archive}{trash}{spam}{snooze}{move_action}{read}{unread}{star}{unstar}"),
+    }
+}
+
 /// Renders the Linear/Mailflare-style 3-pane Inbox with pagination, filter popover,
 /// Gmail multi-select bulk actions, and Seamless Dark Canvas reading pane.
 #[must_use]
@@ -177,6 +289,7 @@ pub fn render_inbox_page(
     total: u64,
     page: u32,
     conversation_view: bool,
+    now: i64,
 ) -> String {
     let show_mb_pill = ctx.active_mailbox_id.is_none() && ctx.mailboxes.len() > 1;
     let rows = render_message_rows(
@@ -184,6 +297,7 @@ pub fn render_inbox_page(
         ctx.mailboxes,
         show_mb_pill,
         "No messages in this folder.",
+        now,
     );
     let folder_notice = match active_folder {
         "spam" => {
@@ -207,7 +321,7 @@ pub fn render_inbox_page(
     let move_options = ctx
         .folders
         .iter()
-        .filter(|folder| folder.system_role.is_none())
+        .filter(|folder| folder.system_role.is_none() && folder.slug != active_folder)
         .map(|folder| {
             format!(
                 r#"<option value="{}">{}</option>"#,
@@ -216,6 +330,7 @@ pub fn render_inbox_page(
             )
         })
         .collect::<String>();
+    let bulk_actions = render_bulk_actions(active_folder, &move_options);
     let start = if total == 0 {
         0
     } else {
@@ -278,14 +393,7 @@ pub fn render_inbox_page(
       </div>
       <div class="toolbar-group" id="toolbar-bulk" style="display:none">
         <span class="bulk-count" id="bulk-count">0 selected</span>
-        <button type="button" class="ico-btn sm" data-bulk-act="archive" title="Archive selected" aria-label="Archive selected">{ICO_ARCHIVE}</button>
-        <button type="button" class="ico-btn sm danger" data-bulk-act="trash" title="Delete selected" aria-label="Delete selected">{ICO_TRASH}</button>
-        <button type="button" class="ico-btn sm" data-bulk-act="spam" title="Report spam" aria-label="Report spam">{ICO_SHIELD}</button>
-        <button type="button" class="ico-btn sm" data-bulk-act="snooze" title="Snooze selected" aria-label="Snooze selected">◷</button>
-        <select class="bulk-move-select" data-bulk-move aria-label="Move selected to folder"><option value="">Move to…</option>{move_options}</select>
-        <button type="button" class="ico-btn sm" data-bulk-act="read" title="Mark as read" aria-label="Mark as read">{ICO_MAIL_OPEN}</button>
-        <button type="button" class="ico-btn sm" data-bulk-act="unread" title="Mark as unread" aria-label="Mark as unread">{ICO_MAIL}</button>
-        <button type="button" class="ico-btn sm" data-bulk-act="star" title="Star selected" aria-label="Star selected">{ICO_STAR}</button>
+        {bulk_actions}
       </div>
       <div class="filter-popover" id="inbox-filter-popover" role="menu">
         <button type="button" class="filter-opt active" data-inbox-filter="all"><span>All messages</span></button>
@@ -317,6 +425,7 @@ pub fn render_search_page(
     query: &str,
     results: &[MessageSummary],
     total: u64,
+    now: i64,
 ) -> String {
     let rows = render_message_rows(
         results,
@@ -327,7 +436,21 @@ pub fn render_search_page(
         } else {
             "No matching messages found."
         },
+        now,
     );
+    let move_options = ctx
+        .folders
+        .iter()
+        .filter(|folder| folder.system_role.is_none())
+        .map(|folder| {
+            format!(
+                r#"<option value="{}">{}</option>"#,
+                encode_text(&folder.slug),
+                encode_text(&folder.name)
+            )
+        })
+        .collect::<String>();
+    let bulk_actions = render_bulk_actions("search", &move_options);
     let content = format!(
         r#"<main class="pane page-pane">
   <div class="page-head">
@@ -340,7 +463,12 @@ pub fn render_search_page(
       <button type="submit" class="ico-btn accent-pill" title="Search">{ICO_SEARCH}</button>
     </form>
   </div>
-  <div class="msg-list">{rows}</div>
+  <div class="list-toolbar search-list-toolbar">
+    <label class="row-check-wrap" title="Select all"><input type="checkbox" id="select-all-cb" aria-label="Select all messages"></label>
+    <div class="toolbar-group" id="toolbar-default"><span class="pagination-meta">Search results</span></div>
+    <div class="toolbar-group" id="toolbar-bulk" style="display:none"><span class="bulk-count" id="bulk-count">0 selected</span>{bulk_actions}</div>
+  </div>
+  <div class="msg-list" id="search-results">{rows}</div>
 </main>"#,
         q = encode_text(query),
     );

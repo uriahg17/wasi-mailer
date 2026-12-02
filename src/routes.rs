@@ -3001,6 +3001,7 @@ async fn render_mail_view(
         page.total,
         page_num,
         preferences.conversation_view,
+        state.clock.now_unix(),
     ))
     .into_response()
 }
@@ -15082,7 +15083,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .map(|preferences| preferences.shortcuts_enabled)
                     .unwrap_or(true),
             };
-            Html(render_search_page(&ctx, &q, &results, total)).into_response()
+            Html(render_search_page(
+                &ctx,
+                &q,
+                &results,
+                total,
+                s.clock.now_unix(),
+            ))
+            .into_response()
         }
     })?;
 

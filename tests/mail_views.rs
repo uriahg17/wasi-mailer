@@ -12,7 +12,7 @@ use gol::storage::{MemoryObjectStore, ObjectStore};
 use gol::testing::TestApp;
 use http::StatusCode;
 use mail_gol::access::{MailboxPermission, resolve_mailbox_scope};
-use mail_gol::repo::{MailView, list_messages, message_counts};
+use mail_gol::repo::{MailView, list_messages, message_counts, set_message_read};
 use mail_gol::routes::{AppState, Clock, build_router};
 use mail_gol::schema::MIGRATIONS;
 use mail_gol::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL, DEMO_PASSWORD, seed_demo_data};
@@ -110,6 +110,230 @@ async fn login(app: &TestApp, email: &str) -> String {
         )
         .await;
     TestApp::extract_cookie(&response, DEFAULT_SESSION_COOKIE).unwrap_or_default()
+}
+
+fn rendered_row<'a>(html: &'a str, id: &str) -> &'a str {
+    let marker = format!(r#"data-msg-row="{id}""#);
+    let Some(start) = html.find(&marker) else {
+        return "";
+    };
+    let Some(end) = html[start..].find("</div>").map(|offset| start + offset) else {
+        return &html[start..];
+    };
+    &html[start..end]
+}
+
+fn rendered_bulk_toolbar(html: &str) -> &str {
+    let marker = r#"id="toolbar-bulk""#;
+    let Some(start) = html.find(marker) else {
+        return "";
+    };
+    let Some(end) = html[start..].find("</div>").map(|offset| start + offset) else {
+        return &html[start..];
+    };
+    &html[start..end]
+}
+
+#[tokio::test]
+async fn message_rows_render_actions_for_each_folder_role() -> gol::error::Result<()> {
+    let (app, db, _) = seeded_app().await;
+    let cookie = login(&app, DEMO_ALICE_EMAIL).await;
+    for (id, role) in [
+        ("row_inbox", "inbox"),
+        ("row_spam", "spam"),
+        ("row_trash", "trash"),
+        ("row_sent", "sent"),
+        ("row_draft", "drafts"),
+        ("row_scheduled", "scheduled"),
+        ("row_archive", "archive"),
+        ("row_snoozed", "inbox"),
+    ] {
+        add_message(db.as_ref(), id, "mb_alice", role, 1_764_671_000).await?;
+    }
+    db.execute(
+        "UPDATE messages SET snoozed_until = ? WHERE id = ?",
+        &[1_764_672_000.into(), "row_snoozed".into()],
+    )
+    .await?;
+
+    for (path, id) in [
+        ("/inbox", "row_inbox"),
+        ("/spam", "row_spam"),
+        ("/trash", "row_trash"),
+        ("/sent", "row_sent"),
+        ("/drafts", "row_draft"),
+        ("/scheduled", "row_scheduled"),
+        ("/archived", "row_archive"),
+        ("/snoozed", "row_snoozed"),
+    ] {
+        let response = app.get(path, &[("cookie", &cookie)]).await;
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let html = String::from_utf8_lossy(response.body()).into_owned();
+        let row = rendered_row(&html, id);
+        match id {
+            "row_spam" => {
+                assert!(row.contains(r#"data-row-act="not_spam""#));
+                assert!(row.contains(r#"data-row-act="delete_forever""#));
+                assert!(!row.contains("data-star-btn="));
+                for action in ["spam", "archive", "snooze"] {
+                    assert!(!row.contains(&format!(r#"data-row-act="{action}""#)));
+                }
+                let toolbar = rendered_bulk_toolbar(&html);
+                for action in ["spam", "snooze", "archive", "star"] {
+                    assert!(!toolbar.contains(&format!(r#"data-bulk-act="{action}""#)));
+                }
+                assert!(!toolbar.contains("data-bulk-move"));
+            }
+            "row_trash" => {
+                assert!(row.contains(r#"data-row-act="inbox""#));
+                assert!(row.contains(r#"title="Restore""#));
+                assert!(row.contains(r#"data-row-act="delete_forever""#));
+                assert!(!row.contains("data-star-btn="));
+                let toolbar = rendered_bulk_toolbar(&html);
+                assert!(toolbar.contains(r#"data-bulk-act="inbox""#));
+                assert!(toolbar.contains(r#"title="Restore""#));
+                assert!(!toolbar.contains("data-bulk-move"));
+            }
+            "row_snoozed" => {
+                assert!(row.contains(r#"data-row-act="unsnooze""#));
+                assert!(!row.contains(r#"data-row-act="snooze""#));
+                assert!(row.contains("data-star-btn="));
+            }
+            "row_sent" => {
+                assert!(row.contains("data-star-btn="));
+                assert!(row.contains(r#"data-row-act="trash""#));
+                assert_eq!(row.matches("data-row-act=").count(), 1);
+            }
+            "row_draft" | "row_scheduled" => {
+                assert!(!row.contains("data-star-btn="));
+                assert!(row.contains(r#"data-row-act="trash""#));
+                assert_eq!(row.matches("data-row-act=").count(), 1);
+            }
+            "row_archive" => {
+                assert!(row.contains("data-star-btn="));
+                assert!(row.contains(r#"data-row-act="inbox""#));
+                assert!(row.contains(r#"data-row-act="trash""#));
+                assert!(row.contains(r#"data-row-act="spam""#));
+                assert!(!row.contains(r#"data-row-act="archive""#));
+                assert!(!row.contains(r#"data-row-act="snooze""#));
+            }
+            _ => {
+                assert!(row.contains("data-star-btn="));
+                for action in ["archive", "trash", "spam", "snooze", "read"] {
+                    assert!(row.contains(&format!(r#"data-row-act="{action}""#)));
+                }
+            }
+        }
+    }
+
+    let custom_folder = app
+        .get(
+            "/inbox?folder=receipts&mailbox_id=mb_alice",
+            &[("cookie", &cookie)],
+        )
+        .await;
+    assert_eq!(custom_folder.status(), StatusCode::OK);
+    let custom_html = String::from_utf8_lossy(custom_folder.body()).into_owned();
+    let custom_toolbar = rendered_bulk_toolbar(&custom_html);
+    assert!(custom_toolbar.contains("data-bulk-move"));
+    assert!(!custom_toolbar.contains(r#"<option value="receipts""#));
+
+    let starred = app.get("/starred", &[("cookie", &cookie)]).await;
+    assert_eq!(starred.status(), StatusCode::OK);
+    let starred_html = String::from_utf8_lossy(starred.body()).into_owned();
+    let starred_toolbar = rendered_bulk_toolbar(&starred_html);
+    assert!(starred_toolbar.contains(r#"data-bulk-act="unstar""#));
+    assert!(!starred_toolbar.contains(r#"data-bulk-act="star""#));
+
+    let detail = app
+        .get("/api/messages/row_inbox", &[("cookie", &cookie)])
+        .await;
+    assert_eq!(detail.status(), StatusCode::OK);
+    let detail: Value = serde_json::from_slice(detail.body()).unwrap_or_default();
+    assert_eq!(detail["summary"]["folder_role"], "inbox");
+    Ok(())
+}
+
+#[tokio::test]
+async fn bulk_star_and_unstar_update_message_state() -> gol::error::Result<()> {
+    let (app, db, _) = seeded_app().await;
+    add_message(
+        db.as_ref(),
+        "bulk_star_test",
+        "mb_alice",
+        "inbox",
+        1_764_671_000,
+    )
+    .await?;
+    let cookie = login(&app, DEMO_ALICE_EMAIL).await;
+    let headers = [
+        ("cookie", cookie.as_str()),
+        ("origin", "http://localhost:8787"),
+    ];
+
+    for (action, expected) in [("star", true), ("unstar", false)] {
+        let response = app
+            .post_json(
+                "/api/messages/bulk",
+                &serde_json::json!({"ids": ["bulk_star_test"], "action": action}),
+                &headers,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let Some(starred_row) = db
+            .query_one(
+                "SELECT is_starred FROM messages WHERE id = ?",
+                &["bulk_star_test".into()],
+            )
+            .await?
+        else {
+            return Err(gol::error::GolError::NotFound(
+                "test message not found".to_owned(),
+            ));
+        };
+        let starred = starred_row.bool("is_starred")?;
+        assert_eq!(starred, expected, "{action}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn unread_counts_change_for_starred_snoozed_archive_and_trash() -> gol::error::Result<()> {
+    let (_, db, _) = seeded_app().await;
+    let scope =
+        resolve_mailbox_scope(db.as_ref(), "usr_alice", MailboxPermission::ReadOnly).await?;
+    let now = 1_764_671_000;
+    for (id, role) in [
+        ("count_starred", "inbox"),
+        ("count_snoozed", "inbox"),
+        ("count_archived", "archive"),
+        ("count_trash", "trash"),
+    ] {
+        add_message(db.as_ref(), id, "mb_alice", role, now).await?;
+    }
+    db.execute(
+        "UPDATE messages SET is_starred = 1 WHERE id = ?",
+        &["count_starred".into()],
+    )
+    .await?;
+    db.execute(
+        "UPDATE messages SET snoozed_until = ? WHERE id = ?",
+        &[1_764_672_000.into(), "count_snoozed".into()],
+    )
+    .await?;
+
+    let before = message_counts(db.as_ref(), &scope, Some("mb_alice"), now).await?;
+    assert!(set_message_read(db.as_ref(), &scope, "count_starred", true).await?);
+    assert!(set_message_read(db.as_ref(), &scope, "count_snoozed", true).await?);
+    assert!(set_message_read(db.as_ref(), &scope, "count_archived", true).await?);
+    assert!(set_message_read(db.as_ref(), &scope, "count_trash", true).await?);
+    let after = message_counts(db.as_ref(), &scope, Some("mb_alice"), now).await?;
+
+    assert_eq!(before.starred - after.starred, 1);
+    assert_eq!(before.snoozed - after.snoozed, 1);
+    assert_eq!(before.archived_unread - after.archived_unread, 1);
+    assert_eq!(before.trash - after.trash, 1);
+    Ok(())
 }
 
 #[tokio::test]
@@ -416,7 +640,7 @@ async fn mail_views_apply_folder_snooze_and_star_filters() -> gol::error::Result
     }
 
     let counts = message_counts(db.as_ref(), &scope, Some("mb_alice"), now).await?;
-    assert_eq!(counts.snoozed, 1);
+    assert_eq!(counts.snoozed, 0);
     assert_eq!(counts.scheduled, 1);
     assert_eq!(counts.drafts, 1);
     assert_eq!(counts.trash, 1);
@@ -508,7 +732,7 @@ async fn mail_view_apis_cover_folder_snooze_spam_and_message_metadata() -> gol::
     let counts_json: Value = serde_json::from_slice(counts.body()).unwrap_or_default();
     assert_eq!(counts_json["inbox_unread"], 4);
     assert_eq!(counts_json["starred"], 1);
-    assert_eq!(counts_json["snoozed"], 1);
+    assert_eq!(counts_json["snoozed"], 0);
     assert_eq!(counts_json["scheduled"], 0);
     assert_eq!(counts_json["drafts"], 0);
     assert_eq!(counts_json["spam_unread"], 3);

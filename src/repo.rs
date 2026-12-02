@@ -88,9 +88,9 @@ pub enum MailView {
 pub struct MailCounts {
     /// Unread inbox message count.
     pub inbox_unread: u64,
-    /// Starred message count outside Spam and Trash.
+    /// Unread starred message count outside Spam and Trash.
     pub starred: u64,
-    /// Active snoozed message count.
+    /// Unread active snoozed message count.
     pub snoozed: u64,
     /// Scheduled message count.
     pub scheduled: u64,
@@ -98,7 +98,9 @@ pub struct MailCounts {
     pub drafts: u64,
     /// Unread spam message count.
     pub spam_unread: u64,
-    /// Message count in Trash.
+    /// Unread archive message count.
+    pub archived_unread: u64,
+    /// Unread message count in Trash.
     pub trash: u64,
     /// Unread count for each custom folder.
     pub folders: BTreeMap<String, u64>,
@@ -115,6 +117,8 @@ pub struct MessageSummary {
     pub folder_id: String,
     /// Folder slug.
     pub folder_slug: String,
+    /// System role of the folder, if it is a system folder.
+    pub folder_role: Option<String>,
     /// Thread ID.
     pub thread_id: String,
     /// Number of messages in this thread.
@@ -203,6 +207,8 @@ pub struct MailboxSummary {
     pub permission: String,
     /// Unread count across Inbox for this mailbox.
     pub unread_count: u64,
+    /// Unread navigation counts and totals for this mailbox.
+    pub counts: MailCounts,
 }
 
 /// Returns `true` only for safe MIME types that may be previewed inline with `nosniff`.
@@ -390,7 +396,7 @@ pub async fn list_messages(
         .and_then(|total| u64::try_from(total).ok())
         .unwrap_or(0);
     let list_sql = format!(
-        "SELECT m.id, m.mailbox_id, m.folder_id, f.slug AS folder_slug, m.thread_id,
+        "SELECT m.id, m.mailbox_id, m.folder_id, f.slug AS folder_slug, f.system_role AS folder_role, m.thread_id,
                 m.sender_name, m.sender_address, m.subject, m.snippet,
                 m.is_read, m.is_starred, m.snoozed_until, m.received_at,
                 (SELECT status FROM outbound_jobs j WHERE j.message_id = m.id) AS delivery_status,
@@ -414,6 +420,7 @@ pub async fn list_messages(
             mailbox_id: row.text("mailbox_id")?,
             folder_id: row.text("folder_id")?,
             folder_slug: row.text("folder_slug")?,
+            folder_role: row.opt_text("folder_role")?,
             thread_id: row.text("thread_id")?,
             thread_count: u64::try_from(row.i64("thread_count")?).unwrap_or(1),
             sender_name: row.text("sender_name")?,
@@ -513,13 +520,14 @@ pub async fn message_counts(
                 "SELECT
                     COUNT(CASE WHEN f.system_role = 'inbox' AND m.is_read = 0
                         AND (m.snoozed_until IS NULL OR m.snoozed_until <= ?) THEN 1 END) AS inbox_unread,
-                    COUNT(CASE WHEN m.is_starred = 1
+                    COUNT(CASE WHEN m.is_starred = 1 AND m.is_read = 0
                         AND (f.system_role IS NULL OR f.system_role NOT IN ('trash', 'spam')) THEN 1 END) AS starred,
-                    COUNT(CASE WHEN m.snoozed_until > ? THEN 1 END) AS snoozed,
+                    COUNT(CASE WHEN m.snoozed_until > ? AND m.is_read = 0 THEN 1 END) AS snoozed,
                     COUNT(CASE WHEN f.system_role = 'scheduled' THEN 1 END) AS scheduled,
                     COUNT(CASE WHEN f.system_role = 'drafts' THEN 1 END) AS drafts,
                     COUNT(CASE WHEN f.system_role = 'spam' AND m.is_read = 0 THEN 1 END) AS spam_unread,
-                    COUNT(CASE WHEN f.system_role = 'trash' THEN 1 END) AS trash
+                    COUNT(CASE WHEN f.system_role = 'archive' AND m.is_read = 0 THEN 1 END) AS archived_unread,
+                    COUNT(CASE WHEN f.system_role = 'trash' AND m.is_read = 0 THEN 1 END) AS trash
                  FROM messages m
                  JOIN folders f ON f.id = m.folder_id
                  WHERE m.mailbox_id IN ({placeholders})"
@@ -551,6 +559,7 @@ pub async fn message_counts(
         scheduled: u64::try_from(row.i64("scheduled")?).unwrap_or(0),
         drafts: u64::try_from(row.i64("drafts")?).unwrap_or(0),
         spam_unread: u64::try_from(row.i64("spam_unread")?).unwrap_or(0),
+        archived_unread: u64::try_from(row.i64("archived_unread")?).unwrap_or(0),
         trash: u64::try_from(row.i64("trash")?).unwrap_or(0),
         folders: folder_counts,
     })
@@ -617,7 +626,7 @@ pub async fn list_messages_by_folder(
         .unwrap_or(0);
 
     let list_sql = format!(
-        "SELECT m.id, m.mailbox_id, m.folder_id, f.slug AS folder_slug, m.thread_id,
+        "SELECT m.id, m.mailbox_id, m.folder_id, f.slug AS folder_slug, f.system_role AS folder_role, m.thread_id,
                 m.sender_name, m.sender_address, m.subject, m.snippet,
                 m.is_read, m.is_starred, m.snoozed_until, m.received_at,
                 (SELECT status FROM outbound_jobs j WHERE j.message_id = m.id) AS delivery_status,
@@ -644,6 +653,7 @@ pub async fn list_messages_by_folder(
             mailbox_id: row.text("mailbox_id")?,
             folder_id: row.text("folder_id")?,
             folder_slug: row.text("folder_slug")?,
+            folder_role: row.opt_text("folder_role")?,
             thread_id: row.text("thread_id")?,
             thread_count: u64::try_from(row.i64("thread_count")?).unwrap_or(1),
             sender_name: row.text("sender_name")?,
@@ -686,7 +696,7 @@ pub async fn get_message_detail_with_options(
     }
     let placeholders = in_placeholders(scope.mailbox_ids().len());
     let sql = format!(
-        "SELECT m.id, m.mailbox_id, m.folder_id, f.slug AS folder_slug, m.thread_id,
+        "SELECT m.id, m.mailbox_id, m.folder_id, f.slug AS folder_slug, f.system_role AS folder_role, m.thread_id,
                 m.sender_name, m.sender_address, m.recipient_addresses, m.subject,
                 m.snippet, m.body_text, m.body_html, m.is_read, m.is_starred,
                 m.snoozed_until, m.received_at,
@@ -737,6 +747,7 @@ pub async fn get_message_detail_with_options(
         mailbox_id: row.text("mailbox_id")?,
         folder_id: row.text("folder_id")?,
         folder_slug: row.text("folder_slug")?,
+        folder_role: row.opt_text("folder_role")?,
         thread_id: row.text("thread_id")?,
         thread_count: 1,
         sender_name: row.text("sender_name")?,
@@ -769,17 +780,37 @@ pub async fn list_accessible_mailboxes(
     db: &dyn Database,
     user_id: &str,
 ) -> Result<Vec<MailboxSummary>> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
     let rows = db
         .query(
             "SELECT mb.id, mb.address, mb.display_name, mb.is_shared, mm.permission,
                     (SELECT COUNT(*) FROM messages m
                      JOIN folders f ON f.id = m.folder_id
-                     WHERE m.mailbox_id = mb.id AND f.slug = 'inbox' AND m.is_read = 0) AS unread_count
+                     WHERE m.mailbox_id = mb.id AND f.system_role = 'inbox' AND m.is_read = 0
+                       AND (m.snoozed_until IS NULL OR m.snoozed_until <= ?)) AS unread_count,
+                    (SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id
+                     WHERE m.mailbox_id = mb.id AND m.is_starred = 1 AND m.is_read = 0
+                       AND (f.system_role IS NULL OR f.system_role NOT IN ('trash', 'spam'))) AS starred_unread,
+                    (SELECT COUNT(*) FROM messages m
+                     WHERE m.mailbox_id = mb.id AND m.snoozed_until > ? AND m.is_read = 0) AS snoozed_unread,
+                    (SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id
+                     WHERE m.mailbox_id = mb.id AND f.system_role = 'archive' AND m.is_read = 0) AS archived_unread,
+                    (SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id
+                     WHERE m.mailbox_id = mb.id AND f.system_role = 'scheduled') AS scheduled_count,
+                    (SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id
+                     WHERE m.mailbox_id = mb.id AND f.system_role = 'drafts') AS drafts_count,
+                    (SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id
+                     WHERE m.mailbox_id = mb.id AND f.system_role = 'spam' AND m.is_read = 0) AS spam_unread,
+                    (SELECT COUNT(*) FROM messages m JOIN folders f ON f.id = m.folder_id
+                     WHERE m.mailbox_id = mb.id AND f.system_role = 'trash' AND m.is_read = 0) AS trash_unread
              FROM mailboxes mb
              JOIN mailbox_members mm ON mm.mailbox_id = mb.id
              WHERE mm.user_id = ?
              ORDER BY mb.is_shared ASC, mb.address ASC",
-            &[SqlValue::from(user_id)],
+            &[SqlValue::from(now), SqlValue::from(now), SqlValue::from(user_id)],
         )
         .await?;
     let mut out = Vec::with_capacity(rows.len());
@@ -791,6 +822,17 @@ pub async fn list_accessible_mailboxes(
             is_shared: r.bool("is_shared")?,
             permission: r.text("permission")?,
             unread_count: u64::try_from(r.i64("unread_count")?.max(0)).unwrap_or(0),
+            counts: MailCounts {
+                inbox_unread: u64::try_from(r.i64("unread_count")?.max(0)).unwrap_or(0),
+                starred: u64::try_from(r.i64("starred_unread")?.max(0)).unwrap_or(0),
+                snoozed: u64::try_from(r.i64("snoozed_unread")?.max(0)).unwrap_or(0),
+                scheduled: u64::try_from(r.i64("scheduled_count")?.max(0)).unwrap_or(0),
+                drafts: u64::try_from(r.i64("drafts_count")?.max(0)).unwrap_or(0),
+                spam_unread: u64::try_from(r.i64("spam_unread")?.max(0)).unwrap_or(0),
+                archived_unread: u64::try_from(r.i64("archived_unread")?.max(0)).unwrap_or(0),
+                trash: u64::try_from(r.i64("trash_unread")?.max(0)).unwrap_or(0),
+                folders: BTreeMap::new(),
+            },
         });
     }
     Ok(out)
