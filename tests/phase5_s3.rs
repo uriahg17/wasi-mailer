@@ -8,6 +8,10 @@ use gol::http_client::{HttpResponse, MemoryHttpClient};
 use gol::storage::ObjectStore;
 use mail_gol::storage_s3::{S3Config, S3Store};
 
+#[expect(
+    clippy::expect_used,
+    reason = "valid mocked S3 configuration is required"
+)]
 fn store(http: Arc<MemoryHttpClient>, path_style: bool) -> S3Store {
     S3Store::new(
         http,
