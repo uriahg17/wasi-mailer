@@ -226,7 +226,7 @@ pub fn render_inbox_page(
     <div class="empty-reader">
       {ICO_MAIL_OPEN}
       <strong>Select a conversation</strong>
-      <span>Press ⌘K to switch accounts · / to search · Sparkle icon for AI Assistant</span>
+      <span>Press ⌘K for commands · ? for shortcuts</span>
     </div>
   </section>
 </div>"#,

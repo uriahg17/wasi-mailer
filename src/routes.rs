@@ -1506,6 +1506,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .into_response();
             };
             Json(serde_json::json!({
+                "prev_id": index.checked_sub(1).and_then(|i| page.items.get(i)).map(|m| m.id.as_str()),
                 "previous_id": index.checked_sub(1).and_then(|i| page.items.get(i)).map(|m| m.id.as_str()),
                 "next_id": page.items.get(index + 1).map(|m| m.id.as_str()),
                 "position": index + 1,
@@ -1629,7 +1630,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 ))
             };
             Binary {
-                content_type: "message/rfc822; name=\"message.eml\"".to_owned(),
+                content_type: "text/plain; charset=utf-8".to_owned(),
                 body: raw,
                 content_disposition: Some("inline; filename=\"message.eml\"".to_owned()),
             }

@@ -94,21 +94,22 @@ struct RoutingDecision {
 fn raw_header_value(raw: &[u8], name: &str) -> Option<String> {
     let text = String::from_utf8_lossy(raw);
     let mut value: Option<String> = None;
+    let mut matching_header = false;
     for line in text.lines() {
         let line = line.trim_end_matches('\r');
         if line.is_empty() {
             break;
         }
         if line.starts_with(' ') || line.starts_with('\t') {
-            if let Some(current) = value.as_mut() {
+            if matching_header && let Some(current) = value.as_mut() {
                 current.push(' ');
                 current.push_str(line.trim());
             }
         } else if let Some((header, content)) = line.split_once(':') {
-            value = header
-                .trim()
-                .eq_ignore_ascii_case(name)
-                .then(|| content.trim().to_owned());
+            matching_header = header.trim().eq_ignore_ascii_case(name);
+            if matching_header {
+                value = Some(content.trim().to_owned());
+            }
         }
     }
     value

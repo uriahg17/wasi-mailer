@@ -256,6 +256,83 @@ async fn routing_rules_move_star_mark_read_and_reject() {
 }
 
 #[tokio::test]
+async fn inbound_spam_signals_file_to_spam_and_persist_score() {
+    let (db, store, queue) = setup().await;
+    let consumer = InboundConsumer::new(
+        Arc::clone(&db) as Arc<dyn Database>,
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+    );
+    for (index, subject, spam_headers) in [
+        (1, "Flagged spam", "X-Spam-Flag: YES\r\n"),
+        (
+            2,
+            "Spam status",
+            "X-Spam-Status: Yes, score=6.7\r\nX-Spam-Score: 6.7\r\n",
+        ),
+        (
+            3,
+            "DMARC failure",
+            "Authentication-Results: mx.test; dmarc=fail\r\n",
+        ),
+    ] {
+        let raw = format!(
+            "From: Spam Sender <spam{index}@sender.test>\r\nTo: alice@example.test\r\nSubject: {subject}\r\n{spam_headers}\r\nUnsolicited message.\r\n"
+        );
+        let _ = ingest_raw_email(
+            store.as_ref(),
+            &queue,
+            &format!("spam{index}@sender.test"),
+            "alice@example.test",
+            Bytes::from(raw),
+            1_764_678_000 + index,
+        )
+        .await;
+    }
+    let report = queue
+        .drain_with(&consumer, 3)
+        .await
+        .ok()
+        .unwrap_or_default();
+    assert_eq!(report.acked, 3);
+    assert_eq!(report.dead_lettered, 0);
+
+    let scope = resolve_mailbox_scope(db.as_ref(), "usr_alice", MailboxPermission::ReadOnly)
+        .await
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+    let spam = list_messages(
+        db.as_ref(),
+        &scope,
+        &MailView::Spam,
+        Some("mb_alice"),
+        gol::PageRequest::default(),
+        1_764_680_000,
+    )
+    .await
+    .ok()
+    .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        spam.total,
+        5,
+        "spam subjects: {:?}",
+        spam.items
+            .iter()
+            .map(|message| message.subject.as_str())
+            .collect::<Vec<_>>()
+    );
+    let scored = db
+        .query_one(
+            "SELECT spam_score FROM messages WHERE subject = 'Spam status'",
+            &[],
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|row| row.opt_i64("spam_score").ok().flatten());
+    assert_eq!(scored, Some(6));
+}
+
+#[tokio::test]
 async fn unknown_recipient_dead_letters_and_missing_object_retries() {
     let (db, store, queue) = setup().await;
     let consumer = InboundConsumer::new(

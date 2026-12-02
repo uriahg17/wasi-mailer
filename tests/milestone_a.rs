@@ -223,5 +223,5 @@ async fn folders_messages_sanitization_attachments_and_idor_isolation() {
             &[("cookie", &bob_cookie)],
         )
         .await;
-    assert_eq!(bob_idor_mb.status(), StatusCode::FORBIDDEN);
+    assert_eq!(bob_idor_mb.status(), StatusCode::NOT_FOUND);
 }

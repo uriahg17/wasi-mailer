@@ -34,7 +34,41 @@ async fn seeded_db() -> gol::error::Result<Arc<SqliteDatabase>> {
     Ok(db)
 }
 
-async fn seeded_app() -> TestApp {
+async fn add_message(
+    db: &dyn Database,
+    id: &str,
+    mailbox_id: &str,
+    folder_role: &str,
+    received_at: i64,
+) -> gol::error::Result<()> {
+    let folder_id = db
+        .query_one(
+            "SELECT id FROM folders WHERE mailbox_id = ? AND system_role = ?",
+            &[mailbox_id.into(), folder_role.into()],
+        )
+        .await?
+        .ok_or_else(|| gol::error::GolError::NotFound("test folder not found".to_owned()))?
+        .text("id")?;
+    db.execute(
+        "INSERT INTO messages
+            (id, mailbox_id, folder_id, thread_id, sender_name, sender_address,
+             recipient_addresses, subject, snippet, body_text, is_read, is_starred, received_at)
+         VALUES (?, ?, ?, ?, 'Test Sender', 'sender@example.test', 'alice@example.test',
+                 ?, 'test message', 'test message', 0, 0, ?)",
+        &[
+            id.into(),
+            mailbox_id.into(),
+            folder_id.into(),
+            format!("thread_{id}").into(),
+            id.into(),
+            received_at.into(),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn seeded_app() -> (TestApp, Arc<SqliteDatabase>, Arc<MemoryObjectStore>) {
     let db = Arc::new(
         SqliteDatabase::in_memory()
             .ok()
@@ -43,9 +77,11 @@ async fn seeded_app() -> TestApp {
     let store = Arc::new(MemoryObjectStore::new());
     let _ = run_migrations(db.as_ref(), MIGRATIONS).await;
     let _ = seed_demo_data(db.as_ref(), store.as_ref()).await;
+    let db_state: Arc<dyn Database> = db.clone();
+    let store_state: Arc<dyn ObjectStore> = store.clone();
     let state = Arc::new(AppState {
-        db,
-        store,
+        db: db_state,
+        store: store_state,
         mail_transport: Arc::new(MemoryMailTransport::new()),
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
@@ -54,7 +90,11 @@ async fn seeded_app() -> TestApp {
         secret_key: mail_gol::secret_box::key_from_secret(None),
         allowed_origins: vec!["http://localhost:8787".to_owned()],
     });
-    TestApp::new(build_router(state).ok().unwrap_or_default())
+    (
+        TestApp::new(build_router(state).ok().unwrap_or_default()),
+        db,
+        store,
+    )
 }
 
 async fn login(app: &TestApp, email: &str) -> String {
@@ -71,6 +111,19 @@ async fn login(app: &TestApp, email: &str) -> String {
 #[tokio::test]
 async fn mail_views_apply_folder_snooze_and_star_filters() -> gol::error::Result<()> {
     let db = seeded_db().await?;
+    for (id, role, received_at) in [
+        ("view_sent", "sent", 1_764_670_300),
+        ("view_draft", "drafts", 1_764_670_290),
+        ("view_scheduled", "scheduled", 1_764_670_280),
+        ("view_trash", "trash", 1_764_670_270),
+    ] {
+        add_message(db.as_ref(), id, "mb_alice", role, received_at).await?;
+    }
+    db.execute(
+        "UPDATE messages SET is_starred = 1 WHERE id IN ('view_trash', 'msg_alice_spam_1')",
+        &[],
+    )
+    .await?;
     let scope =
         resolve_mailbox_scope(db.as_ref(), "usr_alice", MailboxPermission::ReadOnly).await?;
     let now = 1_764_670_100;
@@ -88,6 +141,12 @@ async fn mail_views_apply_folder_snooze_and_star_filters() -> gol::error::Result
             .items
             .iter()
             .any(|message| message.id == "msg_alice_snoozed")
+    );
+    assert!(
+        !inbox
+            .items
+            .iter()
+            .any(|message| message.id == "msg_alice_2")
     );
     assert!(
         inbox
@@ -109,6 +168,12 @@ async fn mail_views_apply_folder_snooze_and_star_filters() -> gol::error::Result
             .items
             .iter()
             .any(|message| message.id == "msg_alice_1")
+    );
+    assert!(
+        !starred
+            .items
+            .iter()
+            .any(|message| { matches!(message.id.as_str(), "view_trash" | "msg_alice_spam_1") })
     );
     let snoozed = list_messages(
         db.as_ref(),
@@ -142,9 +207,30 @@ async fn mail_views_apply_folder_snooze_and_star_filters() -> gol::error::Result
     .await?;
     assert_eq!(receipts.items.len(), 1);
     assert_eq!(receipts.items[0].id, "msg_alice_receipt");
+    for (view, expected_id) in [
+        (MailView::Sent, "view_sent"),
+        (MailView::Drafts, "view_draft"),
+        (MailView::Scheduled, "view_scheduled"),
+        (MailView::Archived, "msg_alice_2"),
+        (MailView::Trash, "view_trash"),
+    ] {
+        let page = list_messages(
+            db.as_ref(),
+            &scope,
+            &view,
+            Some("mb_alice"),
+            gol::PageRequest::default(),
+            now,
+        )
+        .await?;
+        assert!(page.items.iter().any(|message| message.id == expected_id));
+    }
 
     let counts = message_counts(db.as_ref(), &scope, Some("mb_alice"), now).await?;
     assert_eq!(counts.snoozed, 1);
+    assert_eq!(counts.scheduled, 1);
+    assert_eq!(counts.drafts, 1);
+    assert_eq!(counts.trash, 1);
     assert_eq!(counts.spam_unread, 2);
     assert_eq!(counts.folders.get("receipts"), Some(&1));
     Ok(())
@@ -168,13 +254,77 @@ async fn typed_views_reject_mailboxes_outside_the_resolved_scope() -> gol::error
 }
 
 #[tokio::test]
-async fn mail_view_apis_cover_folder_snooze_spam_and_message_metadata() {
-    let app = seeded_app().await;
+async fn mail_view_apis_cover_folder_snooze_spam_and_message_metadata() -> gol::error::Result<()> {
+    let (app, db, store) = seeded_app().await;
+    add_message(
+        db.as_ref(),
+        "msg_bob_trash",
+        "mb_bob",
+        "trash",
+        1_764_671_010,
+    )
+    .await?;
+    add_message(
+        db.as_ref(),
+        "msg_nav_newest",
+        "mb_alice",
+        "inbox",
+        1_764_671_020,
+    )
+    .await?;
+    add_message(
+        db.as_ref(),
+        "msg_nav_oldest",
+        "mb_alice",
+        "inbox",
+        1_764_671_015,
+    )
+    .await?;
+    add_message(
+        db.as_ref(),
+        "msg_bulk_actions",
+        "mb_alice",
+        "inbox",
+        1_764_671_005,
+    )
+    .await?;
+    add_message(
+        db.as_ref(),
+        "msg_alice_trash",
+        "mb_alice",
+        "trash",
+        1_764_671_002,
+    )
+    .await?;
+    add_message(
+        db.as_ref(),
+        "msg_spam_delete",
+        "mb_alice",
+        "spam",
+        1_764_671_001,
+    )
+    .await?;
     let alice_cookie = login(&app, DEMO_ALICE_EMAIL).await;
     let alice_headers = [
         ("cookie", alice_cookie.as_str()),
         ("origin", "http://localhost:8787"),
     ];
+    let counts = app
+        .get(
+            "/api/messages/counts?mailbox_id=mb_alice",
+            &[("cookie", &alice_cookie)],
+        )
+        .await;
+    assert_eq!(counts.status(), StatusCode::OK);
+    let counts_json: Value = serde_json::from_slice(counts.body()).unwrap_or_default();
+    assert_eq!(counts_json["inbox_unread"], 4);
+    assert_eq!(counts_json["starred"], 1);
+    assert_eq!(counts_json["snoozed"], 1);
+    assert_eq!(counts_json["scheduled"], 0);
+    assert_eq!(counts_json["drafts"], 0);
+    assert_eq!(counts_json["spam_unread"], 3);
+    assert_eq!(counts_json["trash"], 1);
+    assert_eq!(counts_json["folders"]["receipts"], 1);
 
     let create = app
         .post_json(
@@ -200,12 +350,6 @@ async fn mail_view_apis_cover_folder_snooze_spam_and_message_metadata() {
         )
         .await;
     assert_eq!(update.status(), StatusCode::OK);
-    assert_eq!(
-        app.delete(&format!("/api/folders/{folder_id}"), &alice_headers)
-            .await
-            .status(),
-        StatusCode::OK
-    );
     let folders = app.get("/api/folders", &[("cookie", &alice_cookie)]).await;
     let folders_json: Value = serde_json::from_slice(folders.body()).unwrap_or_default();
     let spam_folder_id = folders_json["folders"]
@@ -223,6 +367,34 @@ async fn mail_view_apis_cover_folder_snooze_spam_and_message_metadata() {
             .status(),
         StatusCode::UNPROCESSABLE_ENTITY
     );
+    assert_eq!(
+        app.put_json(
+            &format!("/api/folders/{spam_folder_id}"),
+            &serde_json::json!({"name": "Not Spam"}),
+            &alice_headers,
+        )
+        .await
+        .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let custom_folder_ids = folders_json["folders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|folder| folder["system_role"].is_null())
+        .filter_map(|folder| folder["id"].as_str().map(str::to_owned))
+        .collect::<Vec<_>>();
+    let reorder = app
+        .post_json(
+            "/api/folders/reorder",
+            &serde_json::json!({
+                "mailbox_id": "mb_alice",
+                "ids": custom_folder_ids.iter().rev().collect::<Vec<_>>()
+            }),
+            &alice_headers,
+        )
+        .await;
+    assert_eq!(reorder.status(), StatusCode::OK);
 
     let original = app
         .get(
@@ -231,6 +403,13 @@ async fn mail_view_apis_cover_folder_snooze_spam_and_message_metadata() {
         )
         .await;
     assert_eq!(original.status(), StatusCode::OK);
+    assert_eq!(
+        original
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("text/plain; charset=utf-8")
+    );
     assert!(String::from_utf8_lossy(original.body()).contains("X-Spam-Flag: YES"));
     let authentication = app
         .get(
@@ -240,6 +419,76 @@ async fn mail_view_apis_cover_folder_snooze_spam_and_message_metadata() {
         .await;
     assert_eq!(authentication.status(), StatusCode::OK);
 
+    let navigation = app
+        .get(
+            "/api/messages/navigation?id=msg_nav_newest&view=inbox&mailbox_id=mb_alice",
+            &[("cookie", &alice_cookie)],
+        )
+        .await;
+    assert_eq!(navigation.status(), StatusCode::OK);
+    let navigation_json: Value = serde_json::from_slice(navigation.body()).unwrap_or_default();
+    assert_eq!(navigation_json["next_id"], "msg_nav_oldest");
+    let previous_navigation = app
+        .get(
+            "/api/messages/navigation?id=msg_nav_oldest&view=inbox&mailbox_id=mb_alice",
+            &[("cookie", &alice_cookie)],
+        )
+        .await;
+    let previous_navigation_json: Value =
+        serde_json::from_slice(previous_navigation.body()).unwrap_or_default();
+    assert_eq!(previous_navigation_json["prev_id"], "msg_nav_newest");
+
+    for action in [
+        "archive", "trash", "spam", "not_spam", "inbox", "read", "unread", "star", "unstar",
+        "move", "snooze", "unsnooze",
+    ] {
+        let response = app
+            .post_json(
+                "/api/messages/bulk",
+                &serde_json::json!({
+                    "ids": ["msg_bulk_actions"],
+                    "action": action,
+                    "folder_slug": "receipts",
+                    "until": 1_764_672_000
+                }),
+                &alice_headers,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK, "bulk action {action}");
+    }
+    let forbidden_delete = app
+        .post_json(
+            "/api/messages/bulk",
+            &serde_json::json!({"ids": ["msg_bulk_actions"], "action": "delete_forever"}),
+            &alice_headers,
+        )
+        .await;
+    assert_eq!(forbidden_delete.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let trash_action = app
+        .post_json(
+            "/api/messages/bulk",
+            &serde_json::json!({"ids": ["msg_bulk_actions"], "action": "trash"}),
+            &alice_headers,
+        )
+        .await;
+    assert_eq!(trash_action.status(), StatusCode::OK);
+    let permanent_delete = app
+        .post_json(
+            "/api/messages/bulk",
+            &serde_json::json!({"ids": ["msg_bulk_actions"], "action": "delete_forever"}),
+            &alice_headers,
+        )
+        .await;
+    assert_eq!(permanent_delete.status(), StatusCode::OK);
+    let spam_delete = app
+        .post_json(
+            "/api/messages/bulk",
+            &serde_json::json!({"ids": ["msg_spam_delete"], "action": "delete_forever"}),
+            &alice_headers,
+        )
+        .await;
+    assert_eq!(spam_delete.status(), StatusCode::OK);
+
     let snooze = app
         .post_json(
             "/api/messages/msg_alice_1/snooze",
@@ -248,10 +497,54 @@ async fn mail_view_apis_cover_folder_snooze_spam_and_message_metadata() {
         )
         .await;
     assert_eq!(snooze.status(), StatusCode::OK);
+    let inbox_during_snooze = app
+        .get(
+            "/api/messages?folder=inbox&mailbox_id=mb_alice",
+            &[("cookie", &alice_cookie)],
+        )
+        .await;
+    let inbox_during_snooze: Value =
+        serde_json::from_slice(inbox_during_snooze.body()).unwrap_or_default();
+    assert!(
+        !inbox_during_snooze["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|message| message["id"] == "msg_alice_1")
+    );
+    let snoozed_view = app
+        .get(
+            "/api/messages?folder=snoozed&mailbox_id=mb_alice",
+            &[("cookie", &alice_cookie)],
+        )
+        .await;
+    let snoozed_view: Value = serde_json::from_slice(snoozed_view.body()).unwrap_or_default();
+    assert!(
+        snoozed_view["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|message| message["id"] == "msg_alice_1")
+    );
     let unsnooze = app
         .delete("/api/messages/msg_alice_1/snooze", &alice_headers)
         .await;
     assert_eq!(unsnooze.status(), StatusCode::OK);
+    let inbox_after_unsnooze = app
+        .get(
+            "/api/messages?folder=inbox&mailbox_id=mb_alice",
+            &[("cookie", &alice_cookie)],
+        )
+        .await;
+    let inbox_after_unsnooze: Value =
+        serde_json::from_slice(inbox_after_unsnooze.body()).unwrap_or_default();
+    assert!(
+        inbox_after_unsnooze["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|message| message["id"] == "msg_alice_1")
+    );
 
     let bob_cookie = login(&app, DEMO_BOB_EMAIL).await;
     let inaccessible = app
@@ -261,11 +554,146 @@ async fn mail_view_apis_cover_folder_snooze_spam_and_message_metadata() {
         )
         .await;
     assert_eq!(inaccessible.status(), StatusCode::NOT_FOUND);
+    for path in [
+        "/api/messages/msg_alice_spam_1",
+        "/api/messages/msg_alice_spam_1/authentication",
+        "/api/messages/msg_alice_spam_1/thread",
+        "/api/messages/navigation?id=msg_alice_spam_1&view=spam",
+        "/api/messages/counts?mailbox_id=mb_alice",
+    ] {
+        let response = app.get(path, &[("cookie", &bob_cookie)]).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "IDOR GET {path}");
+    }
+    let folder_idor = app
+        .put_json(
+            &format!("/api/folders/{folder_id}"),
+            &serde_json::json!({"name": "Taken Over"}),
+            &[("cookie", &bob_cookie), ("origin", "http://localhost:8787")],
+        )
+        .await;
+    assert_eq!(folder_idor.status(), StatusCode::NOT_FOUND);
+    let folder_create_idor = app
+        .post_json(
+            "/api/folders",
+            &serde_json::json!({"mailbox_id": "mb_alice", "name": "Unauthorized"}),
+            &[("cookie", &bob_cookie), ("origin", "http://localhost:8787")],
+        )
+        .await;
+    assert_eq!(folder_create_idor.status(), StatusCode::NOT_FOUND);
+    let folder_delete_idor = app
+        .delete(
+            &format!("/api/folders/{folder_id}"),
+            &[("cookie", &bob_cookie), ("origin", "http://localhost:8787")],
+        )
+        .await;
+    assert_eq!(folder_delete_idor.status(), StatusCode::NOT_FOUND);
+    let reorder_idor = app
+        .post_json(
+            "/api/folders/reorder",
+            &serde_json::json!({"mailbox_id": "mb_alice", "ids": []}),
+            &[("cookie", &bob_cookie), ("origin", "http://localhost:8787")],
+        )
+        .await;
+    assert_eq!(reorder_idor.status(), StatusCode::NOT_FOUND);
+    for (path, body) in [
+        (
+            "/api/messages/bulk",
+            serde_json::json!({"ids": ["msg_alice_1"], "action": "trash"}),
+        ),
+        (
+            "/api/messages/msg_alice_1/snooze",
+            serde_json::json!({"until": 1_764_672_000}),
+        ),
+        (
+            "/api/messages/msg_alice_1/read",
+            serde_json::json!({"is_read": true}),
+        ),
+        (
+            "/api/messages/msg_alice_1/star",
+            serde_json::json!({"is_starred": true}),
+        ),
+        (
+            "/api/messages/msg_alice_1/move",
+            serde_json::json!({"folder": "trash"}),
+        ),
+    ] {
+        let response = app
+            .post_json(
+                path,
+                &body,
+                &[("cookie", &bob_cookie), ("origin", "http://localhost:8787")],
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "IDOR POST {path}");
+    }
+    assert_eq!(
+        app.delete(
+            "/api/messages/msg_alice_1/snooze",
+            &[("cookie", &bob_cookie), ("origin", "http://localhost:8787")]
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    let empty_foreign_trash = app
+        .post_json(
+            "/api/messages/empty",
+            &serde_json::json!({"view": "trash", "mailbox_id": "mb_bob"}),
+            &alice_headers,
+        )
+        .await;
+    assert_eq!(empty_foreign_trash.status(), StatusCode::NOT_FOUND);
+    let bob_empty_alice_trash = app
+        .post_json(
+            "/api/messages/empty",
+            &serde_json::json!({"view": "trash", "mailbox_id": "mb_alice"}),
+            &[("cookie", &bob_cookie), ("origin", "http://localhost:8787")],
+        )
+        .await;
+    assert_eq!(bob_empty_alice_trash.status(), StatusCode::NOT_FOUND);
+    let empty_trash = app
+        .post_json(
+            "/api/messages/empty",
+            &serde_json::json!({"view": "trash"}),
+            &alice_headers,
+        )
+        .await;
+    let emptied_trash: Value = serde_json::from_slice(empty_trash.body()).unwrap_or_default();
+    assert_eq!(emptied_trash["deleted"], 1);
+    let trash_with_attachment = app
+        .post_json(
+            "/api/messages/bulk",
+            &serde_json::json!({"ids": ["msg_alice_1"], "action": "trash"}),
+            &alice_headers,
+        )
+        .await;
+    assert_eq!(trash_with_attachment.status(), StatusCode::OK);
+    let empty_trash = app
+        .post_json(
+            "/api/messages/empty",
+            &serde_json::json!({"view": "trash"}),
+            &alice_headers,
+        )
+        .await;
+    let emptied_trash: Value = serde_json::from_slice(empty_trash.body()).unwrap_or_default();
+    assert_eq!(emptied_trash["deleted"], 1);
+    assert!(
+        store
+            .get("attachments/mb_alice/msg_alice_1/checklist.txt")
+            .await?
+            .is_none()
+    );
+    assert_eq!(
+        app.delete(&format!("/api/folders/{folder_id}"), &alice_headers)
+            .await
+            .status(),
+        StatusCode::OK
+    );
 
     let bulk_spam = app
         .post_json(
             "/api/messages/bulk",
-            &serde_json::json!({"ids": ["msg_alice_1"], "action": "spam"}),
+            &serde_json::json!({"ids": ["msg_nav_newest"], "action": "spam"}),
             &alice_headers,
         )
         .await;
@@ -280,4 +708,20 @@ async fn mail_view_apis_cover_folder_snooze_spam_and_message_metadata() {
     assert_eq!(empty_spam.status(), StatusCode::OK);
     let emptied: Value = serde_json::from_slice(empty_spam.body()).unwrap_or_default();
     assert_eq!(emptied["deleted"], 3);
+    assert!(
+        store
+            .get("seed/original/msg_alice_spam_1.eml")
+            .await?
+            .is_none()
+    );
+    let bob_cookie = login(&app, DEMO_BOB_EMAIL).await;
+    let bob_counts = app
+        .get(
+            "/api/messages/counts?mailbox_id=mb_bob",
+            &[("cookie", &bob_cookie)],
+        )
+        .await;
+    let bob_counts: Value = serde_json::from_slice(bob_counts.body()).unwrap_or_default();
+    assert_eq!(bob_counts["trash"], 1);
+    Ok(())
 }

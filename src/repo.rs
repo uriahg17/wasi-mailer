@@ -328,7 +328,7 @@ pub async fn list_messages(
     let scoped_ids: Vec<&str> = match mailbox_id {
         Some(requested) => {
             if !scope.contains(requested) {
-                return Err(GolError::Forbidden("mailbox access denied".to_owned()));
+                return Err(GolError::NotFound("mailbox not found".to_owned()));
             }
             vec![requested]
         }

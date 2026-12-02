@@ -152,11 +152,7 @@ fn render_modals() -> &'static str {
   <div class="modal-card shortcuts-modal-card" role="dialog" aria-label="Keyboard shortcuts">
     <div class="modal-head"><strong>Keyboard shortcuts</strong><button type="button" class="ico-btn sm" data-close-modal="shortcuts-modal" aria-label="Close">×</button></div>
     <input class="input shortcuts-filter" id="shortcuts-filter" type="search" placeholder="Search shortcuts…" aria-label="Search keyboard shortcuts">
-    <div class="shortcut-grid">
-      <section><h3>Navigation</h3><p><kbd>g</kbd><kbd>i</kbd> Inbox</p><p><kbd>g</kbd><kbd>s</kbd> Starred</p><p><kbd>g</kbd><kbd>z</kbd> Snoozed</p><p><kbd>g</kbd><kbd>t</kbd> Trash</p><p><kbd>g</kbd><kbd>d</kbd> Drafts</p><p><kbd>g</kbd><kbd>a</kbd> Archive</p><p><kbd>g</kbd><kbd>!</kbd> Spam</p><p><kbd>g</kbd><kbd>x</kbd> Scheduled</p><p><kbd>g</kbd><kbd>c</kbd> Contacts</p><p><kbd>g</kbd><kbd>k</kbd> Calendar</p><p><kbd>g</kbd><kbd>f</kbd> Drive</p><p><kbd>g</kbd><kbd>,</kbd> Settings</p></section>
-      <section><h3>Messages</h3><p><kbd>j</kbd> / <kbd>k</kbd> Next / previous</p><p><kbd>o</kbd> or <kbd>Enter</kbd> Open</p><p><kbd>x</kbd> Select</p><p><kbd>s</kbd> Star</p><p><kbd>e</kbd> Archive</p><p><kbd>#</kbd> Trash</p><p><kbd>!</kbd> Spam</p><p><kbd>r</kbd> Reply</p><p><kbd>a</kbd> Reply all</p><p><kbd>f</kbd> Forward</p><p><kbd>⇧U</kbd> Mark unread</p><p><kbd>⇧I</kbd> Mark read</p><p><kbd>u</kbd> / <kbd>b</kbd> Back</p></section>
-      <section><h3>Actions</h3><p><kbd>/</kbd> Search</p><p><kbd>c</kbd> Compose</p><p><kbd>⌘K</kbd> Command palette</p><p><kbd>⌘Enter</kbd> Send</p><p><kbd>?</kbd> Show shortcuts</p><p><kbd>Esc</kbd> Close / return</p></section>
-    </div>
+    <div class="shortcut-grid"></div>
     <label class="shortcut-toggle"><input id="shortcuts-enabled" type="checkbox" checked> Enable keyboard shortcuts</label>
   </div>
 </div>
@@ -436,10 +432,6 @@ pub(super) fn render_shell_page(
       <aside class="sidebar">
         {sidebar_inner}
         <div class="sidebar-foot">
-          <button type="button" class="sidebar-acct-chip" data-open-palette title="Switch mailbox (⌘K)">
-            <span class="sidebar-acct-label">{mb_label}</span>
-            <span class="kbd">&#8984;K</span>
-          </button>
           <button type="button" class="shortcuts-trigger" data-open-shortcuts title="Shortcuts (?)">
             <span class="shortcuts-trigger-left">{ICO_KB}<span>Shortcuts</span></span>
             <span class="kbd">?</span>

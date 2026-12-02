@@ -1,5 +1,52 @@
 /* mail-gol client runtime — Linear Obsidian Dark & Crisp Light (MIT clean-room) */
 (() => {
+  const SHORTCUTS = [
+    { group: "General", keys: ["⌘K / Ctrl+K"], label: "Command palette", chord: "mod+k", action: "palette" },
+    { group: "General", keys: ["⌘Enter / Ctrl+Enter"], label: "Send", chord: "mod+enter", action: "send" },
+    { group: "General", keys: ["⌘F / Ctrl+F"], label: "Search all mail", chord: "mod+f", action: "global-search" },
+    { group: "General", keys: ["/"], label: "Search", chord: "/", action: "search" },
+    { group: "General", keys: ["?"], label: "Show shortcuts", chord: "?", action: "shortcuts" },
+    { group: "General", keys: ["Esc"], label: "Close / dismiss", chord: "Escape", action: "dismiss" },
+    { group: "General", keys: ["g"], label: "Start navigation", chord: "g", action: "sequence-prefix" },
+    ...[
+      ["i", "Inbox", "/inbox"], ["s", "Starred", "/starred"],
+      ["z", "Snoozed", "/snoozed"], ["t", "Sent", "/sent"],
+      ["d", "Drafts", "/drafts"], ["a", "Archived", "/archived"],
+      ["!", "Spam", "/spam"], ["x", "Trash", "/trash"],
+      ["c", "Contacts", "/contacts"], ["k", "Calendar", "/calendar"],
+      ["f", "Drive", "/drive"], [",", "Settings", "/settings"],
+    ].map(([key, label, href]) => ({
+      group: "Navigation", keys: ["g", key], label, sequence: ["g", key], href,
+    })),
+    { group: "Navigation", keys: ["u"], label: "Back to list", chord: "u", action: "back" },
+    ...[
+      ["j", "Next row", "next", "j"], ["k", "Previous row", "previous", "k"],
+      ["o / Enter", "Open", "open", "o|Enter"], ["x", "Select", "select", "x"],
+      ["s", "Star", "star", "s"], ["e", "Archive", "archive", "e"],
+      ["#", "Trash", "trash", "#"], ["!", "Report spam", "spam", "!"],
+      ["r", "Reply", "reply", "r"], ["a", "Reply all", "reply-all", "a"],
+      ["f", "Forward", "forward", "f"], ["⇧U", "Mark unread", "unread", "shift+u"],
+      ["⇧I", "Mark read", "read", "shift+i"], ["b", "Snooze", "snooze", "b"],
+    ].map(([key, label, action, chord]) => ({
+      group: "Messages", keys: [key], label, chord, action,
+    })),
+    { group: "Composing", keys: ["c"], label: "Compose", chord: "c", action: "compose" },
+  ];
+
+  const navigationHint = (href) =>
+    SHORTCUTS.find((shortcut) => shortcut.href === href)?.keys.join(" ") || "";
+
+  const shortcutMatches = (event, chord) => {
+    if (chord === "mod+k") return (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k";
+    if (chord === "mod+enter") return (event.metaKey || event.ctrlKey) && event.key === "Enter";
+    if (chord === "mod+f") return (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f";
+    if (chord.startsWith("shift+")) return event.shiftKey && event.key.toLowerCase() === chord.slice(6);
+    return chord.split("|").includes(event.key);
+  };
+
+  const shortcutAction = (event) =>
+    SHORTCUTS.find((shortcut) => shortcut.chord && shortcutMatches(event, shortcut.chord))?.action;
+
   const esc = (s) =>
     String(s ?? "")
       .replace(/&/g, "&amp;")
@@ -831,12 +878,12 @@
       { label: "Inbox", sub: "Navigation", href: "/inbox", hint: "g i" },
       { label: "Starred", sub: "Navigation", href: "/starred", hint: "g s" },
       { label: "Snoozed", sub: "Navigation", href: "/snoozed", hint: "g z" },
-      { label: "Scheduled", sub: "Navigation", href: "/scheduled", hint: "g x" },
-      { label: "Sent", sub: "Navigation", href: "/sent", hint: "" },
+      { label: "Scheduled", sub: "Navigation", href: "/scheduled", hint: "" },
+      { label: "Sent", sub: "Navigation", href: "/sent", hint: navigationHint("/sent") },
       { label: "Drafts", sub: "Navigation", href: "/drafts", hint: "g d" },
       { label: "Archive", sub: "Navigation", href: "/archived", hint: "g a" },
       { label: "Spam", sub: "Navigation", href: "/spam", hint: "g !" },
-      { label: "Trash", sub: "Navigation", href: "/trash", hint: "g t" },
+      { label: "Trash", sub: "Navigation", href: "/trash", hint: navigationHint("/trash") },
       { label: "Contacts", sub: "Navigation", href: "/contacts", hint: "g c" },
       { label: "Calendar", sub: "Navigation", href: "/calendar", hint: "g k" },
       { label: "Drive", sub: "Navigation", href: "/drive", hint: "g f" },
@@ -958,8 +1005,24 @@
     const modal = document.getElementById("shortcuts-modal");
     const toggle = document.getElementById("shortcuts-enabled");
     const filter = document.getElementById("shortcuts-filter");
+    const grid = document.querySelector(".shortcut-grid");
     if (!modal) return;
     if (toggle) toggle.checked = document.body.dataset.shortcuts !== "off";
+    if (grid) {
+      const groups = new Map();
+      SHORTCUTS.forEach((shortcut) => {
+        if (!groups.has(shortcut.group)) groups.set(shortcut.group, []);
+        groups.get(shortcut.group).push(shortcut);
+      });
+      grid.innerHTML = Array.from(groups, ([group, shortcuts]) =>
+        '<section><h3>' + esc(group) + '</h3>' +
+        shortcuts.map((shortcut) =>
+          '<p><span class="shortcut-keys">' +
+          shortcut.keys.map((key) => '<kbd>' + esc(key) + '</kbd>').join(" ") +
+          '</span> ' + esc(shortcut.label) + '</p>'
+        ).join("") + '</section>'
+      ).join("");
+    }
     if (filter) {
       filter.value = "";
       filter.oninput = () => {
@@ -1674,8 +1737,7 @@
       tag === "textarea" ||
       tag === "select" ||
       document.activeElement?.isContentEditable;
-    const modifier = e.metaKey || e.ctrlKey;
-    if (e.key === "Escape") {
+    if (shortcutAction(e) === "dismiss") {
       const hadOverlay = document.querySelector(".modal-backdrop.open, .lightbox-backdrop.open");
       document.querySelectorAll(".modal-backdrop.open, .lightbox-backdrop.open").forEach((m) => m.classList.remove("open"));
       if (!hadOverlay) {
@@ -1699,33 +1761,34 @@
       return;
     }
     if (document.body.dataset.shortcuts === "off") return;
-    if (modifier && e.key.toLowerCase() === "k") {
+    const action = shortcutAction(e);
+    if (action === "palette") {
       e.preventDefault();
       openPalette();
       return;
     }
-    if (modifier && e.key === "Enter") {
+    if (action === "send") {
       const compose = document.querySelector("#compose-form");
       if (compose) { e.preventDefault(); compose.requestSubmit(); }
       return;
     }
-    if (modifier && e.key.toLowerCase() === "f") {
+    if (action === "global-search") {
       e.preventDefault();
       openSearchModal(e.shiftKey);
       return;
     }
     if (inInput) return;
-    if (e.key === "?") {
+    if (action === "shortcuts") {
       e.preventDefault();
       openShortcuts();
       return;
     }
-    if (e.key === "/") {
+    if (action === "search") {
       e.preventDefault();
       openSearchModal(false);
       return;
     }
-    if (e.key === "g") {
+    if (action === "sequence-prefix") {
       e.preventDefault();
       window.mailGolSequencePending = true;
       clearTimeout(window.mailGolSequenceTimer);
@@ -1748,13 +1811,10 @@
       window.mailGolSequencePending = false;
       clearTimeout(window.mailGolSequenceTimer);
       document.getElementById("key-sequence-hint")?.remove();
-      const destinations = {
-        i: "/inbox", s: "/starred", z: "/snoozed", t: "/trash",
-        d: "/drafts", a: "/archived", "!": "/spam", x: "/scheduled",
-        c: "/contacts", k: "/calendar", f: "/drive", ",": "/settings",
-      };
-      const destination = destinations[e.key.toLowerCase()];
-      if (destination) pjaxNavigate(destination);
+      const shortcut = SHORTCUTS.find((entry) =>
+        entry.sequence?.[1] === e.key.toLowerCase()
+      );
+      if (shortcut?.href) pjaxNavigate(shortcut.href);
       return;
     }
     const rows = Array.from(document.querySelectorAll(".msg-row"));
@@ -1768,39 +1828,38 @@
       return rows[next];
     };
     const selected = currentRow || rows[0];
-    if (e.key === "j" || e.key === "k") {
+    if (action === "next" || action === "previous") {
       e.preventDefault();
-      moveSelection(e.key === "j" ? 1 : -1);
-    } else if (e.key === "o" || e.key === "Enter") {
+      moveSelection(action === "next" ? 1 : -1);
+    } else if (action === "open") {
       e.preventDefault();
       selected?.querySelector("[data-live-msg]")?.click();
-    } else if (e.key === "x") {
+    } else if (action === "select") {
       const checkbox = selected?.querySelector(".row-check");
       if (checkbox) { checkbox.checked = !checkbox.checked; syncBulkToolbar(); }
-    } else if (e.key === "s") {
+    } else if (action === "star") {
       selected?.querySelector("[data-star-btn]")?.click();
-    } else if (e.key === "e" || e.key === "#" || e.key === "!") {
+    } else if (action === "archive" || action === "trash" || action === "spam") {
       const id = selected?.dataset.msgRow;
-      const action = e.key === "e" ? "archive" : e.key === "#" ? "trash" : "spam";
       if (id) fetch("/api/messages/bulk", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ids: [id], action }),
       }).then(() => selected.remove());
-    } else if (e.key === "r" || e.key === "a" || e.key === "f") {
+    } else if (action === "reply" || action === "reply-all" || action === "forward") {
       const id = selected?.dataset.msgRow || document.querySelector("[data-msg-id]")?.dataset.msgId;
-      if (id) pjaxNavigate("/compose?reply_to=" + encodeURIComponent(id) + (e.key === "f" ? "&forward=1" : ""));
-    } else if (e.shiftKey && e.key.toLowerCase() === "u") {
+      if (id) pjaxNavigate("/compose?reply_to=" + encodeURIComponent(id) + (action === "forward" ? "&forward=1" : ""));
+    } else if (action === "unread") {
       if (selected?.dataset.msgRow) fetch("/api/messages/bulk", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ids: [selected.dataset.msgRow], action: "unread" }),
       });
-    } else if (e.shiftKey && e.key.toLowerCase() === "i") {
+    } else if (action === "read") {
       if (selected?.dataset.msgRow) fetch("/api/messages/bulk", {
         method: "POST", headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ ids: [selected.dataset.msgRow], action: "read" }),
       });
-    } else if (e.key === "u" || e.key === "b") {
+    } else if (action === "back") {
       if (document.body.classList.contains("reader-open")) {
         document.body.classList.remove("reader-open");
       } else if (window.location.pathname.startsWith("/messages/")) {
@@ -1808,7 +1867,12 @@
       } else {
         pjaxNavigate("/inbox");
       }
-    } else if (e.key.toLowerCase() === "c") {
+    } else if (action === "snooze") {
+      const id = selected?.dataset.msgRow || document.querySelector("[data-msg-id]")?.dataset.msgId;
+      const anchor = document.querySelector("[data-msg-action='snooze']") ||
+        selected?.querySelector("[data-row-act='snooze']");
+      if (id && anchor) openSnoozeMenu(anchor, [id]);
+    } else if (action === "compose") {
       pjaxNavigate("/compose");
     }
   });
