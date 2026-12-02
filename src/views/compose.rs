@@ -132,8 +132,10 @@ pub fn render_compose_page(
       {reply_input}
       {draft_input}
       <div><label class="field-label" for="mailbox_id">From</label><select class="select" id="mailbox_id" name="mailbox_id">{from_opts}</select></div>
-      <div class="compose-recipient-row"><label class="field-label" for="to">To</label><div class="compose-recipient-entry"><div id="to-chips" class="compose-chips"></div><input class="input" id="to-entry" type="email" list="contact-suggestions" placeholder="Name or email, then Enter"></div><input type="hidden" id="to" name="to" value="{to}" required><datalist id="contact-suggestions"></datalist></div>
-      <div class="compose-recipient-toggles"><button type="button" class="text-btn" data-recipient-toggle="cc">Cc</button><button type="button" class="text-btn" data-recipient-toggle="bcc">Bcc</button></div>
+      <div class="compose-recipient-row">
+        <div class="compose-recipient-heading"><label class="field-label" for="to">To</label><div class="compose-recipient-toggles"><button type="button" class="text-link-btn" data-recipient-toggle="cc">Cc</button><button type="button" class="text-link-btn" data-recipient-toggle="bcc">Bcc</button></div></div>
+        <div class="compose-recipient-entry"><div id="to-chips" class="compose-chips"></div><input class="input" id="to-entry" type="email" list="contact-suggestions" placeholder="Name or email, then Enter"></div><input type="hidden" id="to" name="to" value="{to}" required><datalist id="contact-suggestions"></datalist>
+      </div>
       <div class="compose-recipient-fields">
         <div id="cc-row"{cc_hidden}><label class="field-label" for="cc">Cc</label><input class="input" id="cc" name="cc" type="text" value="{cc}"></div>
         <div id="bcc-row"{bcc_hidden}><label class="field-label" for="bcc">Bcc</label><input class="input" id="bcc" name="bcc" type="text" value="{bcc}"></div>
@@ -141,20 +143,21 @@ pub fn render_compose_page(
       <div><label class="field-label" for="subject">Subject</label><input class="input" id="subject" name="subject" type="text" value="{subject}" required></div>
       <section class="compose-editor-card" aria-label="Message editor">
         <div class="compose-toolbar" role="toolbar" aria-label="Text formatting">
-          <button type="button" data-editor-command="bold" aria-label="Bold"><strong>B</strong></button>
-          <button type="button" data-editor-command="italic" aria-label="Italic"><em>I</em></button>
-          <button type="button" data-editor-command="underline" aria-label="Underline"><u>U</u></button>
-          <button type="button" data-editor-command="insertUnorderedList" aria-label="Bulleted list">• List</button>
-          <button type="button" data-editor-command="insertOrderedList" aria-label="Numbered list">1. List</button>
-          <button type="button" data-editor-command="createLink" aria-label="Insert link">Link</button>
-          <button type="button" data-editor-command="formatBlock" data-editor-value="blockquote" aria-label="Quote">Quote</button>
-          <button type="button" data-editor-command="formatBlock" data-editor-value="pre" aria-label="Code">Code</button>
-          <button type="button" id="compose-template-toggle">Templates</button>
+          <button type="button" class="ico-btn sm" data-editor-command="bold" aria-label="Bold" title="Bold (⌘B)">{ICO_BOLD}</button>
+          <button type="button" class="ico-btn sm" data-editor-command="italic" aria-label="Italic" title="Italic (⌘I)">{ICO_ITALIC}</button>
+          <button type="button" class="ico-btn sm" data-editor-command="underline" aria-label="Underline" title="Underline (⌘U)">{ICO_UNDERLINE}</button>
+          <button type="button" class="ico-btn sm" data-editor-command="insertUnorderedList" aria-label="Bulleted list" title="Bulleted list">{ICO_LIST_BULLET}</button>
+          <button type="button" class="ico-btn sm" data-editor-command="insertOrderedList" aria-label="Numbered list" title="Numbered list">{ICO_LIST_NUMBERED}</button>
+          <button type="button" class="ico-btn sm" data-editor-command="createLink" aria-label="Insert link" title="Insert link (⌘K)">{ICO_LINK}</button>
+          <button type="button" class="ico-btn sm" data-editor-command="formatBlock" data-editor-value="blockquote" aria-label="Quote" title="Quote">{ICO_QUOTE}</button>
+          <button type="button" class="ico-btn sm" data-editor-command="formatBlock" data-editor-value="pre" aria-label="Code" title="Code">{ICO_CODE}</button>
+          <button type="button" class="ico-btn sm" id="compose-template-toggle" aria-label="Templates" title="Templates">{ICO_TEMPLATE}</button>
+          <button type="button" class="ico-btn sm" id="compose-attach" aria-label="Attach files" title="Attach files">{ICO_PAPERCLIP}</button>
         </div>
         <div id="body_editor" class="compose-editor" contenteditable="true" role="textbox" aria-multiline="true" aria-label="Message body">{safe_body_html}</div>
         <textarea class="textarea compose-fallback-body" id="body_text" name="body_text">{body}</textarea>
         <input type="hidden" id="body_html" name="body_html">
-        <div class="compose-attachments"><label class="text-btn" for="compose-attachments">Attach files</label><input id="compose-attachments" type="file" multiple><div id="compose-attachment-list" aria-live="polite"></div><div id="compose-dropzone">Drop attachments here · Paste images to insert inline</div></div>
+        <div class="compose-attachments"><input id="compose-attachments" type="file" multiple hidden><div id="compose-attachment-list" class="compose-attachment-list" aria-live="polite"></div><div id="compose-dropzone" hidden>Drop files to attach</div></div>
       </section>
       <div class="compose-popover" id="template-popover" hidden>
         <div class="compose-popover-head"><strong>Templates</strong><button type="button" class="ico-btn sm" data-popover-close="template-popover" aria-label="Close templates">×</button></div>
@@ -171,11 +174,13 @@ pub fn render_compose_page(
       </div>
       <input type="hidden" id="send_at" name="send_at">
       <div class="compose-actions">
-        <button type="submit" class="pill-btn primary" id="compose-send">{ICO_SEND}<span>Send</span></button>
-        <button type="button" class="pill-btn" id="compose-send-later">Send later</button>
-        <a class="pill-btn" href="/inbox">Discard</a>
+        <div class="compose-send-split">
+          <button type="submit" class="pill-btn primary compose-send-main" id="compose-send">{ICO_SEND}<span>Send</span></button>
+          <button type="button" class="pill-btn primary compose-send-more" id="compose-send-later" aria-label="Send later" title="Send later">{ICO_CHEV_D}</button>
+        </div>
+        <button type="button" class="ico-btn sm danger" id="compose-discard" aria-label="Discard draft" title="Discard draft">{ICO_TRASH}</button>
+        <span class="compose-status" id="compose-status" role="status" aria-live="polite"></span>
       </div>
-      <div class="compose-status" id="compose-status" role="status" aria-live="polite"></div>
     </form>
   </div>
 </main>"#,

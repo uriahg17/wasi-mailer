@@ -1889,4 +1889,94 @@ CREATE TABLE email_templates (
 ",
         ),
     },
+    Migration {
+        version: "0025",
+        name: "reader_tracking_followups_and_draft_inline_attachments",
+        sqlite_sql: r"
+ALTER TABLE attachments ADD COLUMN content_id TEXT;
+CREATE TABLE message_tracking (
+    message_id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE message_opens (
+    id TEXT PRIMARY KEY NOT NULL,
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    opened_at INTEGER NOT NULL,
+    user_agent TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX idx_message_opens_message_time ON message_opens(message_id, opened_at);
+CREATE TABLE follow_ups (
+    id TEXT PRIMARY KEY NOT NULL,
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL,
+    due_at INTEGER NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at INTEGER NOT NULL,
+    triggered_at INTEGER
+);
+CREATE INDEX idx_follow_ups_due ON follow_ups(status, due_at);
+",
+        postgres_sql: Some(
+            r"
+ALTER TABLE attachments ADD COLUMN IF NOT EXISTS content_id TEXT;
+CREATE TABLE IF NOT EXISTS message_tracking (
+    message_id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS message_opens (
+    id TEXT PRIMARY KEY NOT NULL,
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    opened_at BIGINT NOT NULL,
+    user_agent TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_message_opens_message_time ON message_opens(message_id, opened_at);
+CREATE TABLE IF NOT EXISTS follow_ups (
+    id TEXT PRIMARY KEY NOT NULL,
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    thread_id TEXT NOT NULL,
+    due_at BIGINT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at BIGINT NOT NULL,
+    triggered_at BIGINT
+);
+CREATE INDEX IF NOT EXISTS idx_follow_ups_due ON follow_ups(status, due_at);
+",
+        ),
+        mysql_sql: Some(
+            r"
+ALTER TABLE attachments ADD COLUMN content_id VARCHAR(255) NULL;
+CREATE TABLE message_tracking (
+    message_id VARCHAR(64) PRIMARY KEY NOT NULL,
+    token_hash VARCHAR(64) NOT NULL UNIQUE,
+    created_at BIGINT NOT NULL,
+    FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+);
+CREATE TABLE message_opens (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    message_id VARCHAR(64) NOT NULL,
+    opened_at BIGINT NOT NULL,
+    user_agent VARCHAR(255) NOT NULL DEFAULT '',
+    INDEX idx_message_opens_message_time (message_id, opened_at),
+    FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+);
+CREATE TABLE follow_ups (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    message_id VARCHAR(64) NOT NULL,
+    mailbox_id VARCHAR(64) NOT NULL,
+    thread_id VARCHAR(64) NOT NULL,
+    due_at BIGINT NOT NULL,
+    status VARCHAR(32) NOT NULL DEFAULT 'pending',
+    created_at BIGINT NOT NULL,
+    triggered_at BIGINT NULL,
+    INDEX idx_follow_ups_due (status, due_at),
+    FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE,
+    FOREIGN KEY (mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE
+);
+",
+        ),
+    },
 ];

@@ -46,6 +46,9 @@ pub struct DraftInput {
     /// Optional `References` header.
     #[serde(default)]
     pub references: Option<String>,
+    /// Attachments retained with this draft.
+    #[serde(default)]
+    pub attachments: Vec<SendAttachment>,
 }
 
 /// Request payload for sending an outbound message.
@@ -321,6 +324,7 @@ pub fn build_outbound_mime(
 /// Saves a new draft into the mailbox's `drafts` folder (requires send-capable `scope`).
 pub async fn save_draft(
     db: &dyn Database,
+    store: &dyn ObjectStore,
     send_scope: &MailboxScope,
     input: &DraftInput,
     now_unix: i64,
@@ -372,6 +376,15 @@ pub async fn save_draft(
         ],
     )
     .await?;
+    replace_draft_attachments(
+        db,
+        store,
+        &draft_id,
+        &input.mailbox_id,
+        &input.attachments,
+        now_unix,
+    )
+    .await?;
 
     Ok(DraftResult {
         id: draft_id,
@@ -383,6 +396,7 @@ pub async fn save_draft(
 /// Updates an existing draft in place (scoped to `send_scope` and `drafts` folder).
 pub async fn update_draft(
     db: &dyn Database,
+    store: &dyn ObjectStore,
     send_scope: &MailboxScope,
     draft_id: &str,
     input: &DraftInput,
@@ -437,6 +451,15 @@ pub async fn update_draft(
         ],
     )
     .await?;
+    replace_draft_attachments(
+        db,
+        store,
+        draft_id,
+        &input.mailbox_id,
+        &input.attachments,
+        now_unix,
+    )
+    .await?;
 
     Ok(DraftResult {
         id: draft_id.to_owned(),
@@ -445,9 +468,88 @@ pub async fn update_draft(
     })
 }
 
+async fn replace_draft_attachments(
+    db: &dyn Database,
+    store: &dyn ObjectStore,
+    draft_id: &str,
+    mailbox_id: &str,
+    attachments: &[SendAttachment],
+    now_unix: i64,
+) -> Result<()> {
+    if attachments.len() > 20 {
+        return Err(GolError::BadRequest(
+            "no more than 20 attachments are allowed".to_owned(),
+        ));
+    }
+    let max_bytes = load_general(db).await?.max_message_bytes();
+    let mut decoded = Vec::with_capacity(attachments.len());
+    let mut total_bytes = 0_usize;
+    for attachment in attachments {
+        if attachment.filename.trim().is_empty()
+            || attachment.filename.contains(['\r', '\n'])
+            || !attachment.content_type.contains('/')
+        {
+            return Err(GolError::BadRequest(
+                "invalid attachment metadata".to_owned(),
+            ));
+        }
+        let bytes = STANDARD
+            .decode(&attachment.data_base64)
+            .map_err(|_| GolError::BadRequest("invalid attachment data".to_owned()))?;
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if total_bytes > max_bytes {
+            return Err(GolError::PayloadTooLarge { max_bytes });
+        }
+        decoded.push(bytes);
+    }
+    for row in db
+        .query(
+            "SELECT storage_key FROM attachments WHERE message_id = ?",
+            &[SqlValue::from(draft_id)],
+        )
+        .await?
+    {
+        store.delete(&row.text("storage_key")?).await?;
+    }
+    db.execute(
+        "DELETE FROM attachments WHERE message_id = ?",
+        &[SqlValue::from(draft_id)],
+    )
+    .await?;
+    for (attachment, bytes) in attachments.iter().zip(decoded) {
+        let attachment_id = generate_opaque_token("att")?;
+        let storage_key = format!("attachments/{mailbox_id}/{draft_id}/{attachment_id}");
+        store
+            .put(
+                &storage_key,
+                Bytes::from(bytes.clone()),
+                Some(&attachment.content_type),
+            )
+            .await?;
+        db.execute(
+            "INSERT INTO attachments
+             (id, message_id, mailbox_id, filename, content_type, content_id, size_bytes, storage_key, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            &[
+                SqlValue::from(attachment_id.as_str()),
+                SqlValue::from(draft_id),
+                SqlValue::from(mailbox_id),
+                SqlValue::from(attachment.filename.as_str()),
+                SqlValue::from(attachment.content_type.as_str()),
+                SqlValue::from(attachment.content_id.clone()),
+                SqlValue::from(i64::try_from(bytes.len()).unwrap_or(i64::MAX)),
+                SqlValue::from(storage_key.as_str()),
+                SqlValue::from(now_unix),
+            ],
+        ).await?;
+    }
+    Ok(())
+}
+
 /// Deletes a draft if it belongs to a mailbox in `send_scope` and is in a `drafts` folder.
 pub async fn delete_draft(
     db: &dyn Database,
+    store: &dyn ObjectStore,
     send_scope: &MailboxScope,
     draft_id: &str,
 ) -> Result<bool> {
@@ -468,7 +570,24 @@ pub async fn delete_draft(
     for id in send_scope.mailbox_ids() {
         params.push(SqlValue::from(id.as_str()));
     }
+    let attachment_sql = format!(
+        "SELECT storage_key FROM attachments WHERE message_id = ? AND mailbox_id IN ({placeholders})"
+    );
+    let mut attachment_params = Vec::with_capacity(send_scope.mailbox_ids().len() + 1);
+    attachment_params.push(SqlValue::from(draft_id));
+    attachment_params.extend(
+        send_scope
+            .mailbox_ids()
+            .iter()
+            .map(|mailbox_id| SqlValue::from(mailbox_id.as_str())),
+    );
+    let attachment_keys = db.query(&attachment_sql, &attachment_params).await?;
     let deleted = db.execute(&sql, &params).await?;
+    if deleted > 0 {
+        for row in attachment_keys {
+            store.delete(&row.text("storage_key")?).await?;
+        }
+    }
     Ok(deleted > 0)
 }
 
@@ -673,7 +792,7 @@ async fn send_message_inner(
     .await?;
 
     if let Some(ref draft_id) = input.draft_id {
-        let _ = delete_draft(db, send_scope, draft_id).await;
+        let _ = delete_draft(db, store, send_scope, draft_id).await;
     }
 
     Ok(SendResult {

@@ -74,10 +74,10 @@ async fn login(app: &TestApp, email: &str) -> String {
     reason = "migration definitions are required for schema assertions"
 )]
 fn all_migrations_ship_sqlite_postgres_and_mysql_dialects() {
-    assert_eq!(MIGRATIONS.len(), 24);
+    assert_eq!(MIGRATIONS.len(), 25);
     assert_eq!(
         MIGRATIONS.last().map(|migration| migration.version),
-        Some("0024")
+        Some("0025")
     );
     for m in MIGRATIONS {
         assert!(

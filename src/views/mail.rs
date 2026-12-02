@@ -108,11 +108,16 @@ fn render_message_rows(
         } else {
             String::new()
         };
+        let href = if m.folder_slug == "drafts" {
+            format!("/compose?draft_id={}", encode_text(&m.id))
+        } else {
+            format!("/messages/{}", encode_text(&m.id))
+        };
         rows.push_str(&format!(
             r#"<div class="msg-row{unread_cls}" data-msg-row="{id}" data-unread="{is_unread}" data-starred="{is_starred}" data-has-att="{has_att}">
   <label class="row-check-wrap" title="Select"><input type="checkbox" class="row-check" data-msg-check="{id}" aria-label="Select message"></label>
   <button type="button" class="{star_cls}" data-star-btn="{id}" data-starred="{is_starred}" title="Star" aria-label="Star message">{star_ico}</button>
-  <a class="msg-link" href="/messages/{id}" data-live-msg="{id}" data-msg-subject="{subject}">
+  <a class="msg-link" href="{href}" data-live-msg="{id}" data-msg-subject="{subject}">
     <span class="msg-sender-line"><span class="msg-sender">{sender}</span>{acct_pill}{att_ico}</span>
     <span class="msg-subject">{subject}{thread_count}{delivery_chip}</span>
     <span class="msg-snippet">{snippet}</span>
@@ -132,6 +137,7 @@ fn render_message_rows(
             is_unread = if m.is_read { "0" } else { "1" },
             is_starred = if m.is_starred { "1" } else { "0" },
             has_att = if m.attachment_count > 0 { "1" } else { "0" },
+            href = href,
             sender = encode_text(sender),
             subject = encode_text(&m.subject),
             thread_count = thread_count,

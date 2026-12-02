@@ -1104,6 +1104,7 @@ async fn call_tool(
                 body_html: None,
                 in_reply_to: None,
                 references: None,
+                attachments: Vec::new(),
             };
             let send_scope = resolve_mailbox_scope(
                 state.db.as_ref(),
@@ -1113,6 +1114,7 @@ async fn call_tool(
             .await?;
             let result = save_draft(
                 state.db.as_ref(),
+                state.store.as_ref(),
                 &send_scope,
                 &draft,
                 state.clock.now_unix(),

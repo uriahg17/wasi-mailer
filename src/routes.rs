@@ -45,8 +45,8 @@ use crate::mfa::{
     verify_mfa_or_recovery, verify_passkey_assertion,
 };
 use crate::outbound::{
-    DraftInput, SendInput, delete_draft, retry_outbound_job, save_draft, send_message,
-    send_message_from_alias, update_draft,
+    DraftInput, SendInput, delete_draft, process_outbound_job, retry_outbound_job, save_draft,
+    send_message, send_message_from_alias, update_draft,
 };
 use crate::pim::{
     CalendarEventInput, ContactInput, create_calendar_event, create_contact, delete_calendar_event,
@@ -2112,11 +2112,23 @@ async fn handle_ses_inbound(state: &AppState, req: &Request) -> Result<Response>
 }
 
 async fn enqueue_outbound_message(state: &AppState, message_id: &str) -> Result<()> {
+    let now = state.clock.now_unix();
+    let due_at = state
+        .db
+        .query_one(
+            "SELECT next_attempt_at FROM outbound_jobs WHERE message_id = ? AND status = 'queued'",
+            &[gol::db::SqlValue::from(message_id)],
+        )
+        .await?
+        .and_then(|row| row.opt_i64("next_attempt_at").ok().flatten())
+        .unwrap_or(now);
+    let delay_seconds = due_at.saturating_sub(now).max(0);
     #[cfg(target_arch = "wasm32")]
     {
         let payload = serde_json::to_vec(&serde_json::json!({
             "kind": "outbound",
-            "message_id": message_id
+            "message_id": message_id,
+            "delaySeconds": delay_seconds
         }))
         .map_err(|error| GolError::Internal(format!("serialize outbound job: {error}")))?;
         state
@@ -2126,7 +2138,25 @@ async fn enqueue_outbound_message(state: &AppState, message_id: &str) -> Result<
     }
     #[cfg(not(target_arch = "wasm32"))]
     {
-        let _ = (state, message_id);
+        let db = Arc::clone(&state.db);
+        let store = Arc::clone(&state.store);
+        let transport = Arc::clone(&state.transport_resolver);
+        let clock = Arc::clone(&state.clock);
+        let id = message_id.to_owned();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(
+                u64::try_from(delay_seconds).unwrap_or(0),
+            ))
+            .await;
+            let _ = process_outbound_job(
+                db.as_ref(),
+                store.as_ref(),
+                transport.as_ref(),
+                &id,
+                clock.now_unix(),
+            )
+            .await;
+        });
     }
     Ok(())
 }
@@ -7393,6 +7423,113 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
+    // GET /api/drafts/:id returns a saved draft and its stored attachments.
+    let s = Arc::clone(&state);
+    let router = router.get("/api/drafts/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let scope = match resolve_mailbox_scope(
+                s.db.as_ref(),
+                &user.id,
+                MailboxPermission::SendOnBehalf,
+            )
+            .await
+            {
+                Ok(scope) => scope,
+                Err(error) => return error.into_response(),
+            };
+            if scope.mailbox_ids().is_empty() {
+                return GolError::NotFound("draft not found".to_owned()).into_response();
+            }
+            let placeholders = std::iter::repeat_n("?", scope.mailbox_ids().len())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let mut params = vec![gol::db::SqlValue::from(id.as_str())];
+            params.extend(
+                scope
+                    .mailbox_ids()
+                    .iter()
+                    .map(|mailbox_id| gol::db::SqlValue::from(mailbox_id.as_str())),
+            );
+            let sql = format!(
+                "SELECT id, mailbox_id, recipient_addresses, cc_addresses, bcc_addresses,
+                        subject, body_text, body_html, in_reply_to, references_header
+                 FROM messages WHERE id = ? AND mailbox_id IN ({placeholders})
+                   AND folder_id IN (SELECT id FROM folders WHERE slug = 'drafts')"
+            );
+            let row = match s.db.query_one(&sql, &params).await {
+                Ok(Some(row)) => row,
+                Ok(None) => {
+                    return GolError::NotFound("draft not found".to_owned()).into_response();
+                }
+                Err(error) => return error.into_response(),
+            };
+            let attachment_rows = match s
+                .db
+                .query(
+                    "SELECT filename, content_type, content_id, storage_key
+                 FROM attachments WHERE message_id = ? ORDER BY created_at, id",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                )
+                .await
+            {
+                Ok(rows) => rows,
+                Err(error) => return error.into_response(),
+            };
+            let mut attachments = Vec::with_capacity(attachment_rows.len());
+            for attachment in attachment_rows {
+                let key = match attachment.text("storage_key") {
+                    Ok(key) => key,
+                    Err(error) => return error.into_response(),
+                };
+                let object = match s.store.get(&key).await {
+                    Ok(Some(object)) => object,
+                    Ok(None) => {
+                        return GolError::NotFound("draft attachment not found".to_owned())
+                            .into_response();
+                    }
+                    Err(error) => return error.into_response(),
+                };
+                attachments.push(serde_json::json!({
+                    "filename": attachment.text("filename").unwrap_or_default(),
+                    "content_type": attachment.text("content_type").unwrap_or_default(),
+                    "content_id": attachment.opt_text("content_id").ok().flatten(),
+                    "data_base64": base64::engine::general_purpose::STANDARD.encode(&object.bytes),
+                }));
+            }
+            let addresses = |value: String| {
+                value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|address| !address.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect::<Vec<_>>()
+            };
+            Json(serde_json::json!({
+                "id": row.text("id").unwrap_or_default(),
+                "mailbox_id": row.text("mailbox_id").unwrap_or_default(),
+                "to": addresses(row.text("recipient_addresses").unwrap_or_default()),
+                "cc": addresses(row.text("cc_addresses").unwrap_or_default()),
+                "bcc": addresses(row.text("bcc_addresses").unwrap_or_default()),
+                "subject": row.text("subject").unwrap_or_default(),
+                "body_text": row.text("body_text").unwrap_or_default(),
+                "body_html": row.opt_text("body_html").ok().flatten().unwrap_or_default(),
+                "in_reply_to": row.opt_text("in_reply_to").ok().flatten(),
+                "references": row.opt_text("references_header").ok().flatten(),
+                "attachments": attachments,
+            }))
+            .into_response()
+        }
+    })?;
+
     // POST /api/drafts
     let s = Arc::clone(&state);
     let router = router.post("/api/drafts", move |req| {
@@ -7419,7 +7556,15 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(sc) => sc,
                 Err(e) => return e.into_response(),
             };
-            match save_draft(s.db.as_ref(), &send_scope, &input, s.clock.now_unix()).await {
+            match save_draft(
+                s.db.as_ref(),
+                s.store.as_ref(),
+                &send_scope,
+                &input,
+                s.clock.now_unix(),
+            )
+            .await
+            {
                 Ok(res) => {
                     let mut resp = Json(res).into_response();
                     *resp.status_mut() = StatusCode::CREATED;
@@ -7462,6 +7607,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             match update_draft(
                 s.db.as_ref(),
+                s.store.as_ref(),
                 &send_scope,
                 &draft_id,
                 &input,
@@ -7498,7 +7644,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(sc) => sc,
                 Err(e) => return e.into_response(),
             };
-            match delete_draft(s.db.as_ref(), &send_scope, &draft_id).await {
+            match delete_draft(s.db.as_ref(), s.store.as_ref(), &send_scope, &draft_id).await {
                 Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),
                 Ok(false) => GolError::NotFound("draft not found".to_owned()).into_response(),
                 Err(e) => e.into_response(),
@@ -7932,6 +8078,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 mailbox_id: Option<String>,
                 to: Option<String>,
                 reply_to: Option<String>,
+                draft_id: Option<String>,
             }
             let Ok(user) = authenticate(&s, &req).await else {
                 return Redirect::found("/").into_response();
@@ -7979,6 +8126,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .or_else(|| sendable.first().map(|m| m.id.clone()))
                     .unwrap_or_default(),
                 to: cq.to.unwrap_or_default(),
+                draft_id: cq.draft_id.clone(),
                 ..ComposePrefill::default()
             };
             if let Some(reply_id) = cq.reply_to

@@ -289,6 +289,27 @@ const ADDITIONAL_BACKUP_TABLES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "message_tracking",
+        &["message_id", "token_hash", "created_at"],
+    ),
+    (
+        "message_opens",
+        &["id", "message_id", "opened_at", "user_agent"],
+    ),
+    (
+        "follow_ups",
+        &[
+            "id",
+            "message_id",
+            "mailbox_id",
+            "thread_id",
+            "due_at",
+            "status",
+            "created_at",
+            "triggered_at",
+        ],
+    ),
+    (
         "invites",
         &[
             "id",

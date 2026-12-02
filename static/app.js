@@ -2285,6 +2285,7 @@
     let recipients = (to?.value || "").split(",").map((address) => address.trim()).filter(Boolean);
     const contacts = [];
     const inlineFiles = [];
+    const draftAttachments = [];
     const cleanHtml = (html) => {
       const documentHtml = new DOMParser().parseFromString(html, "text/html");
       documentHtml.querySelectorAll("script,style,iframe,object,embed,form").forEach((node) => node.remove());
@@ -2363,6 +2364,7 @@
         if (!row.hidden) row.querySelector("input")?.focus();
       });
     });
+    document.getElementById("compose-attach")?.addEventListener("click", () => attachmentInput?.click());
     document.querySelectorAll("[data-editor-command]").forEach((button) => {
       button.addEventListener("click", () => {
         editor.focus();
@@ -2375,6 +2377,18 @@
           document.execCommand(command, false, value);
         }
       });
+    });
+    editor.addEventListener("keydown", (event) => {
+      if (!(event.metaKey || event.ctrlKey)) return;
+      const command = ({ b: "bold", i: "italic", u: "underline", k: "createLink" })[event.key.toLowerCase()];
+      if (!command) return;
+      event.preventDefault();
+      if (command === "createLink") {
+        const url = window.prompt("Link URL");
+        if (url && /^https?:\/\//i.test(url)) document.execCommand(command, false, url);
+      } else {
+        document.execCommand(command);
+      }
     });
     editor.addEventListener("paste", (event) => {
       const imageFiles = [...(event.clipboardData?.items || [])]
@@ -2398,20 +2412,88 @@
     });
     const dropzone = document.getElementById("compose-dropzone");
     const attachmentInput = document.getElementById("compose-attachments");
-    const updateAttachmentList = () => {
-      document.getElementById("compose-attachment-list").textContent = [
-        ...Array.from(attachmentInput?.files || []).map((file) => file.name),
-        ...inlineFiles.map((entry) => entry.file.name),
-      ].join(" · ");
+    const editorCard = document.querySelector(".compose-editor-card");
+    const removeFile = (kind, index) => {
+      if (kind === "draft") {
+        draftAttachments.splice(index, 1);
+      } else if (kind === "inline") {
+        const [entry] = inlineFiles.splice(index, 1);
+        editor.querySelectorAll(`img[src="cid:${CSS.escape(entry.cid)}"]`).forEach((image) => image.remove());
+      } else if (attachmentInput) {
+        const transfer = new DataTransfer();
+        [...attachmentInput.files].forEach((file, fileIndex) => {
+          if (fileIndex !== index) transfer.items.add(file);
+        });
+        attachmentInput.files = transfer.files;
+      }
+      updateAttachmentList();
     };
+    const updateAttachmentList = () => {
+      const list = document.getElementById("compose-attachment-list");
+      list.replaceChildren();
+      const files = [
+        ...draftAttachments.map((file, index) => ({ file, kind: "draft", index })),
+        ...Array.from(attachmentInput?.files || []).map((file, index) => ({ file, kind: "file", index })),
+        ...inlineFiles.map((entry, index) => ({ file: entry.file, kind: "inline", index })),
+      ];
+      files.forEach(({ file, kind, index }) => {
+        const pill = document.createElement("span");
+        pill.className = "compose-attachment-pill";
+        pill.append(document.createTextNode(file.filename || file.name));
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "ico-btn sm";
+        remove.setAttribute("aria-label", `Remove ${file.filename || file.name}`);
+        remove.title = `Remove ${file.filename || file.name}`;
+        remove.textContent = "×";
+        remove.addEventListener("click", () => removeFile(kind, index));
+        pill.append(remove);
+        list.append(pill);
+      });
+    };
+    if (autosaveId) {
+      settingsJson(`/api/drafts/${encodeURIComponent(autosaveId)}`).then((draft) => {
+        if (draft.mailbox_id && [...mailbox.options].some((option) => option.value === draft.mailbox_id)) {
+          mailbox.value = draft.mailbox_id;
+          mailbox.dispatchEvent(new Event("change"));
+        }
+        recipients = draft.to || [];
+        renderRecipients();
+        document.getElementById("cc").value = (draft.cc || []).join(", ");
+        document.getElementById("bcc").value = (draft.bcc || []).join(", ");
+        if (draft.cc?.length) document.getElementById("cc-row").hidden = false;
+        if (draft.bcc?.length) document.getElementById("bcc-row").hidden = false;
+        document.getElementById("subject").value = draft.subject || "";
+        editor.innerHTML = cleanHtml(draft.body_html || "");
+        draftAttachments.push(...(draft.attachments || []));
+        updateAttachmentList();
+      }).catch(() => {
+        if (status) status.textContent = "This draft could not be loaded.";
+      });
+    }
     attachmentInput?.addEventListener("change", updateAttachmentList);
-    dropzone?.addEventListener("dragover", (event) => event.preventDefault());
-    dropzone?.addEventListener("drop", (event) => {
+    editorCard?.addEventListener("dragenter", (event) => {
+      if (![...(event.dataTransfer?.types || [])].includes("Files")) return;
+      event.preventDefault();
+      dropzone.hidden = false;
+    });
+    editorCard?.addEventListener("dragover", (event) => {
+      if (![...(event.dataTransfer?.types || [])].includes("Files")) return;
+      event.preventDefault();
+      dropzone.hidden = false;
+    });
+    editorCard?.addEventListener("dragleave", (event) => {
+      if (!editorCard.contains(event.relatedTarget)) dropzone.hidden = true;
+    });
+    editorCard?.addEventListener("drop", (event) => {
       event.preventDefault();
       if (attachmentInput && event.dataTransfer?.files) {
-        attachmentInput.files = event.dataTransfer.files;
+        const transfer = new DataTransfer();
+        [...attachmentInput.files, ...event.dataTransfer.files].forEach((file) => transfer.items.add(file));
+        attachmentInput.files = transfer.files;
         updateAttachmentList();
       }
+      dropzone.hidden = true;
     });
     let insertedSignature = "";
     const insertSignature = async () => {
@@ -2515,7 +2597,7 @@
         document.getElementById(button.dataset.popoverClose).hidden = true;
       });
     });
-    const draftPayload = () => ({
+    const draftPayload = async () => ({
       mailbox_id: mailbox.value.startsWith("alias:") ? document.querySelector(`#mailbox_id option[value="${CSS.escape(mailbox.value)}"]`)?.dataset.mailboxId : mailbox.value,
       to: recipients,
       cc: document.getElementById("cc").value.split(",").map((item) => item.trim()).filter(Boolean),
@@ -2523,10 +2605,11 @@
       subject: document.getElementById("subject").value,
       body_text: editor.innerText,
       body_html: cleanHtml(editor.innerHTML),
+      attachments: await encodeCurrentAttachments(),
     });
     const saveDraft = async () => {
       if (!mailbox?.value || (!editor.innerText.trim() && !document.getElementById("subject").value && !recipients.length)) return;
-      const payload = draftPayload();
+      const payload = await draftPayload();
       const response = await settingsJson(autosaveId ? `/api/drafts/${encodeURIComponent(autosaveId)}` : "/api/drafts", {
         method: autosaveId ? "PUT" : "POST",
         body: JSON.stringify(payload),
@@ -2555,19 +2638,25 @@
         data_base64: btoa(binary),
       };
     };
+    const encodeCurrentAttachments = async () => Promise.all([
+      ...draftAttachments,
+      ...Array.from(attachmentInput?.files || []).map((file) => encodeFile(file)),
+      ...inlineFiles.map((entry) => encodeFile(entry.file, entry.cid)),
+    ]);
+    document.getElementById("compose-discard")?.addEventListener("click", async () => {
+      if (!window.confirm("Discard this draft?")) return;
+      if (autosaveId) await settingsJson(`/api/drafts/${encodeURIComponent(autosaveId)}`, { method: "DELETE" }).catch(() => null);
+      window.location.href = "/inbox";
+    });
     form.addEventListener("submit", async (event) => {
       event.preventDefault();
       const aliasOption = mailbox.selectedOptions[0];
       const payload = {
-        ...draftPayload(),
+        ...await draftPayload(),
         mailbox_id: aliasOption.value,
         draft_id: autosaveId || null,
         body_html: cleanHtml(editor.innerHTML),
         send_at: sendAt.value ? Number(sendAt.value) : null,
-        attachments: await Promise.all([
-          ...Array.from(attachmentInput?.files || []).map((file) => encodeFile(file)),
-          ...inlineFiles.map((entry) => encodeFile(entry.file, entry.cid)),
-        ]),
       };
       status.textContent = "Sending…";
       try {
