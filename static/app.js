@@ -469,6 +469,7 @@
   /* 9. 3-Pane Live Reader on Wide Desktop (/inbox) */
   const readerPane = document.getElementById("live-reader");
   async function loadMessageIntoReader(msgId, allowImages) {
+    const readerPane = document.getElementById("live-reader");
     if (!readerPane) return;
     readerPane.innerHTML = "<div class='muted'>Loading message...</div>";
     const res = await fetch("/api/messages/" + encodeURIComponent(msgId) + (allowImages ? "?images=1" : ""));
@@ -521,7 +522,89 @@
     return String(s || "").replace(/[&<>\"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
 
+  function syncBulkToolbar() {
+    const checks = Array.from(document.querySelectorAll(".row-check"));
+    const selected = checks.filter((c) => c.checked);
+    const bulkBar = document.getElementById("toolbar-bulk");
+    const defBar = document.getElementById("toolbar-default");
+    const countEl = document.getElementById("bulk-count");
+    const selectAll = document.getElementById("select-all-cb");
+    checks.forEach((c) => {
+      const r = c.closest(".msg-row");
+      if (r) r.classList.toggle("checked", c.checked);
+    });
+    if (bulkBar && defBar) {
+      const hasSel = selected.length > 0;
+      bulkBar.style.display = hasSel ? "flex" : "none";
+      defBar.style.display = hasSel ? "none" : "flex";
+    }
+    if (countEl) countEl.textContent = selected.length + " selected";
+    if (selectAll) {
+      selectAll.checked = checks.length > 0 && selected.length === checks.length;
+      selectAll.indeterminate = selected.length > 0 && selected.length < checks.length;
+    }
+  }
+
+  let lastCheckedIdx = -1;
+  document.addEventListener("change", (e) => {
+    if (e.target && e.target.id === "select-all-cb") {
+      const on = e.target.checked;
+      document.querySelectorAll(".row-check").forEach((c) => { c.checked = on; });
+      syncBulkToolbar();
+      return;
+    }
+    if (e.target && e.target.classList.contains("row-check")) {
+      syncBulkToolbar();
+    }
+  });
+
   document.addEventListener("click", async (e) => {
+    if (e.target && e.target.classList.contains("row-check")) {
+      const checks = Array.from(document.querySelectorAll(".row-check"));
+      const idx = checks.indexOf(e.target);
+      if (e.shiftKey && lastCheckedIdx >= 0 && idx >= 0) {
+        const [a, b] = idx > lastCheckedIdx ? [lastCheckedIdx, idx] : [idx, lastCheckedIdx];
+        for (let i = a; i <= b; i++) checks[i].checked = e.target.checked;
+        syncBulkToolbar();
+      }
+      lastCheckedIdx = idx;
+      return;
+    }
+
+    const bulkBtn = e.target.closest("[data-bulk-action]");
+    if (bulkBtn) {
+      e.preventDefault();
+      const act = bulkBtn.dataset.bulkAction;
+      const ids = Array.from(document.querySelectorAll(".row-check:checked")).map((c) => c.dataset.msgCheck);
+      if (!ids.length) return;
+      await Promise.all(ids.map((id) => {
+        if (act === "archive" || act === "trash") {
+          return fetch("/api/messages/" + encodeURIComponent(id) + "/move", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ folder: act }),
+          });
+        }
+        if (act === "read" || act === "unread") {
+          return fetch("/api/messages/" + encodeURIComponent(id) + "/read", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ is_read: act === "read" }),
+          });
+        }
+        if (act === "star") {
+          return fetch("/api/messages/" + encodeURIComponent(id) + "/star", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ is_starred: true }),
+          });
+        }
+        return Promise.resolve();
+      }));
+      navigateSmooth(window.location.href, false);
+      return;
+    }
+
     const actionBtn = e.target.closest("[data-msg-action]");
     if (actionBtn) {
       e.preventDefault();
@@ -534,22 +617,33 @@
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ folder: act }),
         });
-        window.location.reload();
-      } else if (act === "toggle-read") {
-        const nextRead = actionBtn.dataset.isRead !== "1";
+        navigateSmooth(window.location.href, false);
+      } else if (act === "read" || act === "unread" || act === "toggle-read") {
+        const nextRead = act === "read" ? true : act === "unread" ? false : actionBtn.dataset.isRead !== "1";
         await fetch("/api/messages/" + encodeURIComponent(id) + "/read", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ is_read: nextRead }),
         });
-        window.location.reload();
+        navigateSmooth(window.location.href, false);
+      } else if (act === "star") {
+        const nextStar = actionBtn.dataset.starred !== "1";
+        await fetch("/api/messages/" + encodeURIComponent(id) + "/star", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ is_starred: nextStar }),
+        });
+        navigateSmooth(window.location.href, false);
       }
       return;
     }
 
-    const row = e.target.closest(".msg-row[data-message-id]");
-    if (row && readerPane && window.innerWidth >= 1200 && !e.metaKey && !e.ctrlKey) {
+    const msgLink = e.target.closest(".msg-link");
+    const readerPane = document.getElementById("live-reader");
+    if (msgLink && readerPane && window.innerWidth >= 1200 && !e.metaKey && !e.ctrlKey) {
       e.preventDefault();
+      const row = msgLink.closest(".msg-row[data-message-id]");
+      if (!row) return;
       document.querySelectorAll(".msg-row.selected").forEach((r) => r.classList.remove("selected"));
       row.classList.add("selected");
       loadMessageIntoReader(row.dataset.messageId, false);
@@ -619,9 +713,91 @@
       });
     }
 
-    /* Drive Drag-and-Drop / File Picker Upload */
+    /* Interactive Monthly Calendar Grid */
+    const calGrid = document.getElementById("cal-month-grid");
+    const calDataEl = document.getElementById("cal-events-data");
+    if (calGrid && calDataEl && !calGrid.dataset.bound) {
+      calGrid.dataset.bound = "1";
+      let events = [];
+      try { events = JSON.parse(calDataEl.textContent || "[]"); } catch (_) {}
+      const firstDate = events.length ? new Date(events[0].starts_at * 1000) : new Date();
+      let viewYear = firstDate.getFullYear();
+      let viewMonth = firstDate.getMonth();
+      let selectedDayKey = "";
+
+      function dayKey(d) {
+        return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
+      }
+
+      function drawMonth() {
+        const label = document.getElementById("cal-month-label");
+        const dt = new Date(viewYear, viewMonth, 1);
+        if (label) label.textContent = dt.toLocaleDateString(undefined, { month: "long", year: "numeric" });
+        const startOffset = dt.getDay();
+        const gridStart = new Date(viewYear, viewMonth, 1 - startOffset);
+        const todayKey = dayKey(new Date());
+        const byDay = {};
+        events.forEach((ev) => {
+          const k = dayKey(new Date(ev.starts_at * 1000));
+          (byDay[k] = byDay[k] || []).push(ev);
+        });
+        calGrid.innerHTML = "";
+        for (let i = 0; i < 42; i++) {
+          const cellDate = new Date(gridStart.getFullYear(), gridStart.getMonth(), gridStart.getDate() + i);
+          const k = dayKey(cellDate);
+          const cell = document.createElement("div");
+          cell.className = "cal-day"
+            + (cellDate.getMonth() !== viewMonth ? " other-month" : "")
+            + (k === todayKey ? " today" : "")
+            + (k === selectedDayKey ? " selected" : "");
+          const num = document.createElement("span");
+          num.className = "cal-day-num";
+          num.textContent = String(cellDate.getDate());
+          cell.appendChild(num);
+          (byDay[k] || []).slice(0, 3).forEach((ev) => {
+            const pill = document.createElement("div");
+            pill.className = "cal-ev-pill";
+            pill.textContent = ev.title;
+            pill.title = ev.title;
+            cell.appendChild(pill);
+          });
+          cell.addEventListener("click", () => {
+            selectedDayKey = selectedDayKey === k ? "" : k;
+            drawMonth();
+            const agendaTitle = document.getElementById("cal-agenda-title");
+            const cards = document.querySelectorAll("#cal-agenda-list .agenda-card");
+            if (!selectedDayKey) {
+              if (agendaTitle) agendaTitle.textContent = "Upcoming Events";
+              cards.forEach((c) => { c.style.display = "flex"; });
+            } else {
+              if (agendaTitle) agendaTitle.textContent = cellDate.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
+              cards.forEach((c) => {
+                const ck = dayKey(new Date(Number(c.dataset.evStart) * 1000));
+                c.style.display = ck === selectedDayKey ? "flex" : "none";
+              });
+            }
+          });
+          calGrid.appendChild(cell);
+        }
+      }
+
+      const prevBtn = document.getElementById("cal-prev");
+      const nextBtn = document.getElementById("cal-next");
+      const todayBtn = document.getElementById("cal-today");
+      if (prevBtn) prevBtn.addEventListener("click", () => { viewMonth -= 1; if (viewMonth < 0) { viewMonth = 11; viewYear -= 1; } drawMonth(); });
+      if (nextBtn) nextBtn.addEventListener("click", () => { viewMonth += 1; if (viewMonth > 11) { viewMonth = 0; viewYear += 1; } drawMonth(); });
+      if (todayBtn) todayBtn.addEventListener("click", () => { const n = new Date(); viewYear = n.getFullYear(); viewMonth = n.getMonth(); selectedDayKey = ""; drawMonth(); });
+      drawMonth();
+    }
+
+    /* Drive Upload Button + Drag-and-Drop */
+    const driveUpBtn = document.getElementById("drive-upload-btn");
     const dropzone = document.getElementById("drive-dropzone");
     const fileInput = document.getElementById("drive-file-input");
+    if (driveUpBtn && fileInput && !driveUpBtn.dataset.bound) {
+      driveUpBtn.dataset.bound = "1";
+      driveUpBtn.addEventListener("click", () => fileInput.click());
+    }
     if (dropzone && fileInput && !dropzone.dataset.bound) {
       dropzone.dataset.bound = "1";
       async function uploadDriveFiles(files) {

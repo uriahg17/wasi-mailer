@@ -71,6 +71,34 @@ fn initials(name: &str) -> String {
     if out.is_empty() { "M".to_owned() } else { out }
 }
 
+fn avatar_tone(seed: &str) -> &'static str {
+    const TONES: [&str; 6] = [
+        "av-teal",
+        "av-blue",
+        "av-amber",
+        "av-rose",
+        "av-indigo",
+        "av-emerald",
+    ];
+    let sum: usize = seed.bytes().map(usize::from).sum();
+    TONES[sum % TONES.len()]
+}
+
+const ICO_ARCHIVE: &str = r#"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="4" width="20" height="5" rx="1"/><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9"/><path d="M10 13h4"/></svg>"#;
+const ICO_TRASH: &str = r#"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></svg>"#;
+const ICO_MAIL_OPEN: &str = r#"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21.2 8.4c.5.38.8.97.8 1.6v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V10a2 2 0 0 1 .8-1.6l8-6a2 2 0 0 1 2.4 0l8 6Z"/><path d="m22 10-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 10"/></svg>"#;
+const ICO_MAIL: &str = r#"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="16" x="2" y="4" rx="2"/><path d="m22 7-8.97 5.7a1.94 1.94 0 0 1-2.06 0L2 7"/></svg>"#;
+const ICO_STAR: &str = r#"<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>"#;
+const ICO_STAR_FILLED: &str = r#"<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.09 8.26 22 9.27 17 14.14 18.18 21.02 12 17.77 5.82 21.02 7 14.14 2 9.27 8.91 8.26 12 2"/></svg>"#;
+const ICO_EYE: &str = r#"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"/><circle cx="12" cy="12" r="3"/></svg>"#;
+const ICO_DOWNLOAD: &str = r#"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>"#;
+const ICO_SEARCH: &str = r#"<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>"#;
+const ICO_CHEVRON_LEFT: &str = r#"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m15 18-6-6 6-6"/></svg>"#;
+const ICO_CHEVRON_RIGHT: &str = r#"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m9 18 6-6-6-6"/></svg>"#;
+const ICO_UPLOAD: &str = r#"<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>"#;
+const ICO_FILE_DOC: &str = r#"<svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><line x1="16" x2="8" y1="13" y2="13"/><line x1="16" x2="8" y1="17" y2="17"/></svg>"#;
+const ICO_PAPERCLIP: &str = r#"<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>"#;
+
 fn branding_style(branding: Option<&DomainBranding>) -> String {
     let Some(b) = branding else {
         return String::new();
@@ -400,30 +428,45 @@ fn render_message_rows(
         };
         let att_icon = if m.attachment_count > 0 {
             format!(
-                r#"<span class="pill" title="{} attachment(s)">&#128206; {}</span>"#,
+                r#"<span class="att-badge" title="{} attachment(s)">{ICO_PAPERCLIP} {}</span>"#,
                 m.attachment_count, m.attachment_count
             )
         } else {
             String::new()
         };
+        let star_cls = if m.is_starred { " starred" } else { "" };
+        let star_svg = if m.is_starred {
+            ICO_STAR_FILLED
+        } else {
+            ICO_STAR
+        };
+        let read_action = if m.is_read { "unread" } else { "read" };
+        let read_title = if m.is_read {
+            "Mark as unread"
+        } else {
+            "Mark as read"
+        };
+        let read_svg = if m.is_read { ICO_MAIL } else { ICO_MAIL_OPEN };
         rows.push_str(&format!(
-            r#"<a class="msg-row{unread_cls}" href="/messages/{id}" data-message-id="{id}">
-  <span class="unread-dot" aria-hidden="true"></span>
-  <span class="msg-body">
-    <span class="msg-top"><span class="msg-sender">{sender}</span>{mb_pill}{fld_pill}</span>
+            r#"<div class="msg-row{unread_cls}" data-message-id="{id}" data-href="/messages/{id}">
+  <label class="row-check-wrap" title="Select"><input type="checkbox" class="row-check" data-msg-check="{id}" aria-label="Select message"></label>
+  <button type="button" class="star-btn{star_cls}" data-msg-action="star" data-msg-id="{id}" data-starred="{is_starred}" title="Star" aria-label="Star message">{star_svg}</button>
+  <a class="msg-link" href="/messages/{id}">
+    <span class="msg-top"><span class="msg-sender">{sender}</span>{mb_pill}{fld_pill}{att_icon}</span>
     <span class="msg-subject">{subject}</span>
     <span class="msg-snippet">{snippet}</span>
+  </a>
+  <span class="msg-right">
+    <span class="msg-time tabular" data-unix-time="{ts}">{ts}</span>
+    <span class="msg-hover-actions">
+      <button type="button" class="ghost-ico" data-msg-action="archive" data-msg-id="{id}" title="Archive" aria-label="Archive">{ICO_ARCHIVE}</button>
+      <button type="button" class="ghost-ico danger" data-msg-action="trash" data-msg-id="{id}" title="Delete" aria-label="Delete">{ICO_TRASH}</button>
+      <button type="button" class="ghost-ico" data-msg-action="{read_action}" data-msg-id="{id}" title="{read_title}" aria-label="{read_title}">{read_svg}</button>
+    </span>
   </span>
-  <span class="msg-meta">
-    <span data-unix-time="{ts}">{ts}</span>
-    {att_icon}
-  </span>
-  <span class="msg-actions">
-    <button type="button" class="icon-btn" data-msg-action="archive" data-msg-id="{id}">Archive</button>
-    <button type="button" class="icon-btn danger" data-msg-action="trash" data-msg-id="{id}">Trash</button>
-  </span>
-</a>"#,
+</div>"#,
             id = encode_text(&m.id),
+            is_starred = if m.is_starred { "1" } else { "0" },
             sender = encode_text(&m.sender_name),
             subject = encode_text(&m.subject),
             snippet = encode_text(&m.snippet),
@@ -485,24 +528,31 @@ pub fn render_inbox_page(
 
     let content = format!(
         r#"<section class="pane-list">
-  <div class="list-header">
-    <h1>{title_cap} <span class="muted tabular" style="font-weight:400">({total})</span></h1>
-    <button type="button" class="search-trigger" data-open-search-local>
-      <span>Search mail...</span>
-      <span class="kbd">&#8984;F</span>
-    </button>
-  </div>
-  <div class="filter-bar">
-    <button type="button" class="chip active" data-open-search-local>Current account (&#8984;F)</button>
-    <button type="button" class="chip" data-open-search-global>All accounts (&#8679;&#8984;F)</button>
-    <span style="margin-left:auto;display:flex;gap:4px">{prev_link}{next_link}</span>
+  <div class="gmail-toolbar">
+    <label class="row-check-wrap" title="Select all"><input type="checkbox" id="select-all-cb" aria-label="Select all messages"></label>
+    <div id="toolbar-default" class="toolbar-group">
+      <h1 class="toolbar-title">{title_cap} <span class="muted tabular" style="font-weight:400;font-size:13px">{total}</span></h1>
+    </div>
+    <div id="toolbar-bulk" class="toolbar-group" style="display:none">
+      <span id="bulk-count" class="bulk-count">0 selected</span>
+      <button type="button" class="ghost-ico" data-bulk-action="archive" title="Archive selected" aria-label="Archive selected">{ICO_ARCHIVE}</button>
+      <button type="button" class="ghost-ico danger" data-bulk-action="trash" title="Delete selected" aria-label="Delete selected">{ICO_TRASH}</button>
+      <button type="button" class="ghost-ico" data-bulk-action="read" title="Mark as read" aria-label="Mark selected as read">{ICO_MAIL_OPEN}</button>
+      <button type="button" class="ghost-ico" data-bulk-action="unread" title="Mark as unread" aria-label="Mark selected as unread">{ICO_MAIL}</button>
+      <button type="button" class="ghost-ico" data-bulk-action="star" title="Star selected" aria-label="Star selected">{ICO_STAR}</button>
+    </div>
+    <div class="toolbar-right">
+      {prev_link}{next_link}
+      <button type="button" class="ghost-ico" data-open-search-local title="Search (&#8984;F current, &#8679;&#8984;F all)" aria-label="Search">{ICO_SEARCH}</button>
+    </div>
   </div>
   <div class="msg-list">{rows}</div>
 </section>
 <section id="live-reader" class="pane-reader" aria-label="Message preview">
-  <div class="card card-pad" style="text-align:center;padding:48px 24px">
-    <strong style="display:block;margin-bottom:6px">Select a message to read</strong>
-    <span class="muted">Press <span class="kbd">&#8984;K</span> to switch accounts, <span class="kbd">&#8984;F</span> to search this account, or <span class="kbd">&#8679;&#8984;F</span> for global search.</span>
+  <div class="empty-reader">
+    <div class="empty-reader-icon">{ICO_MAIL_OPEN}</div>
+    <strong>Select a conversation</strong>
+    <span class="muted">Use <span class="kbd">&#8984;K</span> to switch accounts or <span class="kbd">&#8984;F</span> / <span class="kbd">&#8679;&#8984;F</span> to search.</span>
   </div>
 </section>"#
     );
@@ -810,50 +860,75 @@ pub fn render_compose_page(
     render_shell_page(ctx, "Compose", false, &content)
 }
 
-/// Renders Contacts with primary `+ New Contact` modal, click-to-email, Delete, and demoted vCard export.
+/// Renders Contacts as a modern 2026 directory with deterministic initials avatars and icon actions.
 #[must_use]
 pub fn render_contacts_page(ctx: &ShellContext<'_>, contacts: &[Contact]) -> String {
     let mut rows = String::new();
     for c in contacts {
-        let email_cell = match &c.email {
-            Some(em) => format!(r#"<a href="/compose?to={e}">{e}</a>"#, e = encode_text(em)),
-            None => "—".to_owned(),
+        let init = encode_text(&initials(&c.full_name)).into_owned();
+        let tone = avatar_tone(&c.full_name);
+        let email_line = match &c.email {
+            Some(em) => format!(
+                r#"<a class="contact-email" href="/compose?to={e}">{e}</a>"#,
+                e = encode_text(em)
+            ),
+            None => r#"<span class="muted">No email</span>"#.to_owned(),
+        };
+        let compose_btn = match &c.email {
+            Some(em) => format!(
+                r#"<a class="ghost-ico" href="/compose?to={e}" title="Email {n}" aria-label="Email {n}">{ICO_MAIL}</a>"#,
+                e = encode_text(em),
+                n = encode_text(&c.full_name)
+            ),
+            None => String::new(),
+        };
+        let org_pill = match &c.organization {
+            Some(o) if !o.trim().is_empty() => {
+                format!(r#"<span class="pill">{}</span>"#, encode_text(o))
+            }
+            _ => String::new(),
+        };
+        let phone_str = c.phone.as_deref().unwrap_or("");
+        let phone_html = if phone_str.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<span class="contact-phone tabular">{}</span>"#,
+                encode_text(phone_str)
+            )
         };
         rows.push_str(&format!(
-            r#"<tr>
-  <td><strong>{name}</strong></td>
-  <td>{email_cell}</td>
-  <td>{phone}</td>
-  <td>{org}</td>
-  <td style="text-align:right"><button type="button" class="icon-btn danger" data-delete-url="/api/contacts/{id}">Delete</button></td>
-</tr>"#,
+            r#"<div class="contact-row">
+  <div class="avatar {tone}">{init}</div>
+  <div class="contact-main">
+    <div class="contact-title"><strong>{name}</strong>{org_pill}</div>
+    <div class="contact-sub">{email_line}{phone_html}</div>
+  </div>
+  <div class="row-actions">
+    {compose_btn}
+    <button type="button" class="ghost-ico danger" data-delete-url="/api/contacts/{id}" title="Delete contact" aria-label="Delete contact">{ICO_TRASH}</button>
+  </div>
+</div>"#,
             id = encode_text(&c.id),
             name = encode_text(&c.full_name),
-            phone = encode_text(c.phone.as_deref().unwrap_or("—")),
-            org = encode_text(c.organization.as_deref().unwrap_or("—")),
         ));
     }
     if rows.is_empty() {
         rows.push_str(
-            r#"<tr><td colspan="5" class="muted" style="text-align:center;padding:28px">No contacts yet. Click <strong>New Contact</strong> to add one.</td></tr>"#,
+            r#"<div class="muted" style="text-align:center;padding:40px 20px">No contacts yet. Click <strong>New Contact</strong> to add one.</div>"#,
         );
     }
 
     let content = format!(
         r#"<main class="main">
   <div class="topbar">
-    <h1>Contacts</h1>
+    <h1>Contacts <span class="muted tabular" style="font-weight:400;font-size:15px">{count}</span></h1>
     <div style="display:flex;gap:8px">
-      <a class="btn btn-secondary" href="/api/contacts.vcf">Export vCard</a>
+      <a class="btn btn-secondary" href="/api/contacts.vcf">{ICO_DOWNLOAD} Export vCard</a>
       <button type="button" class="btn btn-primary" data-open-modal="contact-modal">+ New Contact</button>
     </div>
   </div>
-  <div class="card">
-    <table>
-      <thead><tr><th>Name</th><th>Email</th><th>Phone</th><th>Organization</th><th></th></tr></thead>
-      <tbody>{rows}</tbody>
-    </table>
-  </div>
+  <div class="card contact-list">{rows}</div>
 
   <div id="contact-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="New Contact">
     <div class="modal-box">
@@ -864,9 +939,9 @@ pub fn render_contacts_page(ctx: &ShellContext<'_>, contacts: &[Contact]) -> Str
       <div class="card-pad">
         <form method="post" action="/contacts">
           <label for="c_name">Full name</label>
-          <input id="c_name" name="full_name" type="text" required placeholder="Dana Reyes">
+          <input id="c_name" name="full_name" type="text" required placeholder="Uriah Galang">
           <label for="c_email">Email</label>
-          <input id="c_email" name="email" type="email" placeholder="dana@partner.test">
+          <input id="c_email" name="email" type="email" placeholder="uriah@example.test">
           <label for="c_phone">Phone</label>
           <input id="c_phone" name="phone" type="text" placeholder="+1 555-0100">
           <label for="c_org">Organization</label>
@@ -878,51 +953,85 @@ pub fn render_contacts_page(ctx: &ShellContext<'_>, contacts: &[Contact]) -> Str
       </div>
     </div>
   </div>
-</main>"#
+</main>"#,
+        count = contacts.len(),
     );
     render_shell_page(ctx, "Contacts", false, &content)
 }
 
-/// Renders Calendar Agenda with human-readable local dates (zero Unix epochs!), `+ New Event`, and Delete.
+/// Renders an interactive Monthly Calendar Grid + Agenda Side Panel (zero tables!).
 #[must_use]
 pub fn render_calendar_page(ctx: &ShellContext<'_>, events: &[CalendarEvent]) -> String {
-    let mut rows = String::new();
+    let mut agenda_cards = String::new();
     for ev in events {
-        rows.push_str(&format!(
-            r#"<tr>
-  <td><strong>{title}</strong></td>
-  <td>{loc}</td>
-  <td class="tabular"><span data-unix-time="{s}" data-time-style="full">{s}</span> &ndash; <span data-unix-time="{e}" data-time-style="full">{e}</span></td>
-  <td style="text-align:right"><button type="button" class="icon-btn danger" data-delete-url="/api/calendar/events/{id}">Delete</button></td>
-</tr>"#,
+        let loc = ev.location.as_deref().unwrap_or("");
+        let loc_html = if loc.is_empty() {
+            String::new()
+        } else {
+            format!(
+                r#"<div class="muted" style="font-size:12px">{}</div>"#,
+                encode_text(loc)
+            )
+        };
+        agenda_cards.push_str(&format!(
+            r#"<div class="agenda-card" data-ev-start="{s}">
+  <div class="agenda-card-body">
+    <strong>{title}</strong>
+    <div class="agenda-time tabular"><span data-unix-time="{s}" data-time-style="full">{s}</span> &ndash; <span data-unix-time="{e}" data-time-style="full">{e}</span></div>
+    {loc_html}
+  </div>
+  <button type="button" class="ghost-ico danger" data-delete-url="/api/calendar/events/{id}" title="Delete event" aria-label="Delete event">{ICO_TRASH}</button>
+</div>"#,
             id = encode_text(&ev.id),
             title = encode_text(&ev.title),
-            loc = encode_text(ev.location.as_deref().unwrap_or("—")),
             s = ev.starts_at,
             e = ev.ends_at,
         ));
     }
-    if rows.is_empty() {
-        rows.push_str(
-            r#"<tr><td colspan="4" class="muted" style="text-align:center;padding:28px">No upcoming events. Click <strong>New Event</strong> to schedule one.</td></tr>"#,
+    if agenda_cards.is_empty() {
+        agenda_cards.push_str(
+            r#"<div class="muted" style="padding:24px 8px;text-align:center">No upcoming events. Click <strong>+ New Event</strong> to schedule one.</div>"#,
         );
     }
+    let events_json = serde_json::to_string(events)
+        .unwrap_or_else(|_| "[]".to_owned())
+        .replace('<', "\\u003c");
 
     let content = format!(
-        r#"<main class="main">
+        r#"<main class="main main-wide">
   <div class="topbar">
     <h1>Calendar</h1>
-    <div style="display:flex;gap:8px">
-      <a class="btn btn-secondary" href="/api/calendar.ics">Export .ics</a>
+    <div style="display:flex;gap:8px;align-items:center">
+      <a class="btn btn-secondary" href="/api/calendar.ics">{ICO_DOWNLOAD} Export .ics</a>
       <button type="button" class="btn btn-primary" data-open-modal="event-modal">+ New Event</button>
     </div>
   </div>
-  <div class="card">
-    <table>
-      <thead><tr><th>Event</th><th>Location</th><th>Schedule</th><th></th></tr></thead>
-      <tbody>{rows}</tbody>
-    </table>
+
+  <div class="cal-layout">
+    <section class="card cal-grid-card">
+      <div class="cal-head">
+        <div style="display:flex;align-items:center;gap:6px">
+          <button type="button" id="cal-prev" class="ghost-ico" title="Previous month" aria-label="Previous month">{ICO_CHEVRON_LEFT}</button>
+          <button type="button" id="cal-today" class="btn btn-secondary" style="height:30px;padding:0 10px;font-size:12px">Today</button>
+          <button type="button" id="cal-next" class="ghost-ico" title="Next month" aria-label="Next month">{ICO_CHEVRON_RIGHT}</button>
+        </div>
+        <h2 id="cal-month-label" class="cal-month-title">Calendar</h2>
+      </div>
+      <div class="cal-weekdays">
+        <span>Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span>
+      </div>
+      <div id="cal-month-grid" class="cal-month-grid"></div>
+    </section>
+
+    <aside class="card cal-agenda">
+      <div class="cal-agenda-head">
+        <strong id="cal-agenda-title">Upcoming Events</strong>
+        <span class="pill tabular">{count}</span>
+      </div>
+      <div id="cal-agenda-list" class="cal-agenda-list">{agenda_cards}</div>
+    </aside>
   </div>
+  <script type="application/json" id="cal-events-data">{events_json}</script>
 
   <div id="event-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-label="New Event">
     <div class="modal-box">
@@ -947,58 +1056,75 @@ pub fn render_calendar_page(ctx: &ShellContext<'_>, events: &[CalendarEvent]) ->
       </div>
     </div>
   </div>
-</main>"#
+</main>"#,
+        count = events.len(),
     );
     render_shell_page(ctx, "Calendar", false, &content)
 }
 
-/// Renders Drive with drag-and-drop upload, shared Lightbox preview, friendly type badges, and Delete.
+/// Renders Drive as a modern 2026 File Card Grid with thumbnails/MIME badges and subtle SVG icon actions.
 #[must_use]
 pub fn render_drive_page(ctx: &ShellContext<'_>, files: &[DriveFile]) -> String {
-    let mut rows = String::new();
+    let mut cards = String::new();
     for f in files {
         let inline_url = format!("/api/drive/files/{}?disposition=inline", encode_text(&f.id));
         let dl_url = format!("/api/drive/files/{}", encode_text(&f.id));
-        rows.push_str(&format!(
-            r#"<tr>
-  <td><strong>{name}</strong></td>
-  <td><span class="pill" title="{ct}">{ft}</span></td>
-  <td class="tabular">{size}</td>
-  <td style="text-align:right;display:flex;gap:6px;justify-content:flex-end">
-    <button type="button" class="icon-btn" data-preview-url="{inline_url}" data-download-url="{dl_url}" data-preview-name="{name}" data-preview-type="{ct}" data-preview-size="{raw_size}">Preview</button>
-    <a class="icon-btn" href="{dl_url}">Download</a>
-    <button type="button" class="icon-btn danger" data-delete-url="/api/drive/files/{id}">Delete</button>
-  </td>
-</tr>"#,
+        let is_img = f.content_type.starts_with("image/") && !f.content_type.contains("svg");
+        let ft = friendly_file_type(&f.content_type);
+        let thumb = if is_img {
+            format!(
+                r#"<img class="drive-thumb-img" src="{inline_url}" alt="{name}" loading="lazy">"#,
+                name = encode_text(&f.filename)
+            )
+        } else {
+            format!(
+                r#"<div class="drive-thumb-icon">{ICO_FILE_DOC}<span class="drive-type-tag">{ft}</span></div>"#
+            )
+        };
+        cards.push_str(&format!(
+            r#"<div class="drive-card">
+  <button type="button" class="drive-thumb" data-preview-url="{inline_url}" data-download-url="{dl_url}" data-preview-name="{name}" data-preview-type="{ct}" data-preview-size="{raw_size}" title="Preview {name}">
+    {thumb}
+  </button>
+  <div class="drive-card-foot">
+    <div class="drive-meta">
+      <div class="drive-name" title="{name}">{name}</div>
+      <div class="drive-sub tabular">{ft} &middot; {size}</div>
+    </div>
+    <div class="drive-actions">
+      <button type="button" class="ghost-ico" data-preview-url="{inline_url}" data-download-url="{dl_url}" data-preview-name="{name}" data-preview-type="{ct}" data-preview-size="{raw_size}" title="Preview" aria-label="Preview {name}">{ICO_EYE}</button>
+      <a class="ghost-ico" href="{dl_url}" download title="Download" aria-label="Download {name}">{ICO_DOWNLOAD}</a>
+      <button type="button" class="ghost-ico danger" data-delete-url="/api/drive/files/{id}" title="Delete" aria-label="Delete {name}">{ICO_TRASH}</button>
+    </div>
+  </div>
+</div>"#,
             id = encode_text(&f.id),
             name = encode_text(&f.filename),
             ct = encode_text(&f.content_type),
-            ft = friendly_file_type(&f.content_type),
             size = format_bytes(f.size_bytes),
             raw_size = f.size_bytes,
         ));
     }
-    if rows.is_empty() {
-        rows.push_str(
-            r#"<tr><td colspan="4" class="muted" style="text-align:center;padding:28px">No files yet. Drop files above or click to upload.</td></tr>"#,
-        );
-    }
+    let grid_html = if cards.is_empty() {
+        r#"<div class="card card-pad muted" style="text-align:center;padding:40px">No files yet. Drop files above or click Upload to add your first file.</div>"#.to_owned()
+    } else {
+        format!(r#"<div class="drive-grid">{cards}</div>"#)
+    };
 
     let content = format!(
-        r#"<main class="main">
-  <div class="topbar"><h1>Drive</h1></div>
-  <div id="drive-dropzone" class="dropzone">
-    <strong>Drop files here or click to upload</strong>
-    <div class="muted" style="margin-top:4px">Up to 10 MB per file &middot; Instant preview for images, PDF, text, JSON, CSV</div>
+        r#"<main class="main main-wide">
+  <div class="topbar">
+    <h1>Drive <span class="muted tabular" style="font-weight:400;font-size:15px">{count}</span></h1>
+    <button type="button" id="drive-upload-btn" class="btn btn-primary">{ICO_UPLOAD} Upload</button>
+  </div>
+  <div id="drive-dropzone" class="dropzone dropzone-compact">
+    {ICO_UPLOAD}
+    <span><strong>Drop files here</strong> or click to browse &middot; Up to 10 MB &middot; Instant preview</span>
     <input id="drive-file-input" type="file" multiple style="display:none">
   </div>
-  <div class="card">
-    <table>
-      <thead><tr><th>Name</th><th>Type</th><th>Size</th><th></th></tr></thead>
-      <tbody>{rows}</tbody>
-    </table>
-  </div>
-</main>"#
+  {grid_html}
+</main>"#,
+        count = files.len(),
     );
     render_shell_page(ctx, "Drive", false, &content)
 }
@@ -1018,12 +1144,19 @@ pub fn render_admin_page(
             "Member"
         };
         let status = if u.disabled { "Disabled" } else { "Active" };
+        let init = encode_text(&initials(&u.display_name)).into_owned();
+        let tone = avatar_tone(&u.display_name);
         rows.push_str(&format!(
-            "<tr><td><strong>{}</strong></td><td>{}</td><td><span class=\"pill\">{}</span></td><td><span class=\"pill\">{}</span></td></tr>",
-            encode_text(&u.display_name),
-            encode_text(&u.email),
-            role_label,
-            status,
+            r#"<div class="contact-row">
+  <div class="avatar {tone}">{init}</div>
+  <div class="contact-main">
+    <div class="contact-title"><strong>{name}</strong><span class="pill">{role_label}</span></div>
+    <div class="contact-sub"><span class="muted">{email}</span></div>
+  </div>
+  <span class="pill">{status}</span>
+</div>"#,
+            name = encode_text(&u.display_name),
+            email = encode_text(&u.email),
         ));
     }
     let cur_name = app_name(branding);
@@ -1053,12 +1186,7 @@ pub fn render_admin_page(
   </div>
 
   <section id="tab-users" class="tab-panel active">
-    <div class="card">
-      <table>
-        <thead><tr><th>Name</th><th>Email</th><th>Role</th><th>Status</th></tr></thead>
-        <tbody>{rows}</tbody>
-      </table>
-    </div>
+    <div class="card contact-list">{rows}</div>
   </section>
 
   <section id="tab-branding" class="tab-panel">
