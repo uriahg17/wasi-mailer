@@ -202,10 +202,14 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Origins trusted for cookie-authenticated writes: the bind address plus
-/// `APP_URL` and comma-separated `MAIL_GOL_ALLOWED_ORIGINS`.
+/// Origins trusted for cookie-authenticated writes: the bind address (and
+/// `localhost` for loopback binds, which local proxies send), `APP_URL` and
+/// comma-separated `MAIL_GOL_ALLOWED_ORIGINS`.
 fn allowed_origins(addr: &str) -> Vec<String> {
     let mut origins = vec![format!("http://{addr}")];
+    if let Some(port) = addr.strip_prefix("127.0.0.1:") {
+        origins.push(format!("http://localhost:{port}"));
+    }
     let configured = std::env::var("MAIL_GOL_ALLOWED_ORIGINS").unwrap_or_default();
     let app_url = std::env::var("APP_URL").unwrap_or_default();
     for raw in configured
