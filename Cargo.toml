@@ -1,0 +1,56 @@
+[package]
+name = "mail-gol"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.91"
+license = "MIT"
+description = "Clean-room pure-Rust WebAssembly webmail server built on gol"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "mail-gol-server"
+path = "src/main.rs"
+required-features = ["serve"]
+
+[features]
+default = ["serve"]
+serve = ["gol/serve", "gol/native-sqlite", "dep:tokio"]
+workers = ["gol/workers", "dep:worker"]
+wasip2 = ["gol/wasip2"]
+
+[dependencies]
+ammonia = "4"
+bytes = "1.11"
+gol = { path = "../gol", default-features = false }
+html-escape = "0.2"
+http = "1.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tracing = "0.1"
+
+tokio = { version = "1", features = ["rt-multi-thread", "macros"], optional = true }
+worker = { version = "0.9", default-features = false, features = ["http", "d1", "queue"], optional = true }
+
+[dev-dependencies]
+proptest = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[profile.wasm-release]
+inherits = "release"
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
