@@ -3282,6 +3282,7 @@
       if (!newArea || !curArea || !newContent || !curContent) { window.location.href = href; return; }
 
       curContent.innerHTML = newContent.innerHTML;
+      document.body.classList.remove("reader-open");
       if (newSidebar && curSidebar) {
         if (newSidebar.dataset.sidebarMode !== curSidebar.dataset.sidebarMode) {
           curSidebar.replaceWith(newSidebar);
