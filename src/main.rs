@@ -31,22 +31,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let addr: SocketAddr = std::env::var("MAIL_GOL_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:8787".to_owned())
         .parse()?;
+    let secret_key =
+        mail_gol::secret_box::key_from_secret(std::env::var("MAIL_GOL_APP_SECRET").ok().as_deref());
+    let relay_secret = std::env::var("MAIL_GOL_RELAY_SECRET")
+        .ok()
+        .map(String::into_bytes);
+    let provider_http = mail_gol::webhooks::runtime_http_client()?;
+    let transport_resolver = Arc::new(mail_gol::providers::DomainTransportResolver::with_runtime(
+        Arc::clone(&db) as Arc<dyn gol::db::Database>,
+        Arc::new(MemoryMailTransport::new()),
+        Arc::clone(&provider_http),
+        secret_key,
+    ));
 
     let state = Arc::new(AppState {
         db: Arc::clone(&db) as Arc<dyn gol::db::Database>,
         store,
         queue: Arc::new(gol::queue::MemoryQueue::new()),
-        transport_resolver: Arc::new(mail_gol::providers::DomainTransportResolver::with_database(
-            Arc::clone(&db) as Arc<dyn gol::db::Database>,
-            Arc::new(MemoryMailTransport::new()),
-        )),
+        transport_resolver,
+        provider_http,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(SystemClock),
         secure_cookies: false,
-        secret_key: mail_gol::secret_box::key_from_secret(
-            std::env::var("MAIL_GOL_APP_SECRET").ok().as_deref(),
-        ),
+        secret_key,
+        relay_secret,
         allowed_origins: vec![format!("http://{addr}")],
     });
     let retry_state = Arc::clone(&state);

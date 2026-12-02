@@ -15,7 +15,8 @@ use gol::storage::r2::R2Store;
 use worker::MessageExt;
 
 use crate::import::process_import_job_chunk;
-use crate::inbound::{InboundJob, ingest_raw_email, process_inbound_job_with_transport_and_secret};
+use crate::inbound::{InboundJob, ingest_raw_email, process_inbound_job_with_resolver_and_secret};
+use crate::providers::DomainTransportResolver;
 use crate::routes::{AppState, Clock, build_router};
 
 struct WorkersMailTransport(worker::SendEmail);
@@ -71,16 +72,34 @@ pub async fn fetch(
         .or_else(|| env.var("APP_SECRET").ok().map(|value| value.to_string()));
     let mail_transport = Arc::new(WorkersMailTransport(env.send_email("OUTBOUND_EMAIL")?));
     let queue = Arc::new(WorkersQueueProducer::new(env.queue("INBOUND_QUEUE")?));
+    let db = Arc::new(D1Adapter::new(d1));
+    let provider_http: Arc<dyn gol::http_client::HttpClient> =
+        Arc::new(gol::http_client::WorkersHttpClient);
+    let secret_key = crate::secret_box::key_from_secret(app_secret.as_deref());
+    let relay_secret = env
+        .secret("RELAY_SECRET")
+        .ok()
+        .map(|value| value.to_string())
+        .or_else(|| env.var("RELAY_SECRET").ok().map(|value| value.to_string()))
+        .map(String::into_bytes);
+    let transport_resolver = Arc::new(DomainTransportResolver::with_runtime(
+        Arc::clone(&db) as Arc<dyn Database>,
+        mail_transport,
+        Arc::clone(&provider_http),
+        secret_key,
+    ));
     let state = Arc::new(AppState {
-        db: Arc::new(D1Adapter::new(d1)),
+        db,
         store: Arc::new(R2Store::new(bucket)),
         queue,
-        transport_resolver: mail_transport,
+        transport_resolver,
+        provider_http,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(WorkersClock),
         secure_cookies: true,
-        secret_key: crate::secret_box::key_from_secret(app_secret.as_deref()),
+        secret_key,
+        relay_secret,
         allowed_origins: Vec::new(),
     });
     let router = build_router(state)
@@ -122,9 +141,10 @@ pub async fn queue(
     env: worker::Env,
     _ctx: worker::Context,
 ) -> worker::Result<()> {
-    let db = D1Adapter::new(env.d1("DB")?);
+    let db = Arc::new(D1Adapter::new(env.d1("DB")?));
     let store = R2Store::new(env.bucket("BUCKET")?);
-    let mail_transport = WorkersMailTransport(env.send_email("OUTBOUND_EMAIL")?);
+    let mail_transport: Arc<dyn MailTransport> =
+        Arc::new(WorkersMailTransport(env.send_email("OUTBOUND_EMAIL")?));
     let import_queue = WorkersQueueProducer::new(env.queue("INBOUND_QUEUE")?);
     let app_secret = env
         .secret("APP_SECRET")
@@ -132,6 +152,14 @@ pub async fn queue(
         .map(|value| value.to_string())
         .or_else(|| env.var("APP_SECRET").ok().map(|value| value.to_string()));
     let secret_key = crate::secret_box::key_from_secret(app_secret.as_deref());
+    let provider_http: Arc<dyn gol::http_client::HttpClient> =
+        Arc::new(gol::http_client::WorkersHttpClient);
+    let transport_resolver = DomainTransportResolver::with_runtime(
+        Arc::clone(&db) as Arc<dyn Database>,
+        mail_transport,
+        provider_http,
+        secret_key,
+    );
 
     for msg in batch.messages()? {
         let payload_str = msg
@@ -165,8 +193,14 @@ pub async fn queue(
                 continue;
             }
             let http = gol::http_client::WorkersHttpClient;
-            match crate::webhooks::dispatch_delivery(&db, &http, &secret_key, delivery_id, now)
-                .await
+            match crate::webhooks::dispatch_delivery(
+                db.as_ref(),
+                &http,
+                &secret_key,
+                delivery_id,
+                now,
+            )
+            .await
             {
                 Ok(()) => {
                     if let Ok(Some(next)) = db.query_one(
@@ -200,7 +234,7 @@ pub async fn queue(
                 msg.ack();
                 continue;
             };
-            match process_import_job_chunk(&db, &store, job_id, 200).await {
+            match process_import_job_chunk(db.as_ref(), &store, job_id, 200).await {
                 Ok(report) if report.status == "processing" => {
                     let payload = serde_json::json!({ "kind": "import", "job_id": job_id });
                     match serde_json::to_vec(&payload) {
@@ -223,17 +257,17 @@ pub async fn queue(
             msg.ack();
             continue;
         };
-        let result = process_inbound_job_with_transport_and_secret(
-            &db,
+        let result = process_inbound_job_with_resolver_and_secret(
+            db.as_ref(),
             &store,
             &job,
-            Some(&mail_transport),
+            Some(&transport_resolver),
             &secret_key,
         )
         .await;
         if matches!(&result, Ok(QueueOutcome::Ack)) {
             let _ = crate::webhooks::enqueue_retries(
-                &db,
+                db.as_ref(),
                 &import_queue,
                 (worker::Date::now().as_millis() / 1_000) as i64,
             )

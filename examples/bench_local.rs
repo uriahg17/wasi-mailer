@@ -11,7 +11,7 @@ use bytes::Bytes;
 use gol::auth::DEFAULT_SESSION_COOKIE;
 use gol::db::sqlite::SqliteDatabase;
 use gol::db::{Database, run_migrations};
-use gol::mail::{MailTransport, MemoryMailTransport};
+use gol::mail::MemoryMailTransport;
 use gol::queue::MemoryQueue;
 use gol::rate_limit::MemoryRateLimiter;
 use gol::realtime::MemoryEventBus;
@@ -19,6 +19,7 @@ use gol::storage::{MemoryObjectStore, ObjectStore};
 use gol::testing::TestApp;
 use mail_gol::inbound::{InboundConsumer, ingest_raw_email};
 use mail_gol::outbound::{SendInput, build_outbound_mime};
+use mail_gol::providers::MailTransportResolver;
 use mail_gol::routes::{AppState, Clock, build_router};
 use mail_gol::sanitize::sanitize_email_html;
 use mail_gol::schema::MIGRATIONS;
@@ -58,7 +59,9 @@ async fn main() {
         db: Arc::clone(&db) as Arc<dyn Database>,
         store: Arc::clone(&store) as Arc<dyn ObjectStore>,
         queue: Arc::new(gol::queue::MemoryQueue::new()),
-        mail_transport: Arc::clone(&transport) as Arc<dyn MailTransport>,
+        transport_resolver: Arc::clone(&transport) as Arc<dyn MailTransportResolver>,
+        provider_http: Arc::new(gol::http_client::MemoryHttpClient::new()),
+        relay_secret: None,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(FixedClock(1_764_680_000)),

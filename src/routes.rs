@@ -34,6 +34,7 @@ use crate::drive::{delete_drive_file, download_drive_file, list_drive_files, upl
 use crate::general::{GeneralSettings, load_general, save_general};
 #[cfg(all(not(target_arch = "wasm32"), feature = "serve"))]
 use crate::import::process_import_job_chunk;
+use crate::inbound::ingest_raw_email;
 use crate::jmap::{JmapRequest, build_jmap_session, execute_jmap};
 use crate::mfa::{
     RegisterPasskeyInput, enroll_totp, issue_passkey_challenge, list_passkeys,
@@ -49,7 +50,7 @@ use crate::pim::{
     update_contact,
 };
 use crate::prefs::{get_prefs, put_prefs};
-use crate::providers::MailTransportResolver;
+use crate::providers::{MailTransportResolver, verify_relay_signature, verify_svix_signature};
 use crate::repo::{
     MailView, MessageSummary, User, ensure_system_folders, find_user_by_id, find_user_for_login,
     get_attachment, get_message_detail, get_message_detail_with_options, is_safe_inline_mime,
@@ -109,6 +110,8 @@ pub struct AppState {
     pub queue: Arc<dyn QueueProducer>,
     /// Resolves outbound transports for each sender domain.
     pub transport_resolver: Arc<dyn MailTransportResolver>,
+    /// Mockable HTTP client for external provider APIs.
+    pub provider_http: Arc<dyn gol::http_client::HttpClient>,
     /// Rate limiter for auth and outbound send endpoints.
     pub rate_limiter: Arc<dyn RateLimiter>,
     /// Realtime mailbox event publisher.
@@ -119,6 +122,8 @@ pub struct AppState {
     pub secure_cookies: bool,
     /// SHA-256-derived key used to encrypt application-managed secrets.
     pub secret_key: [u8; 32],
+    /// Raw HMAC key from `MAIL_GOL_RELAY_SECRET` for signed inbound relay requests.
+    pub relay_secret: Option<Vec<u8>>,
     /// Allowed origins for cookie-authenticated mutations.
     pub allowed_origins: Vec<String>,
 }
@@ -127,6 +132,186 @@ pub struct AppState {
 struct LoginPayload {
     email: String,
     password: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DomainProvidersInput {
+    sending_provider: String,
+    receiving_provider: String,
+    #[serde(default)]
+    credentials: Option<serde_json::Value>,
+}
+
+fn mask_provider_secrets(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::String(secret) => {
+            let suffix: String = secret
+                .chars()
+                .rev()
+                .take(4)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            serde_json::Value::String(format!("••••{suffix}"))
+        }
+        serde_json::Value::Array(values) => {
+            serde_json::Value::Array(values.iter().map(mask_provider_secrets).collect())
+        }
+        serde_json::Value::Object(values) => serde_json::Value::Object(
+            values
+                .iter()
+                .map(|(key, value)| (key.clone(), mask_provider_secrets(value)))
+                .collect(),
+        ),
+        _ => serde_json::Value::Null,
+    }
+}
+
+async fn domain_provider_settings(state: &AppState, domain_id: &str) -> Result<serde_json::Value> {
+    let Some(domain) = state
+        .db
+        .query_one(
+            "SELECT id, sending_provider, receiving_provider FROM domains WHERE id = ?",
+            &[gol::db::SqlValue::from(domain_id)],
+        )
+        .await?
+    else {
+        return Err(GolError::NotFound("domain not found".to_owned()));
+    };
+    let mut credentials = serde_json::Map::new();
+    for row in state
+        .db
+        .query(
+            "SELECT provider, state_box FROM domain_provider_state WHERE domain_id = ? ORDER BY provider",
+            &[gol::db::SqlValue::from(domain_id)],
+        )
+        .await?
+    {
+        let clear = crate::secret_box::decrypt(&state.secret_key, &row.text("state_box")?)?;
+        let value: serde_json::Value = serde_json::from_str(&clear)
+            .map_err(|_| GolError::Internal("stored provider configuration is invalid".to_owned()))?;
+        credentials.insert(row.text("provider")?, mask_provider_secrets(&value));
+    }
+    Ok(serde_json::json!({
+        "domain_id": domain.text("id")?,
+        "sending_provider": domain.text("sending_provider")?,
+        "receiving_provider": domain.text("receiving_provider")?,
+        "credentials": credentials,
+    }))
+}
+
+async fn update_domain_provider_settings(
+    state: &AppState,
+    domain_id: &str,
+    input: &DomainProvidersInput,
+) -> Result<serde_json::Value> {
+    let sending_provider = input.sending_provider.trim().to_ascii_lowercase();
+    let receiving_provider = input.receiving_provider.trim().to_ascii_lowercase();
+    let valid_provider = |provider: &str| matches!(provider, "none" | "memory" | "resend");
+    if !valid_provider(&sending_provider) || !valid_provider(&receiving_provider) {
+        return Err(GolError::BadRequest(
+            "provider must be one of none, memory, or resend".to_owned(),
+        ));
+    }
+    if state
+        .db
+        .query_one(
+            "SELECT id FROM domains WHERE id = ?",
+            &[gol::db::SqlValue::from(domain_id)],
+        )
+        .await?
+        .is_none()
+    {
+        return Err(GolError::NotFound("domain not found".to_owned()));
+    }
+    let needs_resend = sending_provider == "resend" || receiving_provider == "resend";
+    let credentials = if needs_resend {
+        let credentials = input
+            .credentials
+            .as_ref()
+            .filter(|value| value.is_object())
+            .ok_or_else(|| GolError::BadRequest("Resend credentials are required".to_owned()))?;
+        if credentials
+            .get("api_key")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(|value| value.trim().is_empty())
+        {
+            return Err(GolError::BadRequest(
+                "Resend API key is required".to_owned(),
+            ));
+        }
+        if receiving_provider == "resend"
+            && credentials
+                .get("webhook_secret")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(|value| value.trim().is_empty())
+        {
+            return Err(GolError::BadRequest(
+                "Resend webhook secret is required for inbound mail".to_owned(),
+            ));
+        }
+        let clear = serde_json::to_string(credentials).map_err(|error| {
+            GolError::Internal(format!("serialize provider credentials: {error}"))
+        })?;
+        Some(crate::secret_box::encrypt(&state.secret_key, &clear)?)
+    } else {
+        None
+    };
+    if let Some(state_box) = credentials {
+        let existing = state
+            .db
+            .query_one(
+                "SELECT domain_id FROM domain_provider_state WHERE domain_id = ? AND provider = 'resend'",
+                &[gol::db::SqlValue::from(domain_id)],
+            )
+            .await?;
+        if existing.is_some() {
+            state
+                .db
+                .execute(
+                    "UPDATE domain_provider_state SET state_box = ?, updated_at = ? WHERE domain_id = ? AND provider = 'resend'",
+                    &[
+                        gol::db::SqlValue::from(state_box.as_str()),
+                        gol::db::SqlValue::from(state.clock.now_unix()),
+                        gol::db::SqlValue::from(domain_id),
+                    ],
+                )
+                .await?;
+        } else {
+            state
+                .db
+                .execute(
+                    "INSERT INTO domain_provider_state (domain_id, provider, state_box, updated_at) VALUES (?, 'resend', ?, ?)",
+                    &[
+                        gol::db::SqlValue::from(domain_id),
+                        gol::db::SqlValue::from(state_box.as_str()),
+                        gol::db::SqlValue::from(state.clock.now_unix()),
+                    ],
+                )
+                .await?;
+        }
+    } else {
+        state
+            .db
+            .execute(
+                "DELETE FROM domain_provider_state WHERE domain_id = ?",
+                &[gol::db::SqlValue::from(domain_id)],
+            )
+            .await?;
+    }
+    state
+        .db
+        .execute(
+            "UPDATE domains SET sending_provider = ?, receiving_provider = ? WHERE id = ?",
+            &[
+                gol::db::SqlValue::from(sending_provider.as_str()),
+                gol::db::SqlValue::from(receiving_provider.as_str()),
+                gol::db::SqlValue::from(domain_id),
+            ],
+        )
+        .await?;
+    domain_provider_settings(state, domain_id).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -778,6 +963,197 @@ fn collapse_conversation_messages(messages: &mut Vec<MessageSummary>) {
         .retain(|message| threads.insert((message.mailbox_id.clone(), message.thread_id.clone())));
 }
 
+fn first_json_string(value: &serde_json::Value) -> Option<&str> {
+    value.as_str().or_else(|| {
+        value
+            .as_array()
+            .and_then(|values| values.first())
+            .and_then(serde_json::Value::as_str)
+    })
+}
+
+fn raw_message_header(raw: &[u8], name: &str) -> Option<String> {
+    String::from_utf8_lossy(raw)
+        .lines()
+        .take_while(|line| !line.trim().is_empty())
+        .find_map(|line| {
+            let (header, value) = line.split_once(':')?;
+            header
+                .trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| value.trim().to_owned())
+        })
+}
+
+fn envelope_address(value: &str) -> Option<String> {
+    let first = value.split(',').next()?.trim();
+    let address = first
+        .split_once('<')
+        .and_then(|(_, value)| value.split_once('>').map(|(address, _)| address))
+        .unwrap_or(first)
+        .trim_matches([' ', '"', '\'']);
+    gol::validation::is_valid_email(address).then(|| address.to_owned())
+}
+
+async fn handle_resend_inbound(state: &AppState, req: &Request) -> Result<Response> {
+    let svix_id = req
+        .header_str(&http::HeaderName::from_static("svix-id"))
+        .ok_or_else(|| GolError::Unauthorized("missing Svix message ID".to_owned()))?;
+    let timestamp = req
+        .header_str(&http::HeaderName::from_static("svix-timestamp"))
+        .ok_or_else(|| GolError::Unauthorized("missing Svix timestamp".to_owned()))?;
+    let signature = req
+        .header_str(&http::HeaderName::from_static("svix-signature"))
+        .ok_or_else(|| GolError::Unauthorized("missing Svix signature".to_owned()))?;
+    let event: serde_json::Value = serde_json::from_slice(req.body())
+        .map_err(|_| GolError::BadRequest("invalid Resend webhook JSON".to_owned()))?;
+    let data = event
+        .get("data")
+        .ok_or_else(|| GolError::BadRequest("Resend webhook data is missing".to_owned()))?;
+    let recipient = data
+        .get("to")
+        .and_then(first_json_string)
+        .ok_or_else(|| GolError::BadRequest("Resend recipient is missing".to_owned()))?;
+    let domain = recipient
+        .rsplit_once('@')
+        .map(|(_, domain)| domain.to_ascii_lowercase())
+        .ok_or_else(|| GolError::BadRequest("Resend recipient is invalid".to_owned()))?;
+    let domain_row = state
+        .db
+        .query_one(
+            "SELECT id FROM domains WHERE lower(name) = lower(?) AND receiving_provider = 'resend'",
+            &[gol::db::SqlValue::from(domain.as_str())],
+        )
+        .await?
+        .ok_or_else(|| GolError::Unauthorized("Resend inbound is not configured".to_owned()))?;
+    let provider_state = state
+        .db
+        .query_one(
+            "SELECT state_box FROM domain_provider_state WHERE domain_id = ? AND provider = 'resend'",
+            &[gol::db::SqlValue::from(domain_row.text("id")?.as_str())],
+        )
+        .await?
+        .ok_or_else(|| GolError::Unauthorized("Resend inbound is not configured".to_owned()))?;
+    let state_json =
+        crate::secret_box::decrypt(&state.secret_key, &provider_state.text("state_box")?)?;
+    let credentials: serde_json::Value = serde_json::from_str(&state_json)
+        .map_err(|_| GolError::Internal("stored Resend credentials are invalid".to_owned()))?;
+    let webhook_secret = credentials
+        .get("webhook_secret")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            GolError::Unauthorized("Resend webhook secret is not configured".to_owned())
+        })?;
+    verify_svix_signature(
+        webhook_secret,
+        svix_id,
+        timestamp,
+        signature,
+        req.body(),
+        state.clock.now_unix(),
+    )?;
+    let api_key = credentials
+        .get("api_key")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| GolError::Unauthorized("Resend API key is not configured".to_owned()))?;
+    let email_id = data
+        .get("email_id")
+        .or_else(|| data.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        })
+        .ok_or_else(|| GolError::BadRequest("invalid Resend email ID".to_owned()))?;
+    let response = state
+        .provider_http
+        .send(gol::http_client::HttpRequest {
+            method: "GET".to_owned(),
+            url: format!("https://api.resend.com/emails/receiving/{email_id}"),
+            headers: vec![("authorization".to_owned(), format!("Bearer {api_key}"))],
+            body: Bytes::new(),
+        })
+        .await?;
+    if !(200..300).contains(&response.status) {
+        return Err(GolError::Internal(format!(
+            "Resend inbound fetch returned HTTP {}",
+            response.status
+        )));
+    }
+    let fetched: serde_json::Value = serde_json::from_slice(&response.body)
+        .map_err(|_| GolError::Internal("invalid Resend inbound response".to_owned()))?;
+    let raw = fetched
+        .get("raw")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| GolError::Internal("Resend response omitted raw MIME".to_owned()))?;
+    let sender = fetched
+        .get("from")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| data.get("from").and_then(serde_json::Value::as_str))
+        .and_then(envelope_address)
+        .ok_or_else(|| GolError::BadRequest("Resend sender is invalid".to_owned()))?;
+    let recipient = fetched
+        .get("to")
+        .and_then(first_json_string)
+        .unwrap_or(recipient);
+    let job = ingest_raw_email(
+        state.store.as_ref(),
+        state.queue.as_ref(),
+        &sender,
+        recipient,
+        Bytes::from(raw.to_owned()),
+        state.clock.now_unix(),
+    )
+    .await?;
+    let mut response =
+        Json(serde_json::json!({ "ok": true, "idempotency_key": job.idempotency_key }))
+            .into_response();
+    *response.status_mut() = StatusCode::ACCEPTED;
+    Ok(response)
+}
+
+async fn handle_relay_inbound(state: &AppState, req: &Request) -> Result<Response> {
+    let timestamp = req
+        .header_str(&http::HeaderName::from_static("x-mailgol-timestamp"))
+        .ok_or_else(|| GolError::Unauthorized("missing relay timestamp".to_owned()))?;
+    let signature = req
+        .header_str(&http::HeaderName::from_static("x-mailgol-signature"))
+        .ok_or_else(|| GolError::Unauthorized("missing relay signature".to_owned()))?;
+    let relay_secret = state
+        .relay_secret
+        .as_deref()
+        .ok_or_else(|| GolError::BadRequest("inbound relay secret is not configured".to_owned()))?;
+    verify_relay_signature(
+        relay_secret,
+        timestamp,
+        signature,
+        req.body(),
+        state.clock.now_unix(),
+    )?;
+    let sender = raw_message_header(req.body(), "From")
+        .and_then(|value| envelope_address(&value))
+        .ok_or_else(|| GolError::BadRequest("raw MIME From address is missing".to_owned()))?;
+    let recipient = raw_message_header(req.body(), "To")
+        .and_then(|value| envelope_address(&value))
+        .ok_or_else(|| GolError::BadRequest("raw MIME To address is missing".to_owned()))?;
+    let job = ingest_raw_email(
+        state.store.as_ref(),
+        state.queue.as_ref(),
+        &sender,
+        &recipient,
+        Bytes::copy_from_slice(req.body()),
+        state.clock.now_unix(),
+    )
+    .await?;
+    let mut response =
+        Json(serde_json::json!({ "ok": true, "idempotency_key": job.idempotency_key }))
+            .into_response();
+    *response.status_mut() = StatusCode::ACCEPTED;
+    Ok(response)
+}
+
 fn request_ip(req: &Request) -> Option<&str> {
     req.header_str(&http::HeaderName::from_static("cf-connecting-ip"))
         .or_else(|| req.header_str(&http::HeaderName::from_static("x-real-ip")))
@@ -1283,6 +1659,28 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     let router = router.get("/health", move |_req| {
         let _ = Arc::clone(&s);
         async { Json(serde_json::json!({ "status": "ok", "service": "mail-gol" })) }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/inbound/resend", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            match handle_resend_inbound(&s, &req).await {
+                Ok(response) => response,
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/inbound", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            match handle_relay_inbound(&s, &req).await {
+                Ok(response) => response,
+                Err(error) => error.into_response(),
+            }
+        }
     })?;
 
     // POST /api/auth/login
@@ -5890,6 +6288,72 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             {
                 Ok(branding) => Json(branding).into_response(),
                 Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // GET /api/admin/domains/:id/providers
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/domains/:id/providers", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            if actor.role != UserRole::Admin {
+                return GolError::Forbidden("administrator access required".to_owned())
+                    .into_response();
+            }
+            let domain_id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match domain_provider_settings(&s, &domain_id).await {
+                Ok(settings) => Json(settings).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    // PUT /api/admin/domains/:id/providers
+    let s = Arc::clone(&state);
+    let router = router.put("/api/admin/domains/:id/providers", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            if actor.role != UserRole::Admin {
+                return GolError::Forbidden("administrator access required".to_owned())
+                    .into_response();
+            }
+            let domain_id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: DomainProvidersInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            match update_domain_provider_settings(&s, &domain_id, &input).await {
+                Ok(settings) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&actor.id),
+                        "admin.domain.providers.update",
+                        Some(("domain", &domain_id)),
+                        serde_json::json!({
+                            "sending_provider": settings["sending_provider"],
+                            "receiving_provider": settings["receiving_provider"],
+                        }),
+                    )
+                    .await;
+                    Json(settings).into_response()
+                }
+                Err(error) => error.into_response(),
             }
         }
     })?;

@@ -44,6 +44,8 @@ async fn setup_app() -> TestApp {
         store,
         queue: Arc::new(gol::queue::MemoryQueue::new()),
         transport_resolver: Arc::new(MemoryMailTransport::new()),
+        provider_http: Arc::new(gol::http_client::MemoryHttpClient::new()),
+        relay_secret: None,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(FixedClock(1_764_730_000)),
@@ -68,7 +70,7 @@ async fn login(app: &TestApp, email: &str) -> String {
 
 #[test]
 fn all_migrations_ship_sqlite_postgres_and_mysql_dialects() {
-    assert_eq!(MIGRATIONS.len(), 21);
+    assert_eq!(MIGRATIONS.len(), 22);
     for m in MIGRATIONS {
         assert!(
             !m.sqlite_sql.trim().is_empty(),

@@ -7,12 +7,13 @@ use std::sync::Arc;
 use gol::auth::DEFAULT_SESSION_COOKIE;
 use gol::db::run_migrations;
 use gol::db::sqlite::SqliteDatabase;
-use gol::mail::{MailTransport, MemoryMailTransport};
+use gol::mail::MemoryMailTransport;
 use gol::rate_limit::MemoryRateLimiter;
 use gol::realtime::MemoryEventBus;
 use gol::storage::{MemoryObjectStore, ObjectStore};
 use gol::testing::TestApp;
 use http::StatusCode;
+use mail_gol::providers::MailTransportResolver;
 use mail_gol::routes::{AppState, Clock, build_router};
 use mail_gol::schema::MIGRATIONS;
 use mail_gol::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL, DEMO_PASSWORD, seed_demo_data};
@@ -41,7 +42,9 @@ async fn setup_app() -> (TestApp, Arc<MemoryMailTransport>, Arc<MemoryObjectStor
         db,
         store: Arc::clone(&store) as Arc<dyn ObjectStore>,
         queue: Arc::new(gol::queue::MemoryQueue::new()),
-        transport_resolver: Arc::clone(&transport),
+        transport_resolver: Arc::clone(&transport) as Arc<dyn MailTransportResolver>,
+        provider_http: Arc::new(gol::http_client::MemoryHttpClient::new()),
+        relay_secret: None,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(FixedClock(1_764_672_000)),

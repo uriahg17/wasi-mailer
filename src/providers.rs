@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::RwLock;
 
+use base64::Engine;
+use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use bytes::Bytes;
 use gol::config::SecretString;
 use gol::db::Database;
@@ -11,8 +13,13 @@ use gol::db::SqlValue;
 use gol::error::{GolError, Result};
 use gol::http_client::{HttpClient, HttpRequest};
 use gol::mail::{MailTransport, OutboundEmail, SendReceipt};
+use hmac::{Hmac, Mac};
 use mail_parser::MessageParser;
 use serde::Deserialize;
+use sha2::Sha256;
+
+type HmacSha256 = Hmac<Sha256>;
+const SIGNATURE_WINDOW_SECS: i64 = 300;
 
 /// Dispatches outbound mail through the transport configured for its sender domain.
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
@@ -43,6 +50,8 @@ pub struct DomainTransportResolver {
     db: Option<Arc<dyn Database>>,
     fallback: Arc<dyn MailTransport>,
     providers: RwLock<HashMap<String, Arc<dyn MailTransport>>>,
+    http: Option<Arc<dyn HttpClient>>,
+    secret_key: [u8; 32],
 }
 
 impl DomainTransportResolver {
@@ -53,6 +62,8 @@ impl DomainTransportResolver {
             db: None,
             fallback,
             providers: RwLock::new(HashMap::new()),
+            http: None,
+            secret_key: crate::secret_box::key_from_secret(None),
         }
     }
 
@@ -63,6 +74,25 @@ impl DomainTransportResolver {
             db: Some(db),
             fallback,
             providers: RwLock::new(HashMap::new()),
+            http: None,
+            secret_key: crate::secret_box::key_from_secret(None),
+        }
+    }
+
+    /// Creates a resolver that decrypts per-domain provider state and uses `http`.
+    #[must_use]
+    pub fn with_runtime(
+        db: Arc<dyn Database>,
+        fallback: Arc<dyn MailTransport>,
+        http: Arc<dyn HttpClient>,
+        secret_key: [u8; 32],
+    ) -> Self {
+        Self {
+            db: Some(db),
+            fallback,
+            providers: RwLock::new(HashMap::new()),
+            http: Some(http),
+            secret_key,
         }
     }
 
@@ -82,7 +112,7 @@ impl DomainTransportResolver {
         };
         let Some(row) = db
             .query_one(
-                "SELECT sending_provider FROM domains WHERE lower(name) = lower(?)",
+                "SELECT id, sending_provider FROM domains WHERE lower(name) = lower(?)",
                 &[SqlValue::from(domain)],
             )
             .await?
@@ -90,8 +120,49 @@ impl DomainTransportResolver {
             return Ok(Arc::clone(&self.fallback));
         };
         let provider = row.text("sending_provider")?.to_ascii_lowercase();
-        if provider.is_empty() || provider == "none" {
+        if provider == "memory" {
             return Ok(Arc::clone(&self.fallback));
+        }
+        if provider == "none" || provider.is_empty() {
+            return Err(GolError::BadRequest(format!(
+                "no sending provider is configured for `{domain}`"
+            )));
+        }
+        if provider == "resend" {
+            let registered = self
+                .providers
+                .read()
+                .map_err(|_| GolError::Internal("provider registry lock poisoned".to_owned()))?
+                .get(&provider)
+                .cloned();
+            if let Some(transport) = registered {
+                return Ok(transport);
+            }
+            let http = self.http.as_ref().ok_or_else(|| {
+                GolError::Internal("Resend provider HTTP client is not configured".to_owned())
+            })?;
+            let db = self.db.as_deref().ok_or_else(|| {
+                GolError::Internal("Resend provider database is not configured".to_owned())
+            })?;
+            let state = db
+                .query_one(
+                    "SELECT state_box FROM domain_provider_state WHERE domain_id = ? AND provider = 'resend'",
+                    &[SqlValue::from(row.text("id")?.as_str())],
+                )
+                .await?
+                .ok_or_else(|| GolError::BadRequest("Resend credentials are not configured".to_owned()))?;
+            let clear = crate::secret_box::decrypt(&self.secret_key, &state.text("state_box")?)?;
+            let credentials: serde_json::Value = serde_json::from_str(&clear)
+                .map_err(|_| GolError::BadRequest("invalid Resend provider state".to_owned()))?;
+            let api_key = credentials
+                .get("api_key")
+                .and_then(serde_json::Value::as_str)
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| GolError::BadRequest("Resend API key is missing".to_owned()))?;
+            return Ok(Arc::new(ResendMailTransport::new(
+                Arc::clone(http),
+                SecretString::new(api_key),
+            )));
         }
         self.providers
             .read()
@@ -100,6 +171,82 @@ impl DomainTransportResolver {
             .cloned()
             .ok_or_else(|| GolError::Internal(format!("no transport registered for `{provider}`")))
     }
+}
+
+/// Verifies Svix webhook headers using the five-minute timestamp window.
+pub fn verify_svix_signature(
+    secret: &str,
+    message_id: &str,
+    timestamp: &str,
+    signature: &str,
+    body: &[u8],
+    now: i64,
+) -> Result<()> {
+    validate_timestamp(timestamp, now)?;
+    let encoded = secret.strip_prefix("whsec_").unwrap_or(secret);
+    let key = STANDARD
+        .decode(encoded)
+        .or_else(|_| STANDARD_NO_PAD.decode(encoded))
+        .map_err(|_| GolError::Unauthorized("invalid Svix secret".to_owned()))?;
+    let signed = [
+        message_id.as_bytes(),
+        b".",
+        timestamp.as_bytes(),
+        b".",
+        body,
+    ]
+    .concat();
+    verify_hmac(&key, &signed, signature, "invalid Svix signature")?;
+    Ok(())
+}
+
+/// Verifies the signed raw-MIME relay headers using the five-minute timestamp window.
+pub fn verify_relay_signature(
+    secret: &[u8],
+    timestamp: &str,
+    signature: &str,
+    body: &[u8],
+    now: i64,
+) -> Result<()> {
+    validate_timestamp(timestamp, now)?;
+    let signed = [timestamp.as_bytes(), b".", body].concat();
+    let encoded = signature
+        .strip_prefix("sha256=")
+        .ok_or_else(|| GolError::Unauthorized("invalid relay signature".to_owned()))?;
+    let provided = hex::decode(encoded)
+        .map_err(|_| GolError::Unauthorized("invalid relay signature".to_owned()))?;
+    let mut mac = HmacSha256::new_from_slice(secret)
+        .map_err(|_| GolError::Internal("invalid relay signing key".to_owned()))?;
+    mac.update(&signed);
+    mac.verify_slice(&provided)
+        .map_err(|_| GolError::Unauthorized("invalid relay signature".to_owned()))
+}
+
+fn validate_timestamp(timestamp: &str, now: i64) -> Result<()> {
+    let timestamp = timestamp
+        .parse::<i64>()
+        .map_err(|_| GolError::Unauthorized("invalid webhook timestamp".to_owned()))?;
+    if timestamp.abs_diff(now) > SIGNATURE_WINDOW_SECS as u64 {
+        return Err(GolError::Unauthorized(
+            "webhook timestamp is outside the allowed window".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn verify_hmac(key: &[u8], body: &[u8], signature: &str, message: &str) -> Result<()> {
+    let mut mac = HmacSha256::new_from_slice(key)
+        .map_err(|_| GolError::Internal("invalid webhook signing key".to_owned()))?;
+    mac.update(body);
+    for candidate in signature.split_ascii_whitespace().filter_map(|part| {
+        part.strip_prefix("v1,")
+            .and_then(|encoded| STANDARD.decode(encoded).ok())
+    }) {
+        if mac.clone().verify_slice(&candidate).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(GolError::Unauthorized(message.to_owned()))
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
