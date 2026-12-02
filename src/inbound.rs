@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::general::load_general;
 use crate::outbound::{SendInput, build_outbound_mime};
+use crate::providers::MailTransportResolver;
 use crate::spam::{
     SpamInput, load_settings as load_spam_settings, score_message, sender_lists, sender_reputation,
     training_counts,
@@ -261,6 +262,23 @@ pub async fn process_inbound_job_with_transport_and_secret(
     store: &dyn ObjectStore,
     job: &InboundJob,
     mail_transport: Option<&dyn MailTransport>,
+    secret_key: &[u8; 32],
+) -> Result<QueueOutcome> {
+    if let Some(transport) = mail_transport {
+        let resolver = FixedMailTransportResolver(transport);
+        process_inbound_job_with_resolver_and_secret(db, store, job, Some(&resolver), secret_key)
+            .await
+    } else {
+        process_inbound_job_with_resolver_and_secret(db, store, job, None, secret_key).await
+    }
+}
+
+/// Processes an inbound job and routes automatic replies by sender domain.
+pub async fn process_inbound_job_with_resolver_and_secret(
+    db: &dyn Database,
+    store: &dyn ObjectStore,
+    job: &InboundJob,
+    resolver: Option<&dyn MailTransportResolver>,
     secret_key: &[u8; 32],
 ) -> Result<QueueOutcome> {
     // 1. Idempotency check
@@ -640,10 +658,10 @@ pub async fn process_inbound_job_with_transport_and_secret(
         .await?;
     }
 
-    if let Some(transport) = mail_transport
+    if let Some(resolver) = resolver
         && let Err(error) = send_auto_reply(
             db,
-            transport,
+            resolver,
             &mailbox_id,
             &sender_address,
             &decision.folder_slug,
@@ -723,7 +741,7 @@ fn sender_matches(pattern: &str, address: &str) -> bool {
 
 async fn send_auto_reply(
     db: &dyn Database,
-    transport: &dyn MailTransport,
+    resolver: &dyn MailTransportResolver,
     mailbox_id: &str,
     sender_address: &str,
     folder_slug: &str,
@@ -870,13 +888,16 @@ async fn send_auto_reply(
     raw_mime
         .extend_from_slice(b"Auto-Submitted: auto-replied\r\nX-Auto-Response-Suppress: All\r\n");
     raw_mime.extend_from_slice(mime.as_ref());
+    let sender_domain = mailbox_address
+        .split_once('@')
+        .map_or_else(|| "localhost".to_owned(), |(_, domain)| domain.to_owned());
     let email = OutboundEmail {
         envelope_from: mailbox_address,
         envelope_to: vec![sender],
         message_id: message_id.clone(),
         raw_mime: Bytes::from(raw_mime),
     };
-    if let Err(error) = transport.send(email).await {
+    if let Err(error) = resolver.send_for_domain(&sender_domain, email).await {
         let _ = db
             .execute(
                 "DELETE FROM auto_reply_deliveries WHERE mailbox_id = ? AND sender_address = ? AND last_sent_at = ?",
@@ -922,6 +943,20 @@ pub struct InboundConsumer {
     db: Arc<dyn Database>,
     store: Arc<dyn ObjectStore>,
     mail_transport: Option<Arc<dyn MailTransport>>,
+}
+
+struct FixedMailTransportResolver<'a>(&'a dyn MailTransport);
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl MailTransportResolver for FixedMailTransportResolver<'_> {
+    async fn send_for_domain(
+        &self,
+        _sender_domain: &str,
+        email: OutboundEmail,
+    ) -> Result<gol::mail::SendReceipt> {
+        self.0.send(email).await
+    }
 }
 
 impl InboundConsumer {

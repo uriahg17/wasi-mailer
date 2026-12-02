@@ -4,7 +4,7 @@ use bytes::Bytes;
 use gol::auth::password::generate_opaque_token;
 use gol::db::{Database, SqlValue};
 use gol::error::{GolError, Result, ValidationErrors};
-use gol::mail::{MailTransport, OutboundEmail};
+use gol::mail::OutboundEmail;
 use gol::storage::ObjectStore;
 use gol::validation::{Validate, finish_validation, is_valid_email};
 use mail_builder::MessageBuilder;
@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::access::MailboxScope;
 use crate::general::load_general;
+use crate::providers::MailTransportResolver;
 use crate::threading::{build_references, generate_rfc_message_id, resolve_thread_id};
 
 /// Request payload for saving or updating a draft.
@@ -397,23 +398,23 @@ pub async fn delete_draft(
     Ok(deleted > 0)
 }
 
-/// Validates, assembles MIME, dispatches via [`MailTransport`], archives raw `.eml`, and persists into `sent`.
+/// Validates and archives a message, then dispatches it through the sender domain's provider.
 pub async fn send_message(
     db: &dyn Database,
     store: &dyn ObjectStore,
-    transport: &dyn MailTransport,
+    resolver: &dyn MailTransportResolver,
     send_scope: &MailboxScope,
     input: &SendInput,
     now_unix: i64,
 ) -> Result<SendResult> {
-    send_message_inner(db, store, transport, send_scope, input, None, now_unix).await
+    send_message_inner(db, store, resolver, send_scope, input, None, now_unix).await
 }
 
 /// Sends a message using a verified mailbox alias as the From identity.
 pub async fn send_message_from_alias(
     db: &dyn Database,
     store: &dyn ObjectStore,
-    transport: &dyn MailTransport,
+    resolver: &dyn MailTransportResolver,
     send_scope: &MailboxScope,
     input: &SendInput,
     alias_id: &str,
@@ -446,7 +447,7 @@ pub async fn send_message_from_alias(
     send_message_inner(
         db,
         store,
-        transport,
+        resolver,
         send_scope,
         input,
         Some(identity),
@@ -458,7 +459,7 @@ pub async fn send_message_from_alias(
 async fn send_message_inner(
     db: &dyn Database,
     store: &dyn ObjectStore,
-    transport: &dyn MailTransport,
+    resolver: &dyn MailTransportResolver,
     send_scope: &MailboxScope,
     input: &SendInput,
     identity_override: Option<MailboxIdentity>,
@@ -509,13 +510,16 @@ async fn send_message_inner(
     envelope_to.extend(input.cc.iter().map(|s| s.trim().to_owned()));
     envelope_to.extend(input.bcc.iter().map(|s| s.trim().to_owned()));
 
-    let receipt = transport
-        .send(OutboundEmail {
-            envelope_from: identity.address.clone(),
-            envelope_to,
-            message_id: rfc_message_id.clone(),
-            raw_mime,
-        })
+    let receipt = resolver
+        .send_for_domain(
+            &identity.domain,
+            OutboundEmail {
+                envelope_from: identity.address.clone(),
+                envelope_to,
+                message_id: rfc_message_id.clone(),
+                raw_mime,
+            },
+        )
         .await?;
 
     let to_joined = input.to.join(", ");

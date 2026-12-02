@@ -12,7 +12,6 @@ use gol::auth::{
 };
 use gol::db::Database;
 use gol::error::{GolError, Result, ValidationErrors};
-use gol::mail::MailTransport;
 use gol::middleware::{OriginCsrfMiddleware, RequestIdMiddleware, SecurityHeadersMiddleware};
 use gol::queue::QueueProducer;
 use gol::rate_limit::{RateLimiter, enforce_rate_limit};
@@ -50,6 +49,7 @@ use crate::pim::{
     update_contact,
 };
 use crate::prefs::{get_prefs, put_prefs};
+use crate::providers::MailTransportResolver;
 use crate::repo::{
     MailView, MessageSummary, User, ensure_system_folders, find_user_by_id, find_user_for_login,
     get_attachment, get_message_detail, get_message_detail_with_options, is_safe_inline_mime,
@@ -107,8 +107,8 @@ pub struct AppState {
     pub store: Arc<dyn ObjectStore>,
     /// Queue used for durable background work.
     pub queue: Arc<dyn QueueProducer>,
-    /// Outbound mail transport (memory, Resend, or Workers `send_email`).
-    pub mail_transport: Arc<dyn MailTransport>,
+    /// Resolves outbound transports for each sender domain.
+    pub transport_resolver: Arc<dyn MailTransportResolver>,
     /// Rate limiter for auth and outbound send endpoints.
     pub rate_limiter: Arc<dyn RateLimiter>,
     /// Realtime mailbox event publisher.
@@ -4245,7 +4245,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             match send_message(
                 s.db.as_ref(),
                 s.store.as_ref(),
-                s.mail_transport.as_ref(),
+                s.transport_resolver.as_ref(),
                 &send_scope,
                 &input,
                 now,
@@ -4607,7 +4607,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 send_message_from_alias(
                     s.db.as_ref(),
                     s.store.as_ref(),
-                    s.mail_transport.as_ref(),
+                    s.transport_resolver.as_ref(),
                     &send_scope,
                     &input,
                     alias_id,
@@ -4618,7 +4618,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 send_message(
                     s.db.as_ref(),
                     s.store.as_ref(),
-                    s.mail_transport.as_ref(),
+                    s.transport_resolver.as_ref(),
                     &send_scope,
                     &input,
                     s.clock.now_unix(),

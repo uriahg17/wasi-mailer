@@ -75,7 +75,7 @@ pub async fn fetch(
         db: Arc::new(D1Adapter::new(d1)),
         store: Arc::new(R2Store::new(bucket)),
         queue,
-        mail_transport,
+        transport_resolver: mail_transport,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(WorkersClock),

@@ -1,14 +1,121 @@
 //! Outbound mail provider adapters (`ResendMailTransport`, Workers `send_email`).
 
+use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::RwLock;
 
 use bytes::Bytes;
 use gol::config::SecretString;
+use gol::db::Database;
+use gol::db::SqlValue;
 use gol::error::{GolError, Result};
 use gol::http_client::{HttpClient, HttpRequest};
 use gol::mail::{MailTransport, OutboundEmail, SendReceipt};
 use mail_parser::MessageParser;
 use serde::Deserialize;
+
+/// Dispatches outbound mail through the transport configured for its sender domain.
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+pub trait MailTransportResolver: Send + Sync {
+    /// Selects a provider for `sender_domain` and sends the message.
+    async fn send_for_domain(
+        &self,
+        sender_domain: &str,
+        email: OutboundEmail,
+    ) -> Result<SendReceipt>;
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl<T: MailTransport + ?Sized> MailTransportResolver for T {
+    async fn send_for_domain(
+        &self,
+        _sender_domain: &str,
+        email: OutboundEmail,
+    ) -> Result<SendReceipt> {
+        self.send(email).await
+    }
+}
+
+/// Resolves configured domain providers, with a fallback for local and system mail.
+pub struct DomainTransportResolver {
+    db: Option<Arc<dyn Database>>,
+    fallback: Arc<dyn MailTransport>,
+    providers: RwLock<HashMap<String, Arc<dyn MailTransport>>>,
+}
+
+impl DomainTransportResolver {
+    /// Creates a resolver that uses `fallback` until provider adapters are registered.
+    #[must_use]
+    pub fn new(fallback: Arc<dyn MailTransport>) -> Self {
+        Self {
+            db: None,
+            fallback,
+            providers: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Creates a database-backed resolver that reads each domain's sending provider.
+    #[must_use]
+    pub fn with_database(db: Arc<dyn Database>, fallback: Arc<dyn MailTransport>) -> Self {
+        Self {
+            db: Some(db),
+            fallback,
+            providers: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Registers a reusable adapter for a provider identifier.
+    pub fn register(&self, provider: &str, transport: Arc<dyn MailTransport>) -> Result<()> {
+        let mut providers = self
+            .providers
+            .write()
+            .map_err(|_| GolError::Internal("provider registry lock poisoned".to_owned()))?;
+        providers.insert(provider.to_ascii_lowercase(), transport);
+        Ok(())
+    }
+
+    async fn transport_for_domain(&self, domain: &str) -> Result<Arc<dyn MailTransport>> {
+        let Some(db) = self.db.as_deref() else {
+            return Ok(Arc::clone(&self.fallback));
+        };
+        let Some(row) = db
+            .query_one(
+                "SELECT sending_provider FROM domains WHERE lower(name) = lower(?)",
+                &[SqlValue::from(domain)],
+            )
+            .await?
+        else {
+            return Ok(Arc::clone(&self.fallback));
+        };
+        let provider = row.text("sending_provider")?.to_ascii_lowercase();
+        if provider.is_empty() || provider == "none" {
+            return Ok(Arc::clone(&self.fallback));
+        }
+        self.providers
+            .read()
+            .map_err(|_| GolError::Internal("provider registry lock poisoned".to_owned()))?
+            .get(&provider)
+            .cloned()
+            .ok_or_else(|| GolError::Internal(format!("no transport registered for `{provider}`")))
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl MailTransportResolver for DomainTransportResolver {
+    async fn send_for_domain(
+        &self,
+        sender_domain: &str,
+        email: OutboundEmail,
+    ) -> Result<SendReceipt> {
+        self.transport_for_domain(sender_domain)
+            .await?
+            .send(email)
+            .await
+    }
+}
 
 /// Resend REST API outbound mail transport built over [`gol::http_client::HttpClient`].
 pub struct ResendMailTransport {

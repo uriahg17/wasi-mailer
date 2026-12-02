@@ -503,6 +503,24 @@ const ADDITIONAL_BACKUP_TABLES: &[(&str, &[&str])] = &[
             "phase",
         ],
     ),
+    (
+        "domain_provider_state",
+        &["domain_id", "provider", "state_box", "updated_at"],
+    ),
+    (
+        "outbound_jobs",
+        &[
+            "message_id",
+            "provider",
+            "status",
+            "attempts",
+            "last_error",
+            "provider_message_id",
+            "next_attempt_at",
+            "created_at",
+            "updated_at",
+        ],
+    ),
 ];
 
 /// Serialized application setting row.
@@ -555,8 +573,35 @@ pub struct BackupDomain {
     pub id: String,
     /// Domain DNS name.
     pub name: String,
+    /// Configured outbound provider.
+    #[serde(default = "default_none_provider")]
+    pub sending_provider: String,
+    /// Configured inbound provider.
+    #[serde(default = "default_none_provider")]
+    pub receiving_provider: String,
+    /// DNS management mode.
+    #[serde(default = "default_manual_dns_mode")]
+    pub dns_mode: String,
+    /// Cloudflare zone ID, when managed through Cloudflare.
+    #[serde(default)]
+    pub cf_zone_id: Option<String>,
+    /// Domain setup status.
+    #[serde(default = "default_active_domain_status")]
+    pub status: String,
     /// Creation timestamp.
     pub created_at: i64,
+}
+
+fn default_none_provider() -> String {
+    "none".to_owned()
+}
+
+fn default_manual_dns_mode() -> String {
+    "manual".to_owned()
+}
+
+fn default_active_domain_status() -> String {
+    "active".to_owned()
 }
 
 /// Serialized user row.
@@ -705,12 +750,20 @@ pub async fn export_backup(
 async fn export_backup_contents(db: &dyn Database, now_unix: i64) -> Result<BackupDocument> {
     let mut domains = Vec::new();
     for r in db
-        .query("SELECT id, name, created_at FROM domains ORDER BY id", &[])
+        .query(
+            "SELECT id, name, sending_provider, receiving_provider, dns_mode, cf_zone_id, status, created_at FROM domains ORDER BY id",
+            &[],
+        )
         .await?
     {
         domains.push(BackupDomain {
             id: r.text("id")?,
             name: r.text("name")?,
+            sending_provider: r.text("sending_provider")?,
+            receiving_provider: r.text("receiving_provider")?,
+            dns_mode: r.text("dns_mode")?,
+            cf_zone_id: r.opt_text("cf_zone_id")?,
+            status: r.text("status")?,
             created_at: r.i64("created_at")?,
         });
     }
@@ -966,10 +1019,15 @@ pub async fn restore_backup(
 
     for d in &doc.domains {
         db.execute(
-            "INSERT OR IGNORE INTO domains (id, name, created_at) VALUES (?, ?, ?)",
+            "INSERT OR IGNORE INTO domains (id, name, sending_provider, receiving_provider, dns_mode, cf_zone_id, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             &[
                 SqlValue::from(d.id.as_str()),
                 SqlValue::from(d.name.as_str()),
+                SqlValue::from(d.sending_provider.as_str()),
+                SqlValue::from(d.receiving_provider.as_str()),
+                SqlValue::from(d.dns_mode.as_str()),
+                SqlValue::from(d.cf_zone_id.as_deref()),
+                SqlValue::from(d.status.as_str()),
                 SqlValue::from(d.created_at),
             ],
         )

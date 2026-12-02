@@ -1679,4 +1679,98 @@ CREATE INDEX idx_routing_rules_phase_order ON routing_rules(domain_id, phase, pr
 ",
         ),
     },
+    Migration {
+        version: "0022",
+        name: "domain_mail_providers",
+        sqlite_sql: r"
+ALTER TABLE domains ADD COLUMN sending_provider TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE domains ADD COLUMN receiving_provider TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE domains ADD COLUMN dns_mode TEXT NOT NULL DEFAULT 'manual';
+ALTER TABLE domains ADD COLUMN cf_zone_id TEXT;
+ALTER TABLE domains ADD COLUMN status TEXT NOT NULL DEFAULT 'active';
+
+CREATE TABLE domain_provider_state (
+    domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL,
+    state_box TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    PRIMARY KEY (domain_id, provider)
+);
+
+CREATE TABLE outbound_jobs (
+    message_id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    provider_message_id TEXT,
+    next_attempt_at INTEGER,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX idx_outbound_jobs_due ON outbound_jobs(status, next_attempt_at);
+",
+        postgres_sql: Some(
+            r"
+ALTER TABLE domains ADD COLUMN IF NOT EXISTS sending_provider TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE domains ADD COLUMN IF NOT EXISTS receiving_provider TEXT NOT NULL DEFAULT 'none';
+ALTER TABLE domains ADD COLUMN IF NOT EXISTS dns_mode TEXT NOT NULL DEFAULT 'manual';
+ALTER TABLE domains ADD COLUMN IF NOT EXISTS cf_zone_id TEXT;
+ALTER TABLE domains ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'active';
+
+CREATE TABLE IF NOT EXISTS domain_provider_state (
+    domain_id TEXT NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL,
+    state_box TEXT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    PRIMARY KEY (domain_id, provider)
+);
+
+CREATE TABLE IF NOT EXISTS outbound_jobs (
+    message_id TEXT PRIMARY KEY NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    provider TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts BIGINT NOT NULL DEFAULT 0,
+    last_error TEXT,
+    provider_message_id TEXT,
+    next_attempt_at BIGINT,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_outbound_jobs_due ON outbound_jobs(status, next_attempt_at);
+",
+        ),
+        mysql_sql: Some(
+            r"
+ALTER TABLE domains ADD COLUMN sending_provider VARCHAR(32) NOT NULL DEFAULT 'none';
+ALTER TABLE domains ADD COLUMN receiving_provider VARCHAR(32) NOT NULL DEFAULT 'none';
+ALTER TABLE domains ADD COLUMN dns_mode VARCHAR(32) NOT NULL DEFAULT 'manual';
+ALTER TABLE domains ADD COLUMN cf_zone_id VARCHAR(128) NULL;
+ALTER TABLE domains ADD COLUMN status VARCHAR(32) NOT NULL DEFAULT 'active';
+
+CREATE TABLE domain_provider_state (
+    domain_id VARCHAR(64) NOT NULL,
+    provider VARCHAR(32) NOT NULL,
+    state_box LONGTEXT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    PRIMARY KEY (domain_id, provider),
+    FOREIGN KEY (domain_id) REFERENCES domains(id) ON DELETE CASCADE
+);
+
+CREATE TABLE outbound_jobs (
+    message_id VARCHAR(64) PRIMARY KEY NOT NULL,
+    provider VARCHAR(32) NOT NULL,
+    status VARCHAR(32) NOT NULL DEFAULT 'pending',
+    attempts BIGINT NOT NULL DEFAULT 0,
+    last_error TEXT NULL,
+    provider_message_id VARCHAR(255) NULL,
+    next_attempt_at BIGINT NULL,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE,
+    INDEX idx_outbound_jobs_due (status, next_attempt_at)
+);
+",
+        ),
+    },
 ];

@@ -43,7 +43,7 @@ async fn setup_app() -> TestApp {
         db,
         store,
         queue: Arc::new(gol::queue::MemoryQueue::new()),
-        mail_transport: Arc::new(MemoryMailTransport::new()),
+        transport_resolver: Arc::new(MemoryMailTransport::new()),
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(FixedClock(1_764_690_000)),

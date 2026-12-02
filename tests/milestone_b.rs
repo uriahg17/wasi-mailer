@@ -41,7 +41,7 @@ async fn setup_app() -> (TestApp, Arc<MemoryMailTransport>, Arc<MemoryObjectStor
         db,
         store: Arc::clone(&store) as Arc<dyn ObjectStore>,
         queue: Arc::new(gol::queue::MemoryQueue::new()),
-        mail_transport: Arc::clone(&transport) as Arc<dyn MailTransport>,
+        transport_resolver: Arc::clone(&transport),
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(FixedClock(1_764_672_000)),

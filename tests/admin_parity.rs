@@ -44,7 +44,7 @@ async fn setup() -> (TestApp, Arc<SqliteDatabase>, Arc<MemoryObjectStore>) {
         db: db.clone(),
         store: store.clone(),
         queue: Arc::new(MemoryQueue::new()),
-        mail_transport: Arc::new(MemoryMailTransport::new()),
+        transport_resolver: Arc::new(MemoryMailTransport::new()),
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(FixedClock),

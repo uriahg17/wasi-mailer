@@ -33,10 +33,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .parse()?;
 
     let state = Arc::new(AppState {
-        db,
+        db: Arc::clone(&db) as Arc<dyn gol::db::Database>,
         store,
         queue: Arc::new(gol::queue::MemoryQueue::new()),
-        mail_transport: Arc::new(MemoryMailTransport::new()),
+        transport_resolver: Arc::new(mail_gol::providers::DomainTransportResolver::with_database(
+            Arc::clone(&db) as Arc<dyn gol::db::Database>,
+            Arc::new(MemoryMailTransport::new()),
+        )),
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(SystemClock),
