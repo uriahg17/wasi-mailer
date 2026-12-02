@@ -164,6 +164,35 @@ impl DomainTransportResolver {
                 SecretString::new(api_key),
             )));
         }
+        if provider == "ses" {
+            let registered = self
+                .providers
+                .read()
+                .map_err(|_| GolError::Internal("provider registry lock poisoned".to_owned()))?
+                .get(&provider)
+                .cloned();
+            if let Some(transport) = registered {
+                return Ok(transport);
+            }
+            let http = self.http.as_ref().ok_or_else(|| {
+                GolError::Internal("SES provider HTTP client is not configured".to_owned())
+            })?;
+            let state = db
+                .query_one(
+                    "SELECT state_box FROM domain_provider_state WHERE domain_id = ? AND provider = 'ses'",
+                    &[SqlValue::from(row.text("id")?.as_str())],
+                )
+                .await?
+                .ok_or_else(|| GolError::BadRequest("SES credentials are not configured".to_owned()))?;
+            let clear = crate::secret_box::decrypt(&self.secret_key, &state.text("state_box")?)?;
+            let value: serde_json::Value = serde_json::from_str(&clear)
+                .map_err(|_| GolError::BadRequest("invalid SES provider state".to_owned()))?;
+            let credentials = crate::aws::AwsCredentials::from_value(&value)?;
+            return Ok(Arc::new(crate::aws::SesMailTransport::new(
+                Arc::clone(http),
+                credentials,
+            )));
+        }
         self.providers
             .read()
             .map_err(|_| GolError::Internal("provider registry lock poisoned".to_owned()))?

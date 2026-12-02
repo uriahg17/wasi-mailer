@@ -3,6 +3,8 @@
 pub mod access;
 pub mod admin;
 pub mod audit;
+pub mod aws;
+pub mod aws_sigv4;
 pub mod backup;
 pub mod drive;
 pub mod general;

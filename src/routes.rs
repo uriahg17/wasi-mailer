@@ -21,6 +21,7 @@ use gol::storage::ObjectStore;
 use gol::{PageRequest, Request, Router};
 use http::{StatusCode, header};
 use serde::Deserialize;
+use sha2::Digest;
 
 use crate::access::{MailboxPermission, UserRole, resolve_mailbox_scope};
 use crate::admin::{
@@ -29,6 +30,7 @@ use crate::admin::{
     list_forwarding_rules, list_users, revoke_mailbox_access, upsert_domain_branding,
 };
 use crate::audit;
+use crate::aws;
 use crate::backup::{BackupDocument, export_backup, import_mbox, restore_backup};
 use crate::drive::{delete_drive_file, download_drive_file, list_drive_files, upload_drive_file};
 use crate::general::{GeneralSettings, load_general, save_general};
@@ -208,10 +210,11 @@ async fn update_domain_provider_settings(
 ) -> Result<serde_json::Value> {
     let sending_provider = input.sending_provider.trim().to_ascii_lowercase();
     let receiving_provider = input.receiving_provider.trim().to_ascii_lowercase();
-    let valid_provider = |provider: &str| matches!(provider, "none" | "memory" | "resend");
+    let valid_provider =
+        |provider: &str| matches!(provider, "none" | "memory" | "resend" | "ses" | "smtp");
     if !valid_provider(&sending_provider) || !valid_provider(&receiving_provider) {
         return Err(GolError::BadRequest(
-            "provider must be one of none, memory, or resend".to_owned(),
+            "provider must be one of none, memory, resend, ses, or smtp".to_owned(),
         ));
     }
     if state
@@ -225,56 +228,118 @@ async fn update_domain_provider_settings(
     {
         return Err(GolError::NotFound("domain not found".to_owned()));
     }
-    let needs_resend = sending_provider == "resend" || receiving_provider == "resend";
-    let credentials = if needs_resend {
-        let credentials = input
+    let mut selected = Vec::new();
+    for provider in [&sending_provider, &receiving_provider] {
+        let provider = provider.as_str();
+        if matches!(provider, "resend" | "ses" | "smtp") && !selected.contains(&provider) {
+            selected.push(provider);
+        }
+    }
+    for provider in &selected {
+        let all_credentials = input
             .credentials
             .as_ref()
             .filter(|value| value.is_object())
-            .ok_or_else(|| GolError::BadRequest("Resend credentials are required".to_owned()))?;
-        if credentials
-            .get("api_key")
-            .and_then(serde_json::Value::as_str)
-            .is_none_or(|value| value.trim().is_empty())
-        {
-            return Err(GolError::BadRequest(
-                "Resend API key is required".to_owned(),
-            ));
-        }
-        if receiving_provider == "resend"
-            && credentials
-                .get("webhook_secret")
-                .and_then(serde_json::Value::as_str)
-                .is_none_or(|value| value.trim().is_empty())
-        {
-            return Err(GolError::BadRequest(
-                "Resend webhook secret is required for inbound mail".to_owned(),
-            ));
+            .ok_or_else(|| GolError::BadRequest(format!("{provider} credentials are required")))?;
+        let credentials = all_credentials
+            .get(*provider)
+            .filter(|value| value.is_object())
+            .unwrap_or(all_credentials);
+        match *provider {
+            "resend" => {
+                if credentials
+                    .get("api_key")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none_or(|value| value.trim().is_empty())
+                {
+                    return Err(GolError::BadRequest(
+                        "Resend API key is required".to_owned(),
+                    ));
+                }
+                if receiving_provider == "resend"
+                    && credentials
+                        .get("webhook_secret")
+                        .and_then(serde_json::Value::as_str)
+                        .is_none_or(|value| value.trim().is_empty())
+                {
+                    return Err(GolError::BadRequest(
+                        "Resend webhook secret is required for inbound mail".to_owned(),
+                    ));
+                }
+            }
+            "ses" => {
+                let aws_credentials = crate::aws::AwsCredentials::from_value(credentials)?;
+                crate::aws::validate_credentials(
+                    state.provider_http.as_ref(),
+                    &aws_credentials,
+                    state.clock.now_unix(),
+                )
+                .await?;
+            }
+            "smtp" => {
+                let host = credentials
+                    .get("host")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|host| {
+                        !host.trim().is_empty()
+                            && !host.bytes().any(|byte| {
+                                byte.is_ascii_whitespace()
+                                    || matches!(byte, b'/' | b'\\' | b'@' | b':')
+                            })
+                    });
+                let port = credentials
+                    .get("port")
+                    .and_then(serde_json::Value::as_u64)
+                    .is_some_and(|port| (1..=u64::from(u16::MAX)).contains(&port));
+                let tls = credentials
+                    .get("tls")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|tls| matches!(tls, "starttls" | "tls" | "none"));
+                let username = credentials
+                    .get("username")
+                    .and_then(serde_json::Value::as_str);
+                let password = credentials
+                    .get("password")
+                    .and_then(serde_json::Value::as_str);
+                if host.is_none()
+                    || !port
+                    || !tls
+                    || username.is_some() != password.is_some()
+                    || username.is_some_and(str::is_empty)
+                    || password.is_some_and(str::is_empty)
+                {
+                    return Err(GolError::BadRequest(
+                        "SMTP requires a host, port, TLS mode, and paired authentication credentials"
+                            .to_owned(),
+                    ));
+                }
+            }
+            _ => {}
         }
         let clear = serde_json::to_string(credentials).map_err(|error| {
             GolError::Internal(format!("serialize provider credentials: {error}"))
         })?;
-        Some(crate::secret_box::encrypt(&state.secret_key, &clear)?)
-    } else {
-        None
-    };
-    if let Some(state_box) = credentials {
+        let state_box = crate::secret_box::encrypt(&state.secret_key, &clear)?;
         let existing = state
             .db
             .query_one(
-                "SELECT domain_id FROM domain_provider_state WHERE domain_id = ? AND provider = 'resend'",
-                &[gol::db::SqlValue::from(domain_id)],
+                "SELECT domain_id FROM domain_provider_state WHERE domain_id = ? AND provider = ?",
+                &[
+                    gol::db::SqlValue::from(domain_id),
+                    gol::db::SqlValue::from(*provider),
+                ],
             )
             .await?;
         if existing.is_some() {
             state
                 .db
                 .execute(
-                    "UPDATE domain_provider_state SET state_box = ?, updated_at = ? WHERE domain_id = ? AND provider = 'resend'",
+                    "UPDATE domain_provider_state SET state_box = ?, updated_at = ? WHERE domain_id = ? AND provider = ?",
                     &[
                         gol::db::SqlValue::from(state_box.as_str()),
                         gol::db::SqlValue::from(state.clock.now_unix()),
                         gol::db::SqlValue::from(domain_id),
+                        gol::db::SqlValue::from(*provider),
                     ],
                 )
                 .await?;
@@ -282,23 +347,30 @@ async fn update_domain_provider_settings(
             state
                 .db
                 .execute(
-                    "INSERT INTO domain_provider_state (domain_id, provider, state_box, updated_at) VALUES (?, 'resend', ?, ?)",
+                    "INSERT INTO domain_provider_state (domain_id, provider, state_box, updated_at) VALUES (?, ?, ?, ?)",
                     &[
                         gol::db::SqlValue::from(domain_id),
+                        gol::db::SqlValue::from(*provider),
                         gol::db::SqlValue::from(state_box.as_str()),
                         gol::db::SqlValue::from(state.clock.now_unix()),
                     ],
                 )
                 .await?;
         }
-    } else {
-        state
-            .db
-            .execute(
-                "DELETE FROM domain_provider_state WHERE domain_id = ?",
-                &[gol::db::SqlValue::from(domain_id)],
-            )
-            .await?;
+    }
+    for provider in ["resend", "ses", "smtp"] {
+        if !selected.contains(&provider) {
+            state
+                .db
+                .execute(
+                    "DELETE FROM domain_provider_state WHERE domain_id = ? AND provider = ?",
+                    &[
+                        gol::db::SqlValue::from(domain_id),
+                        gol::db::SqlValue::from(provider),
+                    ],
+                )
+                .await?;
+        }
     }
     state
         .db
@@ -1114,6 +1186,191 @@ async fn handle_resend_inbound(state: &AppState, req: &Request) -> Result<Respon
     Ok(response)
 }
 
+async fn handle_ses_inbound(state: &AppState, req: &Request) -> Result<Response> {
+    let notification: serde_json::Value = serde_json::from_slice(req.body())
+        .map_err(|_| GolError::BadRequest("invalid SNS notification JSON".to_owned()))?;
+    let message_type = notification
+        .get("Type")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| GolError::BadRequest("SNS message type is missing".to_owned()))?;
+    let certificate_url = notification
+        .get("SigningCertURL")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| {
+            GolError::Unauthorized("SNS signing certificate URL is missing".to_owned())
+        })?;
+
+    if message_type == "SubscriptionConfirmation" {
+        let region = aws::sns_region(certificate_url)?;
+        aws::validate_sns_certificate_url(certificate_url, &region)?;
+        let certificate = state
+            .provider_http
+            .send(gol::http_client::HttpRequest {
+                method: "GET".to_owned(),
+                url: certificate_url.to_owned(),
+                headers: Vec::new(),
+                body: Bytes::new(),
+            })
+            .await?;
+        if !(200..300).contains(&certificate.status) {
+            return Err(GolError::Unauthorized(
+                "could not fetch SNS signing certificate".to_owned(),
+            ));
+        }
+        aws::verify_sns_signature(&notification, &certificate.body)?;
+        let subscribe_url = notification
+            .get("SubscribeURL")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| GolError::BadRequest("SNS subscription URL is missing".to_owned()))?;
+        aws::validate_sns_url(subscribe_url, &region)?;
+        let confirmation = state
+            .provider_http
+            .send(gol::http_client::HttpRequest {
+                method: "GET".to_owned(),
+                url: subscribe_url.to_owned(),
+                headers: Vec::new(),
+                body: Bytes::new(),
+            })
+            .await?;
+        if !(200..300).contains(&confirmation.status) {
+            return Err(GolError::Internal(format!(
+                "SNS subscription confirmation returned HTTP {}",
+                confirmation.status
+            )));
+        }
+        return Ok(Json(serde_json::json!({ "confirmed": true })).into_response());
+    }
+    if message_type != "Notification" {
+        return Err(GolError::BadRequest(
+            "unsupported SNS message type".to_owned(),
+        ));
+    }
+    let nested_message = notification
+        .get("Message")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| GolError::BadRequest("SNS message body is missing".to_owned()))?;
+    let ses_message: serde_json::Value = serde_json::from_str(nested_message)
+        .map_err(|_| GolError::BadRequest("invalid SES notification body".to_owned()))?;
+    let mail = ses_message
+        .get("mail")
+        .ok_or_else(|| GolError::BadRequest("SES mail metadata is missing".to_owned()))?;
+    let recipient = mail
+        .get("destination")
+        .and_then(first_json_string)
+        .ok_or_else(|| GolError::BadRequest("SES destination is missing".to_owned()))?;
+    let domain = recipient
+        .rsplit_once('@')
+        .map(|(_, domain)| domain.to_ascii_lowercase())
+        .ok_or_else(|| GolError::BadRequest("SES recipient is invalid".to_owned()))?;
+    let domain_row = state
+        .db
+        .query_one(
+            "SELECT id FROM domains WHERE lower(name) = lower(?) AND receiving_provider = 'ses'",
+            &[gol::db::SqlValue::from(domain.as_str())],
+        )
+        .await?
+        .ok_or_else(|| GolError::Unauthorized("SES inbound is not configured".to_owned()))?;
+    let provider_state = state
+        .db
+        .query_one(
+            "SELECT state_box FROM domain_provider_state WHERE domain_id = ? AND provider = 'ses'",
+            &[gol::db::SqlValue::from(domain_row.text("id")?.as_str())],
+        )
+        .await?
+        .ok_or_else(|| GolError::Unauthorized("SES inbound is not configured".to_owned()))?;
+    let clear = crate::secret_box::decrypt(&state.secret_key, &provider_state.text("state_box")?)?;
+    let value: serde_json::Value = serde_json::from_str(&clear)
+        .map_err(|_| GolError::Internal("stored SES credentials are invalid".to_owned()))?;
+    let credentials = aws::AwsCredentials::from_value(&value)?;
+    aws::validate_sns_certificate_url(certificate_url, &credentials.region)?;
+    let certificate = state
+        .provider_http
+        .send(gol::http_client::HttpRequest {
+            method: "GET".to_owned(),
+            url: certificate_url.to_owned(),
+            headers: Vec::new(),
+            body: Bytes::new(),
+        })
+        .await?;
+    if !(200..300).contains(&certificate.status) {
+        return Err(GolError::Unauthorized(
+            "could not fetch SNS signing certificate".to_owned(),
+        ));
+    }
+    aws::verify_sns_signature(&notification, &certificate.body)?;
+
+    let raw_mime = if let Some(raw) = ses_message
+        .get("rawMime")
+        .or_else(|| ses_message.get("content"))
+        .and_then(serde_json::Value::as_str)
+    {
+        Bytes::from(raw.to_owned())
+    } else if let Some(encoded) = ses_message
+        .get("rawMimeBase64")
+        .and_then(serde_json::Value::as_str)
+    {
+        Bytes::from(
+            STANDARD
+                .decode(encoded)
+                .map_err(|_| GolError::BadRequest("invalid inline SES MIME".to_owned()))?,
+        )
+    } else {
+        let action = ses_message
+            .get("receipt")
+            .and_then(|receipt| receipt.get("action"))
+            .ok_or_else(|| GolError::BadRequest("SES S3 receipt action is missing".to_owned()))?;
+        let bucket = action
+            .get("bucketName")
+            .and_then(serde_json::Value::as_str)
+            .or(credentials.inbound_bucket.as_deref())
+            .ok_or_else(|| GolError::BadRequest("SES S3 bucket is missing".to_owned()))?;
+        let object_key = action
+            .get("objectKey")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| GolError::BadRequest("SES S3 object key is missing".to_owned()))?;
+        let url = aws::s3_object_url(bucket, object_key, &credentials.region)?;
+        let request = aws::signed_request_with_headers(
+            "GET",
+            &url,
+            &[(
+                "x-amz-content-sha256".to_owned(),
+                hex::encode(sha2::Sha256::digest([])),
+            )],
+            &[],
+            "s3",
+            &credentials,
+            state.clock.now_unix(),
+        )?;
+        let response = state.provider_http.send(request).await?;
+        if !(200..300).contains(&response.status) {
+            return Err(GolError::Internal(format!(
+                "SES S3 fetch returned HTTP {}",
+                response.status
+            )));
+        }
+        response.body
+    };
+    let sender = mail
+        .get("source")
+        .and_then(serde_json::Value::as_str)
+        .and_then(envelope_address)
+        .ok_or_else(|| GolError::BadRequest("SES source address is invalid".to_owned()))?;
+    let job = ingest_raw_email(
+        state.store.as_ref(),
+        state.queue.as_ref(),
+        &sender,
+        recipient,
+        raw_mime,
+        state.clock.now_unix(),
+    )
+    .await?;
+    let mut response =
+        Json(serde_json::json!({ "ok": true, "idempotency_key": job.idempotency_key }))
+            .into_response();
+    *response.status_mut() = StatusCode::ACCEPTED;
+    Ok(response)
+}
+
 async fn handle_relay_inbound(state: &AppState, req: &Request) -> Result<Response> {
     let timestamp = req
         .header_str(&http::HeaderName::from_static("x-mailgol-timestamp"))
@@ -1666,6 +1923,17 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         let s = Arc::clone(&s);
         async move {
             match handle_resend_inbound(&s, &req).await {
+                Ok(response) => response,
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/inbound/ses", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            match handle_ses_inbound(&s, &req).await {
                 Ok(response) => response,
                 Err(error) => error.into_response(),
             }

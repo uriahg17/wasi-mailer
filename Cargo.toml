@@ -16,7 +16,7 @@ required-features = ["serve"]
 
 [features]
 default = ["serve"]
-serve = ["gol/serve", "gol/native-sqlite", "dep:tokio", "dep:async-imap", "dep:futures-util", "dep:tokio-rustls", "dep:webpki-roots", "dep:reqwest"]
+serve = ["gol/serve", "gol/native-sqlite", "dep:tokio", "dep:async-imap", "dep:futures-util", "dep:tokio-rustls", "dep:webpki-roots", "dep:reqwest", "dep:lettre"]
 workers = ["gol/workers", "dep:worker"]
 wasip2 = ["gol/wasip2"]
 
@@ -31,15 +31,18 @@ hex = "0.4"
 hmac = "0.12"
 html-escape = "0.2"
 http = "1.4"
+lettre = { version = "0.11.24", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"], optional = true }
 qrcodegen = "1.8"
 mail-builder = { version = "0.4", default-features = false }
 mail-parser = { version = "0.11", default-features = false }
+rsa = { version = "0.9.8", features = ["sha1", "sha2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"
 sha2 = "0.10"
 subtle = "2"
 tracing = "0.1"
+x509-parser = "0.16.0"
 
 async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"], optional = true }
 futures-util = { version = "0.3", features = ["io"], optional = true }
