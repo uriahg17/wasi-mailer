@@ -55,11 +55,13 @@ use crate::rules::{
     InboxRule, MessageFacts, RuleAction, RuleActionKind, RuleCondition, RuleMatchMode,
     apply_rule_actions, evaluate,
 };
+use crate::sanitize::sanitize_email_html;
 use crate::search::search_messages_scoped;
 use crate::views::{
     ComposeAlias, ComposePrefill, ShellContext, render_admin_section_page, render_calendar_page,
     render_compose_page, render_contacts_page, render_drive_page, render_inbox_page,
-    render_login_page, render_message_page, render_search_page, render_settings_page,
+    render_login_page, render_mailbox_detail_page, render_message_page, render_search_page,
+    render_settings_page,
 };
 
 const APP_CSS: &str = include_str!("../static/app.css");
@@ -185,6 +187,19 @@ struct RuleReorderInput {
 #[derive(Debug, Deserialize)]
 struct RuleApplyInput {
     mailbox_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MailboxSettingsInput {
+    display_name: String,
+    #[serde(default)]
+    signature: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct MailboxSharingInput {
+    email: String,
+    permission: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1488,6 +1503,302 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             ).await {
                 Ok(0) => GolError::NotFound("alias not found".to_owned()).into_response(),
                 Ok(_) => Json(serde_json::json!({ "deleted": true })).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/settings/mailboxes/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly).await {
+                Ok(scope) => scope, Err(error) => return error.into_response(),
+            };
+            if !scope.contains(&id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            let permission = match s.db.query_one(
+                "SELECT permission FROM mailbox_members WHERE mailbox_id = ? AND user_id = ?",
+                &[gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(user.id.as_str())],
+            ).await {
+                Ok(Some(row)) => row.text("permission").unwrap_or_else(|_| "read_only".to_owned()),
+                Ok(None) => return GolError::NotFound("mailbox not found".to_owned()).into_response(),
+                Err(error) => return error.into_response(),
+            };
+            match s.db.query_one(
+                "SELECT m.id, m.address, m.display_name, COALESCE(ms.signature, '') AS signature,
+                        COALESCE(ms.avatar_key, '') AS avatar_key, COALESCE(ms.sharing_enabled, 0) AS sharing_enabled
+                 FROM mailboxes m LEFT JOIN mailbox_settings ms ON ms.mailbox_id = m.id WHERE m.id = ?",
+                &[gol::db::SqlValue::from(id.as_str())],
+            ).await {
+                Ok(Some(row)) => Json(serde_json::json!({
+                    "id": row.text("id").unwrap_or_default(),
+                    "address": row.text("address").unwrap_or_default(),
+                    "display_name": row.text("display_name").unwrap_or_default(),
+                    "signature": row.text("signature").unwrap_or_default(),
+                    "avatar_key": row.text("avatar_key").unwrap_or_default(),
+                    "sharing_enabled": row.bool("sharing_enabled").unwrap_or(false),
+                    "permission": permission
+                })).into_response(),
+                Ok(None) => GolError::NotFound("mailbox not found".to_owned()).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.get("/api/settings/mailboxes/:id/avatar", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
+                    .await
+                {
+                    Ok(scope) => scope,
+                    Err(error) => return error.into_response(),
+                };
+            if !scope.contains(&id) {
+                return GolError::NotFound("avatar not found".to_owned()).into_response();
+            }
+            let row = match s
+                .db
+                .query_one(
+                    "SELECT avatar_key FROM mailbox_settings WHERE mailbox_id = ?",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                )
+                .await
+            {
+                Ok(Some(row)) => row,
+                Ok(None) => {
+                    return GolError::NotFound("avatar not found".to_owned()).into_response();
+                }
+                Err(error) => return error.into_response(),
+            };
+            let key = match row.opt_text("avatar_key") {
+                Ok(Some(key)) => key,
+                _ => return GolError::NotFound("avatar not found".to_owned()).into_response(),
+            };
+            match s.store.get(&key).await {
+                Ok(Some(object)) => Binary {
+                    content_type: object
+                        .meta
+                        .content_type
+                        .unwrap_or_else(|| "application/octet-stream".to_owned()),
+                    body: object.bytes,
+                    content_disposition: Some("inline".to_owned()),
+                }
+                .into_response(),
+                Ok(None) => GolError::NotFound("avatar not found".to_owned()).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/settings/mailboxes/:id/avatar", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
+                Ok(scope) => scope, Err(error) => return error.into_response(),
+            };
+            if !scope.contains(&id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            if req.body().is_empty() || req.body().len() > 2 * 1024 * 1024 {
+                return settings_validation_response("avatar", "must be an image no larger than 2 MB");
+            }
+            let content_type = req.header_str(&header::CONTENT_TYPE).unwrap_or("");
+            let (extension, mime) = match content_type {
+                "image/png" => ("png", "image/png"),
+                "image/jpeg" => ("jpg", "image/jpeg"),
+                "image/webp" => ("webp", "image/webp"),
+                _ => return settings_validation_response("avatar", "must be PNG, JPG, or WebP"),
+            };
+            let bytes = req.body();
+            let valid = match extension {
+                "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "jpg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+                "webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+                _ => false,
+            };
+            if !valid { return settings_validation_response("avatar", "image contents do not match the selected type"); }
+            let key = format!("mailbox-avatars/{id}.{extension}");
+            if let Err(error) = s.store.put(&key, bytes.clone(), Some(mime)).await { return error.into_response(); }
+            let old = s.db.query_one("SELECT avatar_key, signature FROM mailbox_settings WHERE mailbox_id = ?", &[gol::db::SqlValue::from(id.as_str())]).await;
+            if let Ok(Some(row)) = old
+                && let Ok(Some(old_key)) = row.opt_text("avatar_key")
+                && old_key != key { let _ = s.store.delete(&old_key).await; }
+            let updated = match s.db.execute("UPDATE mailbox_settings SET avatar_key = ?, updated_at = ? WHERE mailbox_id = ?", &[
+                gol::db::SqlValue::from(key.as_str()), gol::db::SqlValue::from(s.clock.now_unix()), gol::db::SqlValue::from(id.as_str()),
+            ]).await { Ok(updated) => updated, Err(error) => return error.into_response() };
+            if updated == 0
+                && let Err(error) = s.db.execute("INSERT INTO mailbox_settings (mailbox_id, signature, sharing_enabled, trash_retention_days, updated_at, avatar_key) VALUES (?, '', 0, 30, ?, ?)", &[
+                    gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(s.clock.now_unix()), gol::db::SqlValue::from(key.as_str()),
+                ]).await { return error.into_response(); }
+            audit_request(&s, &req, Some(&user.id), "settings.mailbox.avatar", Some(("mailbox", &id)), serde_json::json!({})).await;
+            Json(serde_json::json!({ "avatar_url": format!("/api/settings/mailboxes/{id}/avatar") })).into_response()
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/settings/mailboxes/:id/avatar", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
+                Ok(scope) => scope, Err(error) => return error.into_response(),
+            };
+            if !scope.contains(&id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            if let Ok(Some(row)) = s.db.query_one("SELECT avatar_key FROM mailbox_settings WHERE mailbox_id = ?", &[gol::db::SqlValue::from(id.as_str())]).await
+                && let Ok(Some(key)) = row.opt_text("avatar_key") { let _ = s.store.delete(&key).await; }
+            match s.db.execute("UPDATE mailbox_settings SET avatar_key = NULL, updated_at = ? WHERE mailbox_id = ?", &[
+                gol::db::SqlValue::from(s.clock.now_unix()), gol::db::SqlValue::from(id.as_str()),
+            ]).await {
+                Ok(_) => {
+                    audit_request(&s, &req, Some(&user.id), "settings.mailbox.avatar.delete", Some(("mailbox", &id)), serde_json::json!({})).await;
+                    Json(serde_json::json!({ "deleted": true })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.put("/api/settings/mailboxes/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
+            let input: MailboxSettingsInput = match req.json() { Ok(input) => input, Err(_) => return settings_validation_response("mailbox", "invalid JSON payload") };
+            if input.display_name.trim().is_empty() || input.display_name.len() > 80 || input.signature.len() > 20_000 {
+                return settings_validation_response("display_name", "display name or signature is too long");
+            }
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
+                Ok(scope) => scope, Err(error) => return error.into_response(),
+            };
+            if !scope.contains(&id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            let signature = sanitize_email_html(input.signature.trim(), false);
+            if let Err(error) = s.db.execute("UPDATE mailboxes SET display_name = ? WHERE id = ?", &[
+                gol::db::SqlValue::from(input.display_name.trim()), gol::db::SqlValue::from(id.as_str()),
+            ]).await { return error.into_response(); }
+            let now = s.clock.now_unix();
+            let updated = match s.db.execute(
+                "UPDATE mailbox_settings SET signature = ?, updated_at = ? WHERE mailbox_id = ?",
+                &[gol::db::SqlValue::from(signature.as_str()), gol::db::SqlValue::from(now), gol::db::SqlValue::from(id.as_str())],
+            ).await {
+                Ok(updated) => updated, Err(error) => return error.into_response(),
+            };
+            if updated == 0
+                && let Err(error) = s.db.execute(
+                    "INSERT INTO mailbox_settings (mailbox_id, signature, sharing_enabled, trash_retention_days, updated_at, avatar_key) VALUES (?, ?, 0, 30, ?, NULL)",
+                    &[gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(signature.as_str()), gol::db::SqlValue::from(now)],
+                ).await { return error.into_response(); }
+            audit_request(&s, &req, Some(&user.id), "settings.mailbox.update", Some(("mailbox", &id)), serde_json::json!({})).await;
+            Json(serde_json::json!({ "saved": true, "signature": signature })).into_response()
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.get("/api/settings/mailboxes/:id/sharing", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
+                Ok(scope) => scope, Err(error) => return error.into_response(),
+            };
+            if !scope.contains(&id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            match s.db.query(
+                "SELECT u.id, u.email, u.display_name, mm.permission FROM mailbox_members mm JOIN users u ON u.id = mm.user_id WHERE mm.mailbox_id = ? ORDER BY u.email",
+                &[gol::db::SqlValue::from(id.as_str())],
+            ).await {
+                Ok(rows) => Json(serde_json::json!({ "members": rows.into_iter().map(|row| serde_json::json!({
+                    "id": row.text("id").unwrap_or_default(), "email": row.text("email").unwrap_or_default(),
+                    "display_name": row.text("display_name").unwrap_or_default(), "permission": row.text("permission").unwrap_or_default()
+                })).collect::<Vec<_>>() })).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/settings/mailboxes/:id/sharing", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
+            let input: MailboxSharingInput = match req.json() { Ok(input) => input, Err(_) => return settings_validation_response("sharing", "invalid JSON payload") };
+            let email = input.email.trim().to_ascii_lowercase();
+            let permission = match input.permission.as_str() { "read_only" => "read_only", "full_access" => "full_access", _ => return settings_validation_response("permission", "must be read or write") };
+            if !gol::validation::is_valid_email(&email) { return settings_validation_response("email", "must be a valid email address"); }
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
+                Ok(scope) => scope, Err(error) => return error.into_response(),
+            };
+            if !scope.contains(&id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            let member = match s.db.query_one("SELECT id FROM users WHERE email = ?", &[gol::db::SqlValue::from(email.as_str())]).await {
+                Ok(Some(member)) => member, Ok(None) => return settings_validation_response("email", "no account exists for this address"),
+                Err(error) => return error.into_response(),
+            };
+            let member_id = match member.text("id") { Ok(id) => id, Err(error) => return error.into_response() };
+            if member_id == user.id { return settings_validation_response("email", "you already own this mailbox"); }
+            let now = s.clock.now_unix();
+            let exists = match s.db.query_one("SELECT user_id FROM mailbox_members WHERE mailbox_id = ? AND user_id = ?", &[
+                gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(member_id.as_str()),
+            ]).await { Ok(row) => row.is_some(), Err(error) => return error.into_response() };
+            let result = if exists {
+                s.db.execute("UPDATE mailbox_members SET permission = ? WHERE mailbox_id = ? AND user_id = ?", &[
+                    gol::db::SqlValue::from(permission), gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(member_id.as_str()),
+                ]).await
+            } else {
+                s.db.execute("INSERT INTO mailbox_members (mailbox_id, user_id, permission, created_at) VALUES (?, ?, ?, ?)", &[
+                    gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(member_id.as_str()),
+                    gol::db::SqlValue::from(permission), gol::db::SqlValue::from(now),
+                ]).await
+            };
+            match result {
+                Ok(_) => {
+                    audit_request(&s, &req, Some(&user.id), "settings.mailbox.share", Some(("mailbox", &id)), serde_json::json!({ "member_id": member_id, "permission": permission })).await;
+                    let mut response = Json(serde_json::json!({ "shared": true })).into_response();
+                    *response.status_mut() = StatusCode::CREATED;
+                    response
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/settings/mailboxes/:id/sharing/:user_id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
+            let member_id = match req.path_params().require("user_id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
+                Ok(scope) => scope, Err(error) => return error.into_response(),
+            };
+            if !scope.contains(&id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            if member_id == user.id { return settings_validation_response("user_id", "the mailbox owner cannot remove themselves"); }
+            let owner_count = match s.db.query_one("SELECT COUNT(*) AS count FROM mailbox_members WHERE mailbox_id = ? AND permission = 'full_access'", &[gol::db::SqlValue::from(id.as_str())]).await {
+                Ok(Some(row)) => row.i64("count").unwrap_or(0), Ok(None) => 0, Err(error) => return error.into_response(),
+            };
+            let target = match s.db.query_one("SELECT permission FROM mailbox_members WHERE mailbox_id = ? AND user_id = ?", &[
+                gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(member_id.as_str()),
+            ]).await { Ok(row) => row, Err(error) => return error.into_response() };
+            let Some(target) = target else { return GolError::NotFound("member not found".to_owned()).into_response(); };
+            if target.text("permission").is_ok_and(|permission| permission == "full_access") && owner_count <= 1 {
+                return settings_validation_response("user_id", "at least one write-access member must remain");
+            }
+            match s.db.execute("DELETE FROM mailbox_members WHERE mailbox_id = ? AND user_id = ?", &[
+                gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(member_id.as_str()),
+            ]).await {
+                Ok(_) => {
+                    audit_request(&s, &req, Some(&user.id), "settings.mailbox.unshare", Some(("mailbox", &id)), serde_json::json!({ "member_id": member_id })).await;
+                    Json(serde_json::json!({ "removed": true })).into_response()
+                }
                 Err(error) => error.into_response(),
             }
         }
@@ -5899,6 +6210,88 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     // GET /settings
     let router = router.get("/settings", move |_req| async move {
         Redirect::found("/settings/account").into_response()
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.get("/settings/mailboxes/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let Ok(user) = authenticate(&s, &req).await else {
+                return Redirect::found("/login").into_response();
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
+                    .await
+                {
+                    Ok(scope) => scope,
+                    Err(error) => return error.into_response(),
+                };
+            if !scope.contains(&id) {
+                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+            }
+            let mailbox = match s
+                .db
+                .query_one(
+                    "SELECT address, display_name FROM mailboxes WHERE id = ?",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                )
+                .await
+            {
+                Ok(Some(mailbox)) => mailbox,
+                Ok(None) => {
+                    return GolError::NotFound("mailbox not found".to_owned()).into_response();
+                }
+                Err(error) => return error.into_response(),
+            };
+            let address = mailbox.text("address").unwrap_or_default();
+            let display_name = mailbox.text("display_name").unwrap_or_default();
+            let permission = match s
+                .db
+                .query_one(
+                    "SELECT permission FROM mailbox_members WHERE mailbox_id = ? AND user_id = ?",
+                    &[
+                        gol::db::SqlValue::from(id.as_str()),
+                        gol::db::SqlValue::from(user.id.as_str()),
+                    ],
+                )
+                .await
+            {
+                Ok(Some(row)) => row.text("permission").unwrap_or_default(),
+                Ok(None) => String::new(),
+                Err(error) => return error.into_response(),
+            };
+            let mailboxes = list_accessible_mailboxes(s.db.as_ref(), &user.id)
+                .await
+                .unwrap_or_default();
+            let folders = list_folders(s.db.as_ref(), &scope)
+                .await
+                .unwrap_or_default();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let active_nav = "settings:mailboxes";
+            let ctx = ShellContext {
+                user: &user,
+                mailboxes: &mailboxes,
+                folders: &folders,
+                active_mailbox_id: Some(&id),
+                active_nav,
+                branding: branding.as_ref(),
+                shortcuts_enabled: get_prefs(s.db.as_ref(), &user.id)
+                    .await
+                    .map(|p| p.shortcuts_enabled)
+                    .unwrap_or(true),
+            };
+            Html(render_mailbox_detail_page(
+                &ctx,
+                &id,
+                &address,
+                &display_name,
+                permission == "full_access",
+            ))
+            .into_response()
+        }
     })?;
     let s = Arc::clone(&state);
     let router = router.get("/settings/:section", move |req| {

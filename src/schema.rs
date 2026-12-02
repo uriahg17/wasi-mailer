@@ -1547,4 +1547,21 @@ CREATE INDEX idx_inbox_rules_mailbox ON inbox_rules(mailbox_id, enabled, priorit
 ",
         ),
     },
+    Migration {
+        version: "0016",
+        name: "mailbox_avatar_storage",
+        sqlite_sql: r"
+ALTER TABLE mailbox_settings ADD COLUMN avatar_key TEXT;
+",
+        postgres_sql: Some(
+            r"
+ALTER TABLE mailbox_settings ADD COLUMN IF NOT EXISTS avatar_key TEXT;
+",
+        ),
+        mysql_sql: Some(
+            r"
+ALTER TABLE mailbox_settings ADD COLUMN avatar_key VARCHAR(255) NULL;
+",
+        ),
+    },
 ];

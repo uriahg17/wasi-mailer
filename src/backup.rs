@@ -157,6 +157,7 @@ const ADDITIONAL_BACKUP_TABLES: &[(&str, &[&str])] = &[
             "sharing_enabled",
             "trash_retention_days",
             "updated_at",
+            "avatar_key",
         ],
     ),
     (

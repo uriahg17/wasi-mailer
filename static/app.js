@@ -1162,7 +1162,28 @@
     initCrmContacts();
     initDrive();
     initAdmin();
-    initSettings();
+  initSettings();
+  const composeMailbox = document.getElementById("mailbox_id");
+  const composeBody = document.getElementById("body_text");
+  let insertedSignature = "";
+  async function insertMailboxSignature() {
+    if (!composeMailbox?.value || !composeBody) return;
+    let current = composeBody.value;
+    if (insertedSignature && current.endsWith(insertedSignature)) {
+      current = current.slice(0, -insertedSignature.length).trimEnd();
+      insertedSignature = "";
+    }
+    const data = await settingsJson(`/api/settings/mailboxes/${encodeURIComponent(composeMailbox.value)}`).catch(() => null);
+    if (!data?.signature) return;
+    const signatureText = new DOMParser().parseFromString(data.signature, "text/html").body.textContent?.trim();
+    if (!signatureText || current.includes(signatureText)) return;
+    insertedSignature = `\n\n--\n${signatureText}`;
+    composeBody.value = current.trimEnd() + insertedSignature;
+  }
+  if (composeMailbox && composeBody) {
+    insertMailboxSignature();
+    composeMailbox.addEventListener("change", insertMailboxSignature);
+  }
   }
 
   async function settingsJson(url, options = {}) {
@@ -1220,7 +1241,7 @@
 
   async function initSettings() {
     const section = location.pathname.split("/").filter(Boolean)[1];
-    if (!section || !["account", "inbox", "security", "api-keys", "app-passwords", "rules"].includes(section)) return;
+    if (!section || !["account", "inbox", "security", "api-keys", "app-passwords", "rules", "mailboxes"].includes(section)) return;
     if (section === "account") {
       const profile = await settingsJson("/api/settings/profile").catch(() => null);
       const preferences = await settingsJson("/api/settings/preferences").catch(() => null);
@@ -1265,6 +1286,14 @@
       await loadAppPasswords();
     } else if (section === "rules") {
       await loadInboxRules();
+    } else if (section === "mailboxes") {
+      document.querySelectorAll("[data-mailbox-avatar]").forEach((img) => {
+        img.addEventListener("load", () => {
+          img.hidden = false;
+          if (img.previousElementSibling) img.previousElementSibling.hidden = true;
+        });
+      });
+      await loadMailboxSettings();
     }
   }
 
@@ -1278,6 +1307,42 @@
     renderSettingsRows(container, inboxRules.map((rule) =>
       `<div class="settings-list-row" draggable="false" data-rule-row="${esc(rule.id)}"><span class="rule-drag-handle" draggable="true" data-rule-drag="${esc(rule.id)}" title="Drag to reorder">⠿</span><label><input type="checkbox" data-rule-enabled="${esc(rule.id)}" ${rule.enabled ? "checked" : ""}> ${esc(rule.name)}<small>${esc(rule.match_mode)} · ${(rule.conditions || []).map((condition) => `${esc(condition.field)} ${esc(condition.op)} ${esc(condition.value)}`).join(" / ")}</small></label><span><button class="pill-btn" type="button" data-rule-edit="${esc(rule.id)}">Edit</button> <button class="pill-btn" type="button" data-rule-apply="${esc(rule.id)}">Apply existing</button> <button class="pill-btn danger" type="button" data-rule-delete="${esc(rule.id)}">Delete</button></span></div>`
     ));
+  }
+
+  let mailboxSettings = null;
+  async function loadMailboxSettings() {
+    const root = document.getElementById("mailbox-settings-detail");
+    if (!root) return;
+    const mailboxId = root.dataset.mailboxId;
+    mailboxSettings = await settingsJson("/api/settings/mailboxes/" + encodeURIComponent(mailboxId)).catch(() => null);
+    if (!mailboxSettings) return;
+    const name = document.getElementById("mailbox-display-name");
+    const signature = document.getElementById("mailbox-signature");
+    if (name) name.value = mailboxSettings.display_name || "";
+    if (signature) signature.innerHTML = mailboxSettings.signature || "";
+    const canManage = mailboxSettings.permission === "full_access";
+    if (!canManage) {
+      document.getElementById("mailbox-profile-form").hidden = true;
+      document.getElementById("mailbox-alias-form").hidden = true;
+      document.querySelector(".signature-toolbar").hidden = true;
+      document.getElementById("mailbox-signature-save").hidden = true;
+      if (signature) signature.contentEditable = "false";
+    }
+    const preview = document.getElementById("mailbox-avatar-preview");
+    if (preview && mailboxSettings.avatar_key) {
+      preview.src = `/api/settings/mailboxes/${encodeURIComponent(mailboxId)}/avatar?v=${Date.now()}`;
+      preview.hidden = false;
+    }
+    const aliases = await settingsJson("/api/settings/aliases?mailbox_id=" + encodeURIComponent(mailboxId)).catch(() => null);
+      renderSettingsRows(document.getElementById("mailbox-alias-list"), (aliases?.aliases || []).map((alias) =>
+      `<div class="settings-list-row"><span>${esc(alias.address)}<small>${esc(alias.display_name)}</small></span>${canManage ? `<button class="pill-btn danger" type="button" data-mailbox-alias-delete="${esc(alias.id)}">Remove</button>` : ""}</div>`
+    ));
+    if (mailboxSettings.permission === "full_access") {
+      const sharing = await settingsJson(`/api/settings/mailboxes/${encodeURIComponent(mailboxId)}/sharing`).catch(() => null);
+      renderSettingsRows(document.getElementById("mailbox-sharing-list"), (sharing?.members || []).map((member) =>
+        `<div class="settings-list-row"><span>${esc(member.display_name)}<small>${esc(member.email)} · ${esc(member.permission.replaceAll("_", " "))}</small></span>${member.id === document.body.dataset.userId ? "" : `<button class="pill-btn danger" type="button" data-mailbox-member-remove="${esc(member.id)}">Remove</button>`}</div>`
+      ));
+    }
   }
 
   async function loadAutoReplySettings() {
@@ -1430,6 +1495,30 @@
         document.getElementById("settings-rule-modal")?.classList.remove("open");
         loadInboxRules();
       }).catch((error) => toast(error.message));
+    } else if (form.id === "mailbox-profile-form") {
+      event.preventDefault();
+      const mailboxId = document.getElementById("mailbox-settings-detail")?.dataset.mailboxId;
+      settingsJson(`/api/settings/mailboxes/${encodeURIComponent(mailboxId)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          display_name: new FormData(form).get("display_name"),
+          signature: document.getElementById("mailbox-signature")?.innerHTML || "",
+        }),
+      }).then(() => setStatus("mailbox-profile-status", "Mailbox identity saved.")).catch((error) => setStatus("mailbox-profile-status", error.message));
+    } else if (form.id === "mailbox-alias-form") {
+      event.preventDefault();
+      const data = new FormData(form);
+      const mailboxId = document.getElementById("mailbox-settings-detail")?.dataset.mailboxId;
+      settingsJson("/api/settings/aliases", {
+        method: "POST",
+        body: JSON.stringify({ mailbox_id: mailboxId, address: data.get("address"), display_name: data.get("display_name") }),
+      }).then(() => { form.reset(); loadMailboxSettings(); }).catch((error) => toast(error.message));
+    } else if (form.id === "mailbox-share-form") {
+      event.preventDefault();
+      const mailboxId = document.getElementById("mailbox-settings-detail")?.dataset.mailboxId;
+      settingsJson(`/api/settings/mailboxes/${encodeURIComponent(mailboxId)}/sharing`, {
+        method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(form))),
+      }).then(() => { form.reset(); loadMailboxSettings(); }).catch((error) => toast(error.message));
     } else if (form.id === "totp-confirm-form") {
       event.preventDefault();
       settingsJson("/api/mfa/totp/verify", { method: "POST", body: JSON.stringify({ code: new FormData(form).get("code") }) })
@@ -1441,6 +1530,14 @@
   document.addEventListener("change", (event) => {
     if (event.target.id === "settings-mailbox") { loadAutoReplySettings(); loadAliasSettings(); }
     if (event.target.id === "settings-rule-mailbox") loadInboxRules();
+    if (event.target.id === "mailbox-avatar") {
+      const file = event.target.files?.[0];
+      const mailboxId = document.getElementById("mailbox-settings-detail")?.dataset.mailboxId;
+      if (file && mailboxId) fetch(`/api/settings/mailboxes/${encodeURIComponent(mailboxId)}/avatar`, {
+        method: "POST", headers: { "Content-Type": file.type }, body: file,
+      }).then((response) => response.ok ? response.json() : response.json().then((body) => Promise.reject(new Error(body.message || body.error))))
+        .then(() => loadMailboxSettings()).catch((error) => toast(error.message));
+    }
     if (event.target.dataset.ruleEnabled) {
       const rule = inboxRules.find((item) => item.id === event.target.dataset.ruleEnabled);
       if (rule) settingsJson("/api/rules/" + encodeURIComponent(rule.id), {
@@ -1494,6 +1591,37 @@
     if (target.dataset.ruleApply) settingsJson("/api/rules/" + encodeURIComponent(target.dataset.ruleApply) + "/apply", {
       method: "POST", body: JSON.stringify({ mailbox_id: document.getElementById("settings-rule-mailbox")?.value }),
     }).then((data) => { toast(`Applied to ${data.applied} messages`); }).catch((error) => toast(error.message));
+    if (target.id === "mailbox-signature-save") {
+      const mailboxId = document.getElementById("mailbox-settings-detail")?.dataset.mailboxId;
+      settingsJson(`/api/settings/mailboxes/${encodeURIComponent(mailboxId)}`, {
+        method: "PUT",
+        body: JSON.stringify({
+          display_name: document.getElementById("mailbox-display-name")?.value,
+          signature: document.getElementById("mailbox-signature")?.innerHTML || "",
+        }),
+      }).then((data) => {
+        document.getElementById("mailbox-signature").innerHTML = data.signature;
+        setStatus("mailbox-signature-status", "Signature saved.");
+      }).catch((error) => setStatus("mailbox-signature-status", error.message));
+    }
+    if (target.dataset.signatureCommand) {
+      const command = target.dataset.signatureCommand;
+      document.getElementById("mailbox-signature")?.focus();
+      document.execCommand(command, false, command === "createLink" ? prompt("Link URL") : undefined);
+    }
+    if (target.id === "mailbox-avatar-remove") {
+      const mailboxId = document.getElementById("mailbox-settings-detail")?.dataset.mailboxId;
+      settingsJson(`/api/settings/mailboxes/${encodeURIComponent(mailboxId)}/avatar`, { method: "DELETE" })
+        .then(() => { const img = document.getElementById("mailbox-avatar-preview"); if (img) img.hidden = true; })
+        .catch((error) => toast(error.message));
+    }
+    if (target.dataset.mailboxAliasDelete) settingsJson("/api/settings/aliases/" + encodeURIComponent(target.dataset.mailboxAliasDelete), { method: "DELETE" })
+      .then(loadMailboxSettings).catch((error) => toast(error.message));
+    if (target.dataset.mailboxMemberRemove) {
+      const mailboxId = document.getElementById("mailbox-settings-detail")?.dataset.mailboxId;
+      settingsJson(`/api/settings/mailboxes/${encodeURIComponent(mailboxId)}/sharing/${encodeURIComponent(target.dataset.mailboxMemberRemove)}`, { method: "DELETE" })
+        .then(loadMailboxSettings).catch((error) => toast(error.message));
+    }
     if (target.id === "settings-totp-enroll") settingsJson("/api/mfa/totp/enroll", { method: "POST", body: "{}" }).then((data) => {
       document.getElementById("totp-qr").innerHTML = data.qr_svg;
       document.getElementById("totp-secret").textContent = data.secret_b32;

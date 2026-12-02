@@ -30,7 +30,7 @@ pub use compose::{ComposeAlias, ComposePrefill, render_compose_page};
 pub use contacts::render_contacts_page;
 pub use drive::render_drive_page;
 pub use mail::{render_inbox_page, render_message_page, render_search_page};
-pub use settings::render_settings_page;
+pub use settings::{render_mailbox_detail_page, render_settings_page};
 pub use shell::render_login_page;
 
 /// Context shared across authenticated workspace pages.

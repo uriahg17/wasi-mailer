@@ -682,3 +682,148 @@ async fn inbox_rule_endpoints_reject_foreign_mailboxes() {
         .expect("Alice rule still exists");
     assert_eq!(unchanged.text("name").expect("rule name"), "Owner rule");
 }
+
+#[tokio::test]
+async fn mailbox_settings_sanitize_signatures_and_scope_sharing_and_aliases() {
+    let (app, db, _) = setup().await;
+    let alice = login(&app).await;
+    let bob = login_as(&app, "bob@example.test").await;
+    let alice_origin = [
+        ("cookie", alice.as_str()),
+        ("origin", "http://localhost:8787"),
+    ];
+    let bob_origin = [
+        ("cookie", bob.as_str()),
+        ("origin", "http://localhost:8787"),
+    ];
+    let saved = app
+        .put_json(
+            "/api/settings/mailboxes/mb_alice",
+            &serde_json::json!({
+                "display_name":"Alice Studio",
+                "signature":"<p onclick=\"bad()\"><b>Thanks</b><script>steal()</script></p>"
+            }),
+            &alice_origin,
+        )
+        .await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let stored = db
+        .query_one(
+            "SELECT m.display_name, ms.signature FROM mailboxes m JOIN mailbox_settings ms ON ms.mailbox_id = m.id WHERE m.id = 'mb_alice'",
+            &[],
+        )
+        .await
+        .expect("query mailbox signature")
+        .expect("mailbox settings exist");
+    assert_eq!(
+        stored.text("display_name").expect("display name"),
+        "Alice Studio"
+    );
+    let signature = stored.text("signature").expect("signature");
+    assert!(signature.contains("<b>Thanks</b>"));
+    assert!(!signature.contains("script"));
+    assert!(!signature.contains("onclick"));
+    assert_eq!(
+        app.get(
+            "/api/settings/aliases?mailbox_id=mb_alice",
+            &[("cookie", &bob)]
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.get("/settings/mailboxes/mb_alice", &[("cookie", &bob)])
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let share = app
+        .post_json(
+            "/api/settings/mailboxes/mb_alice/sharing",
+            &serde_json::json!({"email":"bob@example.test","permission":"read_only"}),
+            &alice_origin,
+        )
+        .await;
+    assert_eq!(share.status(), StatusCode::CREATED);
+    assert_eq!(
+        app.get("/api/settings/mailboxes/mb_alice", &[("cookie", &bob)])
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.get(
+            "/api/settings/mailboxes/mb_alice/sharing",
+            &[("cookie", &bob)],
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.put_json(
+            "/api/settings/mailboxes/mb_alice",
+            &serde_json::json!({"display_name":"No","signature":""}),
+            &bob_origin,
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    let alias = app
+        .post_json(
+            "/api/settings/aliases",
+            &serde_json::json!({"mailbox_id":"mb_alice","address":"hello@example.test"}),
+            &alice_origin,
+        )
+        .await;
+    assert_eq!(alias.status(), StatusCode::CREATED);
+    let alias_id = serde_json::from_slice::<serde_json::Value>(alias.body())
+        .ok()
+        .and_then(|value| value["id"].as_str().map(str::to_owned))
+        .unwrap_or_default();
+    assert_eq!(
+        app.get(
+            "/api/settings/aliases?mailbox_id=mb_alice",
+            &[("cookie", &bob)]
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.delete(&format!("/api/settings/aliases/{alias_id}"), &bob_origin)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.delete(
+            "/api/settings/mailboxes/mb_alice/sharing/usr_bob",
+            &bob_origin,
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.post_json(
+            "/api/settings/mailboxes/mb_alice/sharing",
+            &serde_json::json!({"email":"alice@example.test","permission":"full_access"}),
+            &bob_origin,
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.delete(
+            "/api/settings/mailboxes/mb_alice/sharing/usr_bob",
+            &alice_origin,
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+}

@@ -152,7 +152,17 @@ pub fn render_settings_page(
         ),
         "mailboxes" => (
             "Mailboxes",
-            r#"<section class="card settings-section"><header><h2>Mailboxes and aliases</h2><p>Manage signatures, aliases, sharing, and retention.</p></header><p>Select a mailbox to configure its settings.</p></section>"#.to_owned(),
+            format!(
+                r#"<section class="card settings-section"><header><h2>Your mailboxes</h2><p>Manage each mailbox's identity, signature, aliases, and sharing.</p></header><div class="settings-list">{items}</div></section>"#,
+                items = ctx.mailboxes.iter().map(|mailbox| format!(
+                    r#"<a class="settings-list-row mailbox-settings-link" href="/settings/mailboxes/{id}"><span class="mailbox-settings-identity"><span class="mailbox-avatar-fallback">{initial}</span><img class="mailbox-list-avatar" data-mailbox-avatar hidden src="/api/settings/mailboxes/{id}/avatar" alt=""><span><strong>{display_name}</strong><small>{address}</small></span></span><span class="count-pill">{role}</span></a>"#,
+                    id = encode_text(&mailbox.id),
+                    display_name = encode_text(&mailbox.display_name),
+                    address = encode_text(&mailbox.address),
+                    role = encode_text(&mailbox.permission.replace('_', " ")),
+                    initial = encode_text(mailbox.display_name.chars().next().unwrap_or('M').to_string().as_str()),
+                )).collect::<String>(),
+            ),
         ),
         "import" => (
             "Import",
@@ -175,4 +185,41 @@ pub fn render_settings_page(
 </main>"#,
     );
     render_shell_page(ctx, "Settings", &content)
+}
+
+/// Renders one accessible mailbox's profile, signature, alias, and sharing controls.
+#[must_use]
+pub fn render_mailbox_detail_page(
+    ctx: &ShellContext<'_>,
+    mailbox_id: &str,
+    address: &str,
+    display_name: &str,
+    can_manage: bool,
+) -> String {
+    let management = if can_manage {
+        format!(
+            r#"<section class="card settings-section"><header><h2>Sharing</h2><p>Invite people by email and choose their mailbox access.</p></header>
+<form id="mailbox-share-form" class="settings-inline"><input class="input" name="email" type="email" placeholder="person@example.com" required><select class="input" name="permission"><option value="read_only">Read only</option><option value="full_access">Write access</option></select><button class="pill-btn primary" type="submit">Add member</button></form><div id="mailbox-sharing-list" class="settings-list"></div></section>"#
+        )
+    } else {
+        String::new()
+    };
+    let content = format!(
+        r#"<main class="pane page-pane settings-workspace"><div class="page-head"><div class="page-head-left"><a class="pill-btn" href="/settings/mailboxes">← Mailboxes</a><h1 class="page-title">{address}</h1></div></div>
+<div class="page-scroll"><div id="mailbox-settings-detail" data-mailbox-id="{id}">
+<section class="card settings-section"><header><h2>Mailbox identity</h2><p>Change how this mailbox appears to recipients.</p></header>
+<form id="mailbox-profile-form" class="settings-stack"><div class="settings-form-row"><label for="mailbox-display-name">Display name</label><input id="mailbox-display-name" class="input" name="display_name" maxlength="80" value="{display_name}" required></div>
+<div class="settings-form-row"><label for="mailbox-avatar">Avatar</label><div class="settings-avatar-control"><img id="mailbox-avatar-preview" alt="" hidden><input id="mailbox-avatar" type="file" accept="image/png,image/jpeg,image/webp"><button class="pill-btn" id="mailbox-avatar-remove" type="button">Remove image</button></div></div>
+<div class="settings-actions"><span id="mailbox-profile-status" role="status"></span><button class="pill-btn primary" type="submit">Save identity</button></div></form></section>
+<section class="card settings-section"><header><h2>Signature</h2><p>Inserted into new messages. Formatting and links are sanitized when saved.</p></header>
+<div class="signature-toolbar"><button class="pill-btn" type="button" data-signature-command="bold"><strong>B</strong></button><button class="pill-btn" type="button" data-signature-command="italic"><em>I</em></button><button class="pill-btn" type="button" data-signature-command="createLink">Link</button></div>
+<div id="mailbox-signature" class="signature-editor" contenteditable="true" role="textbox" aria-label="Mailbox signature"></div><div class="settings-actions"><span id="mailbox-signature-status" role="status"></span><button class="pill-btn primary" id="mailbox-signature-save" type="button">Save signature</button></div></section>
+<section class="card settings-section"><header><h2>Aliases</h2><p>Additional addresses that deliver to this mailbox and can be used when sending.</p></header>
+<form id="mailbox-alias-form" class="settings-inline"><input class="input" name="address" type="email" placeholder="alias@example.com" required><input class="input" name="display_name" placeholder="Display name"><button class="pill-btn" type="submit">Add alias</button></form><div id="mailbox-alias-list" class="settings-list"></div></section>
+{management}</div></div></main>"#,
+        id = encode_text(mailbox_id),
+        address = encode_text(address),
+        display_name = encode_text(display_name),
+    );
+    render_shell_page(ctx, "Mailbox settings", &content)
 }
