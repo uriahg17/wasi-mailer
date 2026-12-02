@@ -784,6 +784,31 @@ body.ai-open.ai-expanded .page-pane {
   flex: 1;
   min-width: 0;
 }
+.reader-pane > * { transition: opacity 0.12s ease; }
+.reader-pane.is-loading > * { opacity: 0.55; }
+.reader-enter { animation: reader-enter 0.18s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
+@keyframes reader-enter {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: none; }
+}
+.reader-skeleton { display: flex; flex-direction: column; gap: 14px; padding: 28px 24px; }
+.reader-skeleton span { height: 12px; border-radius: 6px; background: var(--hover); animation: reader-skeleton-pulse 1.2s ease-in-out infinite; }
+.reader-skeleton span:nth-child(1) { width: 45%; height: 18px; }
+.reader-skeleton span:nth-child(2) { width: 28%; }
+.reader-skeleton span:nth-child(3) { width: 92%; margin-top: 12px; }
+.reader-skeleton span:nth-child(4) { width: 76%; }
+@keyframes reader-skeleton-pulse { 50% { opacity: 0.45; } }
+@media (max-width: 1099px) {
+  body.reader-open .reader-pane { animation: reader-enter 0.2s cubic-bezier(0.2, 0.7, 0.2, 1) both; }
+  body:not(.reader-open) .list-pane { animation: reader-enter 0.16s ease both; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .reader-enter,
+  .reader-skeleton span,
+  body.reader-open .reader-pane,
+  body:not(.reader-open) .list-pane { animation: none; }
+  .reader-pane > * { transition: none; }
+}
 .page-pane {
   flex: 1;
   min-width: 0;

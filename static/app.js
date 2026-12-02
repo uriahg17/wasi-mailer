@@ -596,13 +596,23 @@
     document.querySelectorAll(".msg-row").forEach((r) => {
       r.classList.toggle("selected", r.dataset.msgRow === id);
     });
-    reader.innerHTML = '<div class="empty-reader"><span>Loading message…</span></div>';
+    const token = (reader._loadToken = (reader._loadToken || 0) + 1);
+    reader.classList.add("is-loading");
+    let skeletonTimer = null;
+    if (reader.dataset.loaded !== "1") {
+      skeletonTimer = setTimeout(() => {
+        if (reader._loadToken === token) {
+          reader.innerHTML = '<div class="reader-skeleton" aria-hidden="true"><span></span><span></span><span></span><span></span></div>';
+        }
+      }, 150);
+    }
     try {
       const res = await fetch(
         "/api/messages/" + encodeURIComponent(id) + (allowImages ? "?images=1" : "")
       );
       if (!res.ok) throw new Error("fetch failed");
       const d = await res.json();
+      if (reader._loadToken !== token) return false;
       const s = d.summary;
       if (!s.is_read || isConversationThreadList()) {
         const readPayload = { is_read: true };
@@ -680,10 +690,20 @@
         html += "</div>";
       }
       html += "</div>";
+      if (reader._loadToken !== token) return false;
+      clearTimeout(skeletonTimer);
       reader.innerHTML = html;
+      reader.dataset.loaded = "1";
+      reader.classList.remove("is-loading");
+      reader.scrollTop = 0;
+      reader.firstElementChild?.classList.add("reader-enter");
       return true;
     } catch {
-      reader.innerHTML = '<div class="empty-reader"><strong>Could not load message</strong></div>';
+      if (reader._loadToken !== token) return false;
+      clearTimeout(skeletonTimer);
+      reader.innerHTML = '<div class="empty-reader reader-enter"><strong>Could not load message</strong></div>';
+      reader.dataset.loaded = "0";
+      reader.classList.remove("is-loading");
       return false;
     }
   }
