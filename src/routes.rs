@@ -44,7 +44,9 @@ use crate::repo::{
 };
 use crate::search::search_messages;
 use crate::views::{
-    render_compose_page, render_inbox_page, render_login_page, render_message_page,
+    render_admin_page, render_calendar_page, render_compose_page, render_contacts_page,
+    render_drive_page, render_inbox_page, render_login_page, render_message_page,
+    render_search_page,
 };
 
 /// Clock provider for deterministic testing and portable timestamps.
@@ -1635,6 +1637,185 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(imported) => Json(serde_json::json!({ "imported": imported })).into_response(),
                 Err(e) => e.into_response(),
             }
+        }
+    })?;
+
+    // GET /search (SSR FTS5 search view)
+    let s = Arc::clone(&state);
+    let router = router.get("/search", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Default, Deserialize)]
+            struct Q {
+                q: Option<String>,
+            }
+            let Ok(user) = authenticate(&s, &req).await else {
+                return Redirect::found("/login").into_response();
+            };
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
+                    .await
+                {
+                    Ok(sc) => sc,
+                    Err(e) => return e.into_response(),
+                };
+            let folders = list_folders(s.db.as_ref(), &scope)
+                .await
+                .unwrap_or_default();
+            let q = req.query::<Q>().unwrap_or_default().q.unwrap_or_default();
+            let results = if q.trim().is_empty() {
+                Vec::new()
+            } else {
+                search_messages(
+                    s.db.as_ref(),
+                    &scope,
+                    &q,
+                    PageRequest {
+                        page: 1,
+                        per_page: 25,
+                    },
+                )
+                .await
+                .map(|p| p.items)
+                .unwrap_or_default()
+            };
+            Html(render_search_page(&user, &folders, &q, &results)).into_response()
+        }
+    })?;
+
+    // GET /contacts (SSR contacts view)
+    let s = Arc::clone(&state);
+    let router = router.get("/contacts", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let Ok(user) = authenticate(&s, &req).await else {
+                return Redirect::found("/login").into_response();
+            };
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
+                    .await
+                {
+                    Ok(sc) => sc,
+                    Err(e) => return e.into_response(),
+                };
+            let folders = list_folders(s.db.as_ref(), &scope)
+                .await
+                .unwrap_or_default();
+            let contacts = list_contacts(s.db.as_ref(), &user.id)
+                .await
+                .unwrap_or_default();
+            Html(render_contacts_page(&user, &folders, &contacts)).into_response()
+        }
+    })?;
+
+    // POST /contacts (SSR form handler)
+    let s = Arc::clone(&state);
+    let router = router.post("/contacts", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct ContactForm {
+                full_name: String,
+                email: Option<String>,
+                organization: Option<String>,
+            }
+            let Ok(user) = authenticate(&s, &req).await else {
+                return Redirect::found("/login").into_response();
+            };
+            if let Ok(form) = req.form::<ContactForm>() {
+                let input = ContactInput {
+                    full_name: form.full_name,
+                    email: form.email,
+                    phone: None,
+                    organization: form.organization,
+                    notes: None,
+                };
+                let _ = create_contact(s.db.as_ref(), &user.id, &input, s.clock.now_unix()).await;
+            }
+            Redirect::see_other("/contacts").into_response()
+        }
+    })?;
+
+    // GET /calendar (SSR calendar view)
+    let s = Arc::clone(&state);
+    let router = router.get("/calendar", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let Ok(user) = authenticate(&s, &req).await else {
+                return Redirect::found("/login").into_response();
+            };
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
+                    .await
+                {
+                    Ok(sc) => sc,
+                    Err(e) => return e.into_response(),
+                };
+            let folders = list_folders(s.db.as_ref(), &scope)
+                .await
+                .unwrap_or_default();
+            let events = list_calendar_events(s.db.as_ref(), &user.id, None, None)
+                .await
+                .unwrap_or_default();
+            Html(render_calendar_page(&user, &folders, &events)).into_response()
+        }
+    })?;
+
+    // GET /drive (SSR drive view)
+    let s = Arc::clone(&state);
+    let router = router.get("/drive", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let Ok(user) = authenticate(&s, &req).await else {
+                return Redirect::found("/login").into_response();
+            };
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
+                    .await
+                {
+                    Ok(sc) => sc,
+                    Err(e) => return e.into_response(),
+                };
+            let folders = list_folders(s.db.as_ref(), &scope)
+                .await
+                .unwrap_or_default();
+            let files = list_drive_files(s.db.as_ref(), &user.id)
+                .await
+                .unwrap_or_default();
+            Html(render_drive_page(&user, &folders, &files)).into_response()
+        }
+    })?;
+
+    // GET /admin (SSR admin view)
+    let s = Arc::clone(&state);
+    let router = router.get("/admin", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let Ok(user) = authenticate(&s, &req).await else {
+                return Redirect::found("/login").into_response();
+            };
+            let users = match list_users(s.db.as_ref(), &user).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
+                    .await
+                {
+                    Ok(sc) => sc,
+                    Err(e) => return e.into_response(),
+                };
+            let folders = list_folders(s.db.as_ref(), &scope)
+                .await
+                .unwrap_or_default();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
+            Html(render_admin_page(
+                &user,
+                &folders,
+                &users,
+                branding.as_ref(),
+            ))
+            .into_response()
         }
     })?;
 
