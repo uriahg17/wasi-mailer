@@ -38,6 +38,7 @@ pub fn render_contacts_page(ctx: &ShellContext<'_>, contacts: &[Contact]) -> Str
         let email = c.email.as_deref().unwrap_or("");
         let phone = c.phone.as_deref().unwrap_or("");
         let org = c.organization.as_deref().unwrap_or("");
+        let avatar_url = c.avatar_url.as_deref().unwrap_or("");
         let active_cls = if idx == 0 { " active" } else { "" };
         let org_pill = if org.is_empty() {
             String::new()
@@ -45,7 +46,7 @@ pub fn render_contacts_page(ctx: &ShellContext<'_>, contacts: &[Contact]) -> Str
             format!(r#"<span class="crm-org-pill">{}</span>"#, encode_text(org))
         };
         rows.push_str(&format!(
-            r#"<div class="crm-row{active_cls}" data-crm-id="{id}" data-crm-name="{name}" data-crm-email="{email}" data-crm-phone="{phone}" data-crm-org="{org}" data-crm-notes="{notes}" data-crm-init="{init}" data-crm-tone="{tone}">
+            r#"<div class="crm-row{active_cls}" data-crm-id="{id}" data-crm-name="{name}" data-crm-email="{email}" data-crm-phone="{phone}" data-crm-org="{org}" data-crm-notes="{notes}" data-crm-init="{init}" data-crm-tone="{tone}" data-crm-avatar="{avatar}" data-crm-blocked="{blocked}">
   <label class="row-check-wrap" title="Select"><input type="checkbox" class="crm-check" data-crm-check="{id}"></label>
   <button type="button" class="star-btn" data-crm-star="{id}" title="Star contact" aria-label="Star contact">{ICO_STAR}</button>
   <span class="avatar sm {tone}">{init}</span>
@@ -61,6 +62,8 @@ pub fn render_contacts_page(ctx: &ShellContext<'_>, contacts: &[Contact]) -> Str
             phone = encode_text(phone),
             org = encode_text(org),
             notes = encode_text(c.notes.as_deref().unwrap_or("")),
+            avatar = encode_text(avatar_url),
+            blocked = if c.is_blocked { "1" } else { "0" },
         ));
     }
 
@@ -71,16 +74,10 @@ pub fn render_contacts_page(ctx: &ShellContext<'_>, contacts: &[Contact]) -> Str
         let phone = c.phone.as_deref().unwrap_or("");
         let org = c.organization.as_deref().unwrap_or("");
         let notes = c.notes.as_deref().unwrap_or("");
-        let unblock_button = if c.is_blocked {
-            format!(
-                r#"<button type="button" class="crm-action-circle" data-contact-unblock="{}" title="Unblock sender" aria-label="Unblock sender">{ICO_SHIELD}</button>"#,
-                encode_text(&c.id)
-            )
-        } else {
-            String::new()
-        };
+        let avatar_url = c.avatar_url.as_deref().unwrap_or("");
+        let unblock_hidden = if c.is_blocked { "" } else { "hidden" };
         format!(
-            r#"<div id="crm-inspector-body" data-active-id="{id}">
+            r#"<div id="crm-inspector-body" data-active-id="{id}" data-avatar="{avatar}">
   <div class="crm-hero">
     <span class="avatar lg {tone}" id="crm-det-avatar">{init}</span>
     <h2 class="crm-hero-name" id="crm-det-name">{name}</h2>
@@ -89,10 +86,12 @@ pub fn render_contacts_page(ctx: &ShellContext<'_>, contacts: &[Contact]) -> Str
       <a class="crm-action-circle" id="crm-det-email-link" href="/compose?to={email}" title="Email">{ICO_MAIL}</a>
       <button type="button" class="crm-action-circle" id="crm-det-copy" title="Copy email">{ICO_COPY}</button>
       <a class="crm-action-circle" href="/calendar" title="Schedule meeting">{ICO_CALENDAR}</a>
+      <button type="button" class="crm-action-circle" id="crm-avatar-upload" title="Upload avatar" aria-label="Upload avatar">{ICO_UPLOAD}</button>
       <button type="button" class="crm-action-circle danger" id="crm-det-delete" title="Delete contact">{ICO_TRASH}</button>
-      {unblock_button}
+      <button type="button" class="crm-action-circle" id="crm-det-unblock" data-contact-unblock="{id}" title="Unblock sender" aria-label="Unblock sender" {unblock_hidden}>{ICO_SHIELD}</button>
     </div>
   </div>
+  <input id="crm-avatar-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
   <form id="crm-edit-form" class="crm-field-group" style="margin-top:14px">
     <div><label class="crm-field-label">Full name</label><input class="crm-inline-input" id="crm-ed-name" value="{name}"></div>
     <div><label class="crm-field-label">Email</label><input class="crm-inline-input" id="crm-ed-email" type="email" value="{email}"></div>
@@ -104,6 +103,10 @@ pub fn render_contacts_page(ctx: &ShellContext<'_>, contacts: &[Contact]) -> Str
       <button type="submit" class="pill-btn primary">Save</button>
     </div>
   </form>
+  <section class="crm-field-group" style="margin-top:18px">
+    <div class="crm-field-label">Recent emails</div>
+    <div id="crm-recent-emails" class="crm-recent-emails"><span class="crm-save-status">Loading…</span></div>
+  </section>
 </div>"#,
             id = encode_text(&c.id),
             name = encode_text(&c.full_name),
@@ -111,6 +114,8 @@ pub fn render_contacts_page(ctx: &ShellContext<'_>, contacts: &[Contact]) -> Str
             phone = encode_text(phone),
             org = encode_text(org),
             notes = encode_text(notes),
+            avatar = encode_text(avatar_url),
+            unblock_hidden = unblock_hidden,
         )
     } else {
         r#"<div class="empty-reader"><strong>No contact selected</strong><span>Add a contact with + above</span></div>"#.to_owned()

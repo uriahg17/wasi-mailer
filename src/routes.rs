@@ -12,6 +12,7 @@ use gol::auth::{
     build_session_cookie, clear_session_cookie, extract_session_token, password,
 };
 use gol::db::Database;
+use gol::db::SqlValue;
 use gol::error::{GolError, Result, ValidationErrors};
 use gol::http_client::HttpRequest;
 use gol::middleware::{OriginCsrfMiddleware, RequestIdMiddleware, SecurityHeadersMiddleware};
@@ -53,8 +54,8 @@ use crate::outbound::{
 };
 use crate::pim::{
     CalendarEventInput, ContactInput, block_sender_for_user, create_calendar_event, create_contact,
-    delete_calendar_event, delete_contact, list_calendar_events, list_contacts, render_icalendar,
-    render_vcard, set_contact_blocked, update_contact,
+    delete_calendar_event, delete_contact, list_calendar_events, list_contact_recent_emails,
+    list_contacts, render_icalendar, render_vcard, set_contact_blocked, update_contact,
 };
 use crate::prefs::{get_prefs, put_prefs};
 use crate::providers::{MailTransportResolver, verify_relay_signature, verify_svix_signature};
@@ -10600,6 +10601,171 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
+    let s = Arc::clone(&state);
+    let router = router.get("/api/contacts/:id/recent-emails", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let contact = match s
+                .db
+                .query_one(
+                    "SELECT email FROM contacts WHERE id = ? AND user_id = ?",
+                    &[SqlValue::from(id), SqlValue::from(user.id.as_str())],
+                )
+                .await
+            {
+                Ok(Some(contact)) => contact,
+                Ok(None) => {
+                    return GolError::NotFound("contact not found".to_owned()).into_response();
+                }
+                Err(error) => return error.into_response(),
+            };
+            let email = match contact.opt_text("email") {
+                Ok(Some(email)) => email,
+                Ok(None) => return Json(serde_json::json!({ "emails": [] })).into_response(),
+                Err(error) => return error.into_response(),
+            };
+            match list_contact_recent_emails(s.db.as_ref(), &user.id, &email).await {
+                Ok(emails) => Json(serde_json::json!({ "emails": emails })).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/contacts/:id/avatar", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let content_type = req
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("")
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            let extension = match content_type.as_str() {
+                "image/png" => "png",
+                "image/jpeg" => "jpg",
+                "image/webp" => "webp",
+                "image/gif" => "gif",
+                _ => return GolError::BadRequest("avatar must be PNG, JPEG, WebP, or GIF".to_owned()).into_response(),
+            };
+            let bytes = req.body().clone();
+            if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
+                return GolError::BadRequest("avatar must be between 1 B and 2 MB".to_owned()).into_response();
+            }
+            let previous_key = match s
+                .db
+                .query_one(
+                    "SELECT avatar_key FROM contacts WHERE id = ? AND user_id = ?",
+                    &[SqlValue::from(id.as_str()), SqlValue::from(user.id.as_str())],
+                )
+                .await
+            {
+                Ok(Some(contact)) => match contact.opt_text("avatar_key") {
+                    Ok(key) => key,
+                    Err(error) => return error.into_response(),
+                },
+                Ok(None) => return GolError::NotFound("contact not found".to_owned()).into_response(),
+                Err(error) => return error.into_response(),
+            };
+            let key = format!("contacts/{}/{id}.{extension}", user.id);
+            if let Err(error) = s.store.put(&key, bytes, Some(&content_type)).await {
+                return error.into_response();
+            }
+            if let Err(error) = s
+                .db
+                .execute(
+                    "UPDATE contacts SET avatar_key = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                    &[
+                        SqlValue::from(key.as_str()),
+                        SqlValue::from(s.clock.now_unix()),
+                        SqlValue::from(id.as_str()),
+                        SqlValue::from(user.id.as_str()),
+                    ],
+                )
+                .await
+            {
+                return error.into_response();
+            }
+            if let Some(previous_key) = previous_key.filter(|previous| previous != &key)
+                && let Err(error) = s.store.delete(&previous_key).await
+            {
+                return error.into_response();
+            }
+            Json(serde_json::json!({ "avatar_url": format!("/api/contacts/{id}/avatar") })).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/contacts/:id/avatar", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let contact = match s
+                .db
+                .query_one(
+                    "SELECT avatar_key FROM contacts WHERE id = ? AND user_id = ?",
+                    &[SqlValue::from(id), SqlValue::from(user.id.as_str())],
+                )
+                .await
+            {
+                Ok(Some(contact)) => contact,
+                Ok(None) => {
+                    return GolError::NotFound("contact not found".to_owned()).into_response();
+                }
+                Err(error) => return error.into_response(),
+            };
+            let key = match contact.opt_text("avatar_key") {
+                Ok(Some(key)) => key,
+                Ok(None) => return StatusCode::NO_CONTENT.into_response(),
+                Err(error) => return error.into_response(),
+            };
+            match s.store.get(&key).await {
+                Ok(Some(object)) => Binary {
+                    content_type: match key.rsplit_once('.').map(|(_, ext)| ext) {
+                        Some("png") => "image/png",
+                        Some("jpg") => "image/jpeg",
+                        Some("webp") => "image/webp",
+                        Some("gif") => "image/gif",
+                        _ => "application/octet-stream",
+                    }
+                    .to_owned(),
+                    body: object.bytes,
+                    content_disposition: None,
+                }
+                .into_response(),
+                Ok(None) => StatusCode::NO_CONTENT.into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
     // POST /api/contacts
     let s = Arc::clone(&state);
     let router = router.post("/api/contacts", move |req| {
@@ -10943,6 +11109,56 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     resp
                 }
                 Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/calendar/events/:id/reminder", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Debug, Deserialize)]
+            struct ReminderInput {
+                reminder_minutes: u8,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: ReminderInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            if !matches!(input.reminder_minutes, 0 | 5 | 10 | 30 | 60) {
+                let mut response = Json(
+                    serde_json::json!({"error":"reminder_minutes must be 0, 5, 10, 30, or 60"}),
+                )
+                .into_response();
+                *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+                return response;
+            }
+            match s
+                .db
+                .execute(
+                    "UPDATE calendar_events
+                     SET reminder_minutes = ?, reminder_sent_at = NULL, updated_at = ?
+                     WHERE id = ? AND user_id = ?",
+                    &[
+                        SqlValue::from(i64::from(input.reminder_minutes)),
+                        SqlValue::from(s.clock.now_unix()),
+                        SqlValue::from(id.as_str()),
+                        SqlValue::from(user.id.as_str()),
+                    ],
+                )
+                .await
+            {
+                Ok(0) => GolError::NotFound("calendar event not found".to_owned()).into_response(),
+                Ok(_) => Json(serde_json::json!({"updated":true})).into_response(),
+                Err(error) => error.into_response(),
             }
         }
     })?;

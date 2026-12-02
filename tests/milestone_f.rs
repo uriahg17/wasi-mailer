@@ -148,12 +148,35 @@ async fn calendar_events_crud_ical_export_and_user_isolation() {
                 "title": "Architecture Sync",
                 "location": "Room 4",
                 "starts_at": 1_764_720_000,
-                "ends_at": 1_764_723_600
+                "ends_at": 1_764_723_600,
+                "reminder_minutes": 10
             }),
             &[("cookie", &alice), ("origin", origin)],
         )
         .await;
     assert_eq!(created.status(), StatusCode::CREATED);
+    let created_event: Value = serde_json::from_slice(created.body()).unwrap_or_default();
+    let event_id = created_event["id"].as_str().unwrap_or_default();
+    assert_eq!(created_event["reminder_minutes"], 10);
+    let updated = app
+        .post_json(
+            &format!("/api/calendar/events/{event_id}/reminder"),
+            &serde_json::json!({"reminder_minutes":30}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(updated.status(), StatusCode::OK);
+    let events = app.get("/api/calendar/events", &[("cookie", &alice)]).await;
+    let events: Value = serde_json::from_slice(events.body()).unwrap_or_default();
+    assert_eq!(events["events"][0]["reminder_minutes"], 30);
+    let invalid_reminder = app
+        .post_json(
+            &format!("/api/calendar/events/{event_id}/reminder"),
+            &serde_json::json!({"reminder_minutes":7}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(invalid_reminder.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
     // Bob sees 0 events
     let bob_list = app.get("/api/calendar/events", &[("cookie", &bob)]).await;

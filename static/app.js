@@ -511,6 +511,16 @@
     if (prev) prev.onclick = () => { viewMonth--; if (viewMonth < 0) { viewMonth = 11; viewYear--; } renderGrid(); };
     if (next) next.onclick = () => { viewMonth++; if (viewMonth > 11) { viewMonth = 0; viewYear++; } renderGrid(); };
     if (today) today.onclick = () => { const n = new Date(); viewYear = n.getFullYear(); viewMonth = n.getMonth(); renderGrid(); };
+    document.querySelectorAll("[data-reminder-event]").forEach((select) => {
+      select.addEventListener("change", async () => {
+        const response = await fetch(`/api/calendar/events/${encodeURIComponent(select.dataset.reminderEvent)}/reminder`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ reminder_minutes: Number(select.value) }),
+        });
+        if (!response.ok) toast("Could not update reminder");
+      });
+    });
 
     // Natural Language Quick-Add
     const nlInput = document.getElementById("fan-nl-input");
@@ -562,6 +572,7 @@
             starts_at: Math.floor(p.start.getTime() / 1000),
             ends_at: Math.floor(p.end.getTime() / 1000),
             all_day: false,
+            reminder_minutes: Number(document.getElementById("cal-reminder-picker")?.value || 0),
           }),
         });
         if (res.ok) {
@@ -618,6 +629,18 @@
 
     function selectContact(row) {
       rowsEl.querySelectorAll(".crm-row").forEach((r) => r.classList.toggle("active", r === row));
+      const rowAvatar = row.querySelector(".avatar.sm");
+      if (rowAvatar) {
+        rowAvatar.textContent = row.dataset.crmInit;
+        if (row.dataset.crmAvatar) {
+          const image = document.createElement("img");
+          image.className = "crm-avatar-image";
+          image.alt = "";
+          image.src = row.dataset.crmAvatar;
+          image.addEventListener("error", () => image.remove(), { once: true });
+          rowAvatar.append(image);
+        }
+      }
       const body = document.getElementById("crm-inspector-body");
       if (!body) return;
       body.dataset.activeId = row.dataset.crmId;
@@ -625,10 +648,47 @@
       if (av) {
         av.className = "avatar lg " + row.dataset.crmTone;
         av.textContent = row.dataset.crmInit;
+        if (row.dataset.crmAvatar) {
+          const image = document.createElement("img");
+          image.className = "crm-avatar-image";
+          image.alt = "";
+          image.src = row.dataset.crmAvatar;
+          image.addEventListener("error", () => image.remove(), { once: true });
+          av.append(image);
+        }
       }
       document.getElementById("crm-det-name").textContent = row.dataset.crmName;
       document.getElementById("crm-det-org").textContent = row.dataset.crmOrg || "";
       document.getElementById("crm-det-email-link").href = "/compose?to=" + encodeURIComponent(row.dataset.crmEmail || "");
+      const unblock = document.getElementById("crm-det-unblock");
+      if (unblock) {
+        unblock.dataset.contactUnblock = row.dataset.crmId;
+        unblock.hidden = row.dataset.crmBlocked !== "1";
+      }
+      const recent = document.getElementById("crm-recent-emails");
+      if (recent) {
+        recent.textContent = "Loading…";
+        fetch(`/api/contacts/${encodeURIComponent(row.dataset.crmId)}/recent-emails`, {
+          credentials: "same-origin",
+        })
+          .then((response) => response.ok ? response.json() : { emails: [] })
+          .then((payload) => {
+            recent.replaceChildren();
+            const emails = payload.emails || [];
+            if (!emails.length) {
+              recent.textContent = "No recent emails";
+              return;
+            }
+            for (const email of emails) {
+              const link = document.createElement("a");
+              link.className = "crm-recent-email";
+              link.href = `/messages/${encodeURIComponent(email.id)}`;
+              link.textContent = email.subject || "(no subject)";
+              recent.append(link);
+            }
+          })
+          .catch(() => { recent.textContent = "Recent emails unavailable"; });
+      }
       document.getElementById("crm-ed-name").value = row.dataset.crmName || "";
       document.getElementById("crm-ed-email").value = row.dataset.crmEmail || "";
       document.getElementById("crm-ed-phone").value = row.dataset.crmPhone || "";
@@ -666,6 +726,8 @@
       const row = e.target.closest(".crm-row");
       if (row) selectContact(row);
     });
+    const initialContact = rowsEl.querySelector(".crm-row");
+    if (initialContact) selectContact(initialContact);
 
     const copyBtn = document.getElementById("crm-det-copy");
     if (copyBtn) {
@@ -687,6 +749,28 @@
         if (r.ok) {
           toast("Contact deleted");
           pjaxNavigate("/contacts");
+        }
+      };
+    }
+
+    const avatarPicker = document.getElementById("crm-avatar-upload");
+    const avatarInput = document.getElementById("crm-avatar-input");
+    if (avatarPicker && avatarInput) {
+      avatarPicker.onclick = () => avatarInput.click();
+      avatarInput.onchange = async () => {
+        const file = avatarInput.files?.[0];
+        const id = document.getElementById("crm-inspector-body")?.dataset.activeId;
+        if (!file || !id) return;
+        const response = await fetch(`/api/contacts/${encodeURIComponent(id)}/avatar`, {
+          method: "POST",
+          headers: { "Content-Type": file.type },
+          body: file,
+        });
+        if (response.ok) {
+          toast("Avatar updated");
+          pjaxNavigate("/contacts");
+        } else {
+          toast("Could not upload avatar");
         }
       };
     }
@@ -2847,6 +2931,7 @@
   let desktopNotificationSocket = null;
   let desktopNotificationFallbackTimer = null;
   let desktopNotificationCursor = Math.floor(Date.now() / 1000);
+  let desktopNotificationsEnabled = false;
   const seenDesktopEvents = new Set();
 
   function stopDesktopNotifications() {
@@ -2864,16 +2949,21 @@
     }
   }
 
-  function startDesktopNotifications() {
-    if (desktopNotificationTimer !== null || desktopNotificationSocket !== null || !("Notification" in window) || Notification.permission !== "granted") return;
+  function startDesktopNotifications(enabled = true) {
+    desktopNotificationsEnabled = Boolean(enabled);
+    if (desktopNotificationTimer !== null || desktopNotificationSocket !== null) return;
     const showEvent = (event) => {
       desktopNotificationCursor = Math.max(desktopNotificationCursor, Number(event.timestamp) || 0);
-      if (event.event_type !== "message.received") return;
       const id = event.payload?.id || "";
       const key = `${event.topic}:${id}:${event.timestamp}`;
       if (seenDesktopEvents.has(key)) return;
       seenDesktopEvents.add(key);
       if (seenDesktopEvents.size > 256) seenDesktopEvents.delete(seenDesktopEvents.values().next().value);
+      if (event.event_type === "calendar.reminder") {
+        toast("Reminder: " + (event.payload?.title || "Upcoming event"));
+        return;
+      }
+      if (event.event_type !== "message.received" || !desktopNotificationsEnabled || !("Notification" in window) || Notification.permission !== "granted") return;
       const notification = new Notification(event.payload?.sender || "New message", {
         body: event.payload?.subject || "You received a new message.",
         tag: id || key,
@@ -3160,9 +3250,11 @@
         .then((prefs) => {
           localStorage.setItem("mg_theme", prefs.theme);
           document.body.dataset.shortcuts = prefs.shortcuts_enabled ? "on" : "off";
-          if (prefs.notifications_enabled && "Notification" in window && Notification.permission === "default") Notification.requestPermission().then(startDesktopNotifications);
-          else if (prefs.notifications_enabled) startDesktopNotifications();
-          else stopDesktopNotifications();
+          if (prefs.notifications_enabled && "Notification" in window && Notification.permission === "default") {
+            Notification.requestPermission().then(() => startDesktopNotifications(true));
+          } else {
+            startDesktopNotifications(Boolean(prefs.notifications_enabled));
+          }
           applyTheme();
           setStatus("settings-inbox-status", "Saved");
         }).catch((error) => setStatus("settings-inbox-status", error.message));
@@ -4308,7 +4400,7 @@
         document.body.dataset.shortcuts = enabled ? "on" : "off";
         localStorage.setItem("mg_shortcuts_enabled", enabled ? "1" : "0");
       }
-      if (preferences?.notifications_enabled) startDesktopNotifications();
+      startDesktopNotifications(Boolean(preferences?.notifications_enabled));
     })
     .catch(() => {});
 })();

@@ -21,8 +21,8 @@ pub struct ScheduledRunReport {
     pub import_chunks: usize,
     /// Due unanswered sends surfaced in Inbox.
     pub follow_ups_triggered: u64,
-    /// Calendar notifications left for the Phase 7 Web Push implementation.
-    pub web_push_reminders_deferred: bool,
+    /// Calendar reminders dispatched to in-app realtime subscribers.
+    pub calendar_reminders_dispatched: u64,
     /// Daily backups created, if enabled.
     pub backups_created: usize,
     /// Expired Trash and spam messages purged.
@@ -42,7 +42,8 @@ pub async fn run_scheduled(state: &AppState, now: i64, cron: &str) -> Result<Sch
     let mut report = ScheduledRunReport::default();
     match cron {
         "*/5 * * * *" => {
-            report.web_push_reminders_deferred = true;
+            report.calendar_reminders_dispatched =
+                dispatch_due_calendar_reminders(state, now).await?;
             report.follow_ups_triggered = state
                 .db
                 .execute(
@@ -178,6 +179,80 @@ pub async fn run_scheduled(state: &AppState, now: i64, cron: &str) -> Result<Sch
         }
     }
     Ok(report)
+}
+
+async fn dispatch_due_calendar_reminders(state: &AppState, now: i64) -> Result<u64> {
+    let due = state
+        .db
+        .query(
+            "SELECT id, user_id, title, starts_at, reminder_minutes
+             FROM calendar_events
+             WHERE reminder_minutes IN (5, 10, 30, 60)
+               AND reminder_sent_at IS NULL
+               AND starts_at > ?
+               AND starts_at - reminder_minutes * 60 <= ?
+             ORDER BY starts_at, id",
+            &[SqlValue::from(now), SqlValue::from(now)],
+        )
+        .await?;
+    let mut dispatched = 0_u64;
+    for event in due {
+        let id = event.text("id")?;
+        let user_id = event.text("user_id")?;
+        let mailboxes = state
+            .db
+            .query(
+                "SELECT mailbox_id FROM mailbox_members WHERE user_id = ? ORDER BY mailbox_id LIMIT 1",
+                &[SqlValue::from(user_id.as_str())],
+            )
+            .await?;
+        let Some(mailbox) = mailboxes.first() else {
+            continue;
+        };
+        let mailbox_id = mailbox.text("mailbox_id")?;
+        let starts_at = event.i64("starts_at")?;
+        let reminder_minutes = event.i64("reminder_minutes")?;
+        let claimed = state
+            .db
+            .execute(
+                "UPDATE calendar_events SET reminder_sent_at = ?
+                 WHERE id = ? AND reminder_minutes = ? AND starts_at = ? AND reminder_sent_at IS NULL",
+                &[
+                    SqlValue::from(now),
+                    SqlValue::from(id.as_str()),
+                    SqlValue::from(reminder_minutes),
+                    SqlValue::from(starts_at),
+                ],
+            )
+            .await?;
+        if claimed == 0 {
+            continue;
+        }
+        let notification = gol::realtime::RealtimeEvent {
+            topic: format!("mailbox:{mailbox_id}"),
+            event_type: "calendar.reminder".to_owned(),
+            payload: serde_json::json!({
+                "id": id.clone(),
+                "title": event.text("title")?,
+                "starts_at": starts_at,
+                "reminder_minutes": reminder_minutes,
+            }),
+            timestamp: now,
+        };
+        if let Err(error) = state.events.publish(notification).await {
+            state
+                .db
+                .execute(
+                    "UPDATE calendar_events SET reminder_sent_at = NULL
+                     WHERE id = ? AND reminder_sent_at = ?",
+                    &[SqlValue::from(id.as_str()), SqlValue::from(now)],
+                )
+                .await?;
+            return Err(error);
+        }
+        dispatched = dispatched.saturating_add(1);
+    }
+    Ok(dispatched)
 }
 
 async fn purge_expired_spam(

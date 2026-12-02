@@ -727,14 +727,20 @@ pub fn register(router: Router, state: Arc<AppState>) -> Result<Router> {
                 Ok(input) => input,
                 Err(error) => return api_error(error),
             };
-            if input.title.trim().is_empty() || input.ends_at < input.starts_at {
+            if input.title.trim().is_empty()
+                || input.ends_at < input.starts_at
+                || input
+                    .reminder_minutes
+                    .is_some_and(|minutes| !matches!(minutes, 0 | 5 | 10 | 30 | 60))
+            {
                 return api_error(GolError::BadRequest("invalid calendar event".to_owned()));
             }
             match s
                 .db
                 .execute(
                     "UPDATE calendar_events
-                     SET title = ?, description = ?, location = ?, starts_at = ?, ends_at = ?, all_day = ?, updated_at = ?
+                     SET title = ?, description = ?, location = ?, starts_at = ?, ends_at = ?,
+                         all_day = ?, reminder_minutes = ?, reminder_sent_at = NULL, updated_at = ?
                      WHERE id = ? AND user_id = ?",
                     &[
                         SqlValue::from(input.title.trim()),
@@ -743,6 +749,7 @@ pub fn register(router: Router, state: Arc<AppState>) -> Result<Router> {
                         SqlValue::from(input.starts_at),
                         SqlValue::from(input.ends_at),
                         SqlValue::from(input.all_day),
+                        SqlValue::from(i64::from(input.reminder_minutes.unwrap_or(0))),
                         SqlValue::from(s.clock.now_unix()),
                         SqlValue::from(id.as_str()),
                         SqlValue::from(principal.user.id.as_str()),
@@ -750,28 +757,14 @@ pub fn register(router: Router, state: Arc<AppState>) -> Result<Router> {
                 )
                 .await
             {
-                Ok(0) => api_error(GolError::NotFound(
-                    "calendar event not found".to_owned(),
-                )),
-                Ok(_) => match list_calendar_events(
-                    s.db.as_ref(),
-                    &principal.user.id,
-                    None,
-                    None,
-                )
-                .await
+                Ok(0) => api_error(GolError::NotFound("calendar event not found".to_owned())),
+                Ok(_) => match list_calendar_events(s.db.as_ref(), &principal.user.id, None, None)
+                    .await
                 {
-                    Ok(events) => events
-                        .into_iter()
-                        .find(|event| event.id == id)
-                        .map_or_else(
-                            || {
-                                api_error(GolError::NotFound(
-                                    "calendar event not found".to_owned(),
-                                ))
-                            },
-                            |event| Json(event).into_response(),
-                        ),
+                    Ok(events) => events.into_iter().find(|event| event.id == id).map_or_else(
+                        || api_error(GolError::NotFound("calendar event not found".to_owned())),
+                        |event| Json(event).into_response(),
+                    ),
                     Err(error) => api_error(error),
                 },
                 Err(error) => api_error(error),

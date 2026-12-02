@@ -640,6 +640,22 @@ pub async fn process_inbound_job_with_resolver_and_secret(
         ],
     )
     .await?;
+    for member in db
+        .query(
+            "SELECT user_id FROM mailbox_members WHERE mailbox_id = ?",
+            &[SqlValue::from(mailbox_id.as_str())],
+        )
+        .await?
+    {
+        crate::pim::upsert_contact_from_message(
+            db,
+            &member.text("user_id")?,
+            &sender_name,
+            &sender_address,
+            job.received_at,
+        )
+        .await?;
+    }
 
     // 6. Store extracted MIME attachments
     for (idx, att) in parsed.attachments().enumerate() {

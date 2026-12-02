@@ -88,6 +88,188 @@ async fn blocked_contact_sender_is_filed_in_spam() {
         .expect("blocked message folder query")
         .expect("blocked message");
     assert_eq!(folder.text("slug").expect("folder slug"), "spam");
+    let updated_contact = harness
+        .db
+        .query_one(
+            "SELECT is_blocked, last_contacted_at FROM contacts
+             WHERE user_id = 'usr_alice' AND email = 'blocked@outside.test'",
+            &[],
+        )
+        .await
+        .expect("updated contact query")
+        .expect("blocked contact");
+    assert!(updated_contact.bool("is_blocked").expect("blocked flag"));
+    assert_eq!(
+        updated_contact
+            .opt_i64("last_contacted_at")
+            .expect("last contacted timestamp"),
+        Some(now)
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "inbound contact assertions need actionable setup failures"
+)]
+async fn inbound_sender_is_auto_upserted_with_contact_timestamp() {
+    let harness = support::setup().await;
+    let key = "test/auto-contact-inbound.eml";
+    harness
+        .state
+        .store
+        .put(
+            key,
+            Bytes::from_static(
+                b"From: New Sender <new-sender@outside.test>\r\nTo: alice@example.test\r\nSubject: First contact\r\nMessage-ID: <first-contact@outside.test>\r\n\r\nHello.",
+            ),
+            Some("message/rfc822"),
+        )
+        .await
+        .expect("store inbound message");
+    let now = harness.state.clock.now_unix();
+    let job = mail_gol::inbound::InboundJob {
+        idempotency_key: "auto-contact-inbound".to_owned(),
+        envelope_from: "new-sender@outside.test".to_owned(),
+        envelope_to: DEMO_ALICE_EMAIL.to_owned(),
+        raw_storage_key: key.to_owned(),
+        received_at: now,
+    };
+    mail_gol::inbound::process_inbound_job_with_resolver_and_secret(
+        harness.db.as_ref(),
+        harness.state.store.as_ref(),
+        &job,
+        Some(harness.resolver.as_ref()),
+        &harness.secret_key,
+    )
+    .await
+    .expect("process inbound message");
+    let contact = harness
+        .db
+        .query_one(
+            "SELECT full_name, last_contacted_at FROM contacts
+             WHERE user_id = 'usr_alice' AND email = 'new-sender@outside.test'",
+            &[],
+        )
+        .await
+        .expect("auto-upserted contact query")
+        .expect("auto-upserted inbound sender");
+    assert_eq!(
+        contact.text("full_name").expect("contact name"),
+        "New Sender"
+    );
+    assert_eq!(
+        contact
+            .opt_i64("last_contacted_at")
+            .expect("last contacted"),
+        Some(now)
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "contact synchronization assertions need actionable setup failures"
+)]
+async fn outbound_recipients_are_upserted_and_recent_emails_are_real_messages() {
+    let harness = support::setup().await;
+    let alice = support::login(&harness.app, DEMO_ALICE_EMAIL).await;
+    let response = harness
+        .app
+        .post_json(
+            "/api/messages/send",
+            &serde_json::json!({
+                "mailbox_id":"mb_alice",
+                "to":["recent-contact@outside.test"],
+                "subject":"A real recent email",
+                "body_text":"Hello there."
+            }),
+            &[("cookie", &alice), ("origin", "http://localhost:8787")],
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let sent: serde_json::Value = serde_json::from_slice(response.body()).unwrap_or_default();
+    let message_id = sent["id"].as_str().unwrap_or_default();
+    let now = harness.state.clock.now_unix();
+    let contact = harness
+        .db
+        .query_one(
+            "SELECT id, last_contacted_at FROM contacts
+             WHERE user_id = 'usr_alice' AND email = 'recent-contact@outside.test'",
+            &[],
+        )
+        .await
+        .expect("auto-upsert contact query")
+        .expect("auto-upserted recipient contact");
+    assert_eq!(
+        contact
+            .opt_i64("last_contacted_at")
+            .expect("last contacted"),
+        Some(now)
+    );
+    let contact_id = contact.text("id").expect("contact ID");
+    let recent = harness
+        .app
+        .get(
+            &format!("/api/contacts/{contact_id}/recent-emails"),
+            &[("cookie", &alice)],
+        )
+        .await;
+    assert_eq!(recent.status(), StatusCode::OK);
+    let recent: serde_json::Value = serde_json::from_slice(recent.body()).unwrap_or_default();
+    assert_eq!(recent["emails"][0]["id"], message_id);
+    assert_eq!(recent["emails"][0]["subject"], "A real recent email");
+}
+
+#[tokio::test]
+async fn contact_avatar_upload_is_private_and_served_as_an_image() {
+    let harness = support::setup().await;
+    let alice = support::login(&harness.app, DEMO_ALICE_EMAIL).await;
+    let bob = support::login(&harness.app, mail_gol::seed::DEMO_BOB_EMAIL).await;
+    let created = harness
+        .app
+        .post_json(
+            "/api/contacts",
+            &serde_json::json!({"full_name":"Avatar Contact","email":"avatar@outside.test"}),
+            &[("cookie", &alice), ("origin", "http://localhost:8787")],
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let value: serde_json::Value = serde_json::from_slice(created.body()).unwrap_or_default();
+    let id = value["id"].as_str().unwrap_or_default();
+    let avatar = Bytes::from_static(b"\x89PNG\r\n\x1a\navatar");
+    let uploaded = harness
+        .app
+        .request(
+            Method::POST,
+            &format!("/api/contacts/{id}/avatar"),
+            &[
+                ("cookie", &alice),
+                ("origin", "http://localhost:8787"),
+                ("content-type", "image/png"),
+            ],
+            avatar.clone(),
+        )
+        .await;
+    assert_eq!(uploaded.status(), StatusCode::OK);
+    let fetched = harness
+        .app
+        .get(&format!("/api/contacts/{id}/avatar"), &[("cookie", &alice)])
+        .await;
+    assert_eq!(fetched.status(), StatusCode::OK);
+    assert_eq!(fetched.body(), &avatar);
+    assert_eq!(
+        fetched
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok()),
+        Some("image/png")
+    );
+    let foreign = harness
+        .app
+        .get(&format!("/api/contacts/{id}/avatar"), &[("cookie", &bob)])
+        .await;
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]

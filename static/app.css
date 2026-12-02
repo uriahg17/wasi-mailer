@@ -1283,6 +1283,7 @@ body.ai-expanded .ai-foot-inner {
 
 /* Deterministic Initials Avatars */
 .avatar {
+  position: relative;
   width: 34px;
   height: 34px;
   border-radius: var(--radius-pill);
@@ -1296,6 +1297,24 @@ body.ai-expanded .ai-foot-inner {
 }
 .avatar.sm { width: 28px; height: 28px; font-size: 11px; }
 .avatar.lg { width: 52px; height: 52px; font-size: 18px; }
+.avatar img.crm-avatar-image {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  border-radius: inherit;
+}
+.crm-recent-emails {
+  display: grid;
+  gap: 7px;
+}
+.crm-recent-email {
+  color: var(--text);
+  font-size: 12px;
+  text-decoration: none;
+}
+.crm-recent-email:hover { color: var(--accent); }
 .av-teal { background: rgba(20, 184, 166, 0.16); color: #2dd4bf; }
 .av-blue { background: rgba(94, 129, 244, 0.18); color: #8ea9ff; }
 .av-amber { background: rgba(245, 158, 11, 0.16); color: #fbbf24; }
@@ -1697,6 +1716,15 @@ body.ai-expanded .ai-foot-inner {
 .agenda-item-body { flex: 1; min-width: 0; }
 .agenda-item-title { font-size: 13px; font-weight: 600; color: var(--text); }
 .agenda-item-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+.agenda-reminder-select {
+  max-width: 76px;
+  padding: 4px 6px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 10px;
+}
 
 /* =========================================================
    DRIVE — D2 + D3 Hybrid Gallery Grid & Dense Linear List

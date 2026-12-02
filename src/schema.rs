@@ -2005,4 +2005,24 @@ CREATE INDEX idx_contacts_email ON contacts(user_id, email);
 ",
         ),
     },
+    Migration {
+        version: "0027",
+        name: "calendar_event_reminders",
+        sqlite_sql: r"
+ALTER TABLE calendar_events ADD COLUMN reminder_minutes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE calendar_events ADD COLUMN reminder_sent_at INTEGER;
+",
+        postgres_sql: Some(
+            r"
+ALTER TABLE calendar_events ADD COLUMN IF NOT EXISTS reminder_minutes INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE calendar_events ADD COLUMN IF NOT EXISTS reminder_sent_at BIGINT;
+",
+        ),
+        mysql_sql: Some(
+            r"
+ALTER TABLE calendar_events ADD COLUMN reminder_minutes INT NOT NULL DEFAULT 0;
+ALTER TABLE calendar_events ADD COLUMN reminder_sent_at BIGINT NULL;
+",
+        ),
+    },
 ];

@@ -23,7 +23,7 @@ async fn five_minute_scheduler_awakes_snoozed_messages() {
         .await
         .expect("five-minute scheduled run");
     assert_eq!(report.snoozes_awakened, 1);
-    assert!(report.web_push_reminders_deferred);
+    assert_eq!(report.calendar_reminders_dispatched, 0);
     assert_eq!(
         harness
             .db
@@ -38,6 +38,62 @@ async fn five_minute_scheduler_awakes_snoozed_messages() {
             .expect("snooze timestamp"),
         None
     );
+}
+
+#[tokio::test]
+#[expect(clippy::expect_used, reason = "scheduler reminder fixture diagnostics")]
+async fn five_minute_scheduler_dispatches_due_calendar_reminders_once() {
+    let harness = support::setup().await;
+    let now = harness.state.clock.now_unix();
+    harness
+        .db
+        .execute(
+            "INSERT INTO calendar_events
+                (id, user_id, uid, title, starts_at, ends_at, reminder_minutes, created_at, updated_at)
+             VALUES ('event-reminder', 'usr_alice', 'event-reminder@local.test', 'Design review', ?, ?, 5, ?, ?)",
+            &[
+                SqlValue::from(now + 300),
+                SqlValue::from(now + 3_900),
+                SqlValue::from(now),
+                SqlValue::from(now),
+            ],
+        )
+        .await
+        .expect("seed due calendar reminder");
+
+    let report = run_scheduled(&harness.state, now, "*/5 * * * *")
+        .await
+        .expect("scheduled reminder run");
+    assert_eq!(report.calendar_reminders_dispatched, 1);
+    assert_eq!(
+        harness
+            .db
+            .query_one(
+                "SELECT reminder_sent_at FROM calendar_events WHERE id = 'event-reminder'",
+                &[],
+            )
+            .await
+            .expect("reminder status query")
+            .expect("calendar event")
+            .opt_i64("reminder_sent_at")
+            .expect("reminder timestamp"),
+        Some(now)
+    );
+    let topics = vec!["mailbox:mb_alice".to_owned()];
+    let events = harness
+        .state
+        .events
+        .recent_for_topics(&topics, now)
+        .await
+        .expect("realtime reminder events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].event_type, "calendar.reminder");
+    assert_eq!(events[0].payload["title"], "Design review");
+
+    let rerun = run_scheduled(&harness.state, now, "*/5 * * * *")
+        .await
+        .expect("repeat scheduled reminder run");
+    assert_eq!(rerun.calendar_reminders_dispatched, 0);
 }
 
 #[tokio::test]

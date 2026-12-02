@@ -276,6 +276,24 @@ pub async fn run_scheduled_backup(
 
 const ADDITIONAL_BACKUP_TABLES: &[(&str, &[&str])] = &[
     (
+        "calendar_events",
+        &[
+            "id",
+            "user_id",
+            "uid",
+            "title",
+            "description",
+            "location",
+            "starts_at",
+            "ends_at",
+            "all_day",
+            "created_at",
+            "updated_at",
+            "reminder_minutes",
+            "reminder_sent_at",
+        ],
+    ),
+    (
         "email_templates",
         &[
             "id",
@@ -777,6 +795,15 @@ pub struct BackupContact {
     pub full_name: String,
     /// Optional email.
     pub email: Option<String>,
+    /// Whether this sender is blocked.
+    #[serde(default)]
+    pub is_blocked: bool,
+    /// Object-store key for an uploaded avatar.
+    #[serde(default)]
+    pub avatar_key: Option<String>,
+    /// Most recent inbound or outbound contact timestamp.
+    #[serde(default)]
+    pub last_contacted_at: Option<i64>,
     /// Creation timestamp.
     pub created_at: i64,
     /// Update timestamp.
@@ -934,7 +961,8 @@ async fn export_backup_contents(db: &dyn Database, now_unix: i64) -> Result<Back
     let mut contacts = Vec::new();
     for r in db
         .query(
-            "SELECT id, user_id, full_name, email, created_at, updated_at FROM contacts ORDER BY id",
+            "SELECT id, user_id, full_name, email, is_blocked, avatar_key, last_contacted_at,
+                    created_at, updated_at FROM contacts ORDER BY id",
             &[],
         )
         .await?
@@ -944,6 +972,9 @@ async fn export_backup_contents(db: &dyn Database, now_unix: i64) -> Result<Back
             user_id: r.text("user_id")?,
             full_name: r.text("full_name")?,
             email: r.opt_text("email")?,
+            is_blocked: r.bool("is_blocked")?,
+            avatar_key: r.opt_text("avatar_key")?,
+            last_contacted_at: r.opt_i64("last_contacted_at")?,
             created_at: r.i64("created_at")?,
             updated_at: r.i64("updated_at")?,
         });
@@ -1194,13 +1225,17 @@ pub async fn restore_backup(
 
     for c in &doc.contacts {
         db.execute(
-            "INSERT OR IGNORE INTO contacts (id, user_id, full_name, email, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO contacts
+                (id, user_id, full_name, email, is_blocked, avatar_key, last_contacted_at, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             &[
                 SqlValue::from(c.id.as_str()),
                 SqlValue::from(c.user_id.as_str()),
                 SqlValue::from(c.full_name.as_str()),
                 SqlValue::from(c.email.clone()),
+                SqlValue::from(c.is_blocked),
+                SqlValue::from(c.avatar_key.clone()),
+                SqlValue::from(c.last_contacted_at),
                 SqlValue::from(c.created_at),
                 SqlValue::from(c.updated_at),
             ],

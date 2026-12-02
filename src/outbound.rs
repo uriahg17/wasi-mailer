@@ -781,6 +781,19 @@ async fn send_message_inner(
         ],
     )
     .await?;
+    let mailbox_users = db
+        .query(
+            "SELECT user_id FROM mailbox_members WHERE mailbox_id = ?",
+            &[SqlValue::from(input.mailbox_id.as_str())],
+        )
+        .await?;
+    for member in mailbox_users {
+        let user_id = member.text("user_id")?;
+        for recipient in input.to.iter().chain(&input.cc).chain(&input.bcc) {
+            crate::pim::upsert_contact_from_message(db, &user_id, recipient, recipient, now_unix)
+                .await?;
+        }
+    }
     if let Some(token) = tracking_token {
         let token_hash = hex::encode(sha2::Sha256::digest(token.as_bytes()));
         db.execute(
