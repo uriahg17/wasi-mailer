@@ -27,6 +27,7 @@ fn success_response(body: &'static [u8]) -> HttpResponse {
 async fn cloudflare_api_token_is_validated_and_resolver_sends_raw_mime() {
     let harness = support::setup().await;
     let admin = support::login(&harness.app, DEMO_ALICE_EMAIL).await;
+    support::step_up(&harness.app, &admin).await;
     harness
         .http
         .push_response(success_response(
@@ -130,6 +131,7 @@ async fn cloudflare_api_token_is_validated_and_resolver_sends_raw_mime() {
 async fn cloudflare_rejects_invalid_api_token_without_saving_credentials() {
     let harness = support::setup().await;
     let admin = support::login(&harness.app, DEMO_ALICE_EMAIL).await;
+    support::step_up(&harness.app, &admin).await;
     harness
         .http
         .push_response(HttpResponse {

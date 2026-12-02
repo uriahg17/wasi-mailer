@@ -1,5 +1,52 @@
 /* mail-gol client runtime — Linear Obsidian Dark & Crisp Light (MIT clean-room) */
 (() => {
+  const nativeFetch = window.fetch.bind(window);
+  let stepUpPromise = null;
+  const requestStepUp = () => {
+    if (stepUpPromise) return stepUpPromise;
+    const modal = document.getElementById("step-up-modal");
+    const form = document.getElementById("step-up-form");
+    const error = document.getElementById("step-up-error");
+    if (!modal || !form) return Promise.reject(new Error("Step-up confirmation is unavailable"));
+    modal.classList.add("open");
+    document.getElementById("step-up-password")?.focus();
+    stepUpPromise = new Promise((resolve, reject) => {
+      form.onsubmit = async (event) => {
+        event.preventDefault();
+        const values = new FormData(form);
+        const response = await nativeFetch("/api/auth/step-up", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: values.get("password"), code: values.get("code") || null }),
+        });
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          error.textContent = body.message || "Unable to confirm identity";
+          error.hidden = false;
+          return;
+        }
+        modal.classList.remove("open");
+        form.reset();
+        error.hidden = true;
+        resolve();
+      };
+    }).finally(() => { stepUpPromise = null; });
+    return stepUpPromise;
+  };
+  window.fetch = async (input, init) => {
+    const response = await nativeFetch(input, init);
+    if (response.status !== 401) return response;
+    const body = await response.clone().json().catch(() => ({}));
+    const message = String(body.message || body.error || "");
+    if (!message.includes("step_up_required")) return response;
+    try {
+      await requestStepUp();
+      return await nativeFetch(input, init);
+    } catch {
+      return response;
+    }
+  };
+
   const SHORTCUTS = [
     { group: "General", keys: ["⌘K / Ctrl+K"], label: "Command palette", chord: "mod+k", action: "palette" },
     { group: "General", keys: ["⌘Enter / Ctrl+Enter"], label: "Send", chord: "mod+enter", action: "send" },

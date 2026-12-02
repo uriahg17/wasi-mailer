@@ -76,6 +76,21 @@ async fn login_as(app: &TestApp, email: &str) -> String {
     TestApp::extract_cookie(&response, DEFAULT_SESSION_COOKIE).unwrap_or_default()
 }
 
+async fn step_up(app: &TestApp, cookie: &str, code: Option<&str>) {
+    let mut input = serde_json::json!({"password": DEMO_PASSWORD});
+    if let Some(code) = code {
+        input["code"] = serde_json::json!(code);
+    }
+    let response = app
+        .post_json(
+            "/api/auth/step-up",
+            &input,
+            &[("cookie", cookie), ("origin", "http://localhost:8787")],
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
 #[tokio::test]
 #[expect(
     clippy::expect_used,
@@ -167,6 +182,7 @@ async fn settings_endpoints_enforce_user_ownership() {
         StatusCode::NOT_FOUND
     );
 
+    step_up(&app, &alice, None).await;
     let api_key = app
         .post_json(
             "/api/settings/api-keys",
@@ -591,6 +607,7 @@ async fn profile_avatar_password_and_totp_lifecycles() {
         )
         .await;
     assert_eq!(recovery.status(), StatusCode::OK);
+    step_up(&app, &cookie, Some(&code)).await;
     let disable = app
         .post_json(
             "/api/mfa/totp/disable",
@@ -638,6 +655,7 @@ async fn profile_avatar_password_and_totp_lifecycles() {
 async fn api_keys_enforce_scope_expiry_and_revoke_and_jmap_basic_auth() {
     let (app, db, now) = setup().await;
     let cookie = login(&app).await;
+    step_up(&app, &cookie, None).await;
     let create = app
         .post_json(
             "/api/settings/api-keys",

@@ -19,6 +19,7 @@ async fn provider_config_is_encrypted_masked_audited_and_used_by_resolver() {
     let harness = support::setup().await;
     let admin = support::login(&harness.app, DEMO_ALICE_EMAIL).await;
     let member = support::login(&harness.app, DEMO_BOB_EMAIL).await;
+    support::step_up(&harness.app, &admin).await;
     let input = serde_json::json!({
         "sending_provider": "resend",
         "receiving_provider": "resend",

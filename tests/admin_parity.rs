@@ -80,6 +80,17 @@ async fn login_with_password(app: &TestApp, email: &str, password: &str) -> Stri
     TestApp::extract_cookie(&response, DEFAULT_SESSION_COOKIE).expect("session cookie")
 }
 
+async fn step_up(app: &TestApp, cookie: &str, origin: &str) {
+    let response = app
+        .post_json(
+            "/api/auth/step-up",
+            &serde_json::json!({"password": DEMO_PASSWORD}),
+            &[("cookie", cookie), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
 #[tokio::test]
 #[expect(
     clippy::expect_used,
@@ -383,6 +394,7 @@ async fn admin_api_keys_enforce_scopes_update_last_used_and_revoke() {
         "name":"Read accounts",
         "scopes":["accounts"]
     });
+    step_up(&app, &member, origin).await;
     assert_eq!(
         app.post_json(
             "/api/admin/api-keys",
@@ -393,6 +405,7 @@ async fn admin_api_keys_enforce_scopes_update_last_used_and_revoke() {
         .status(),
         StatusCode::FORBIDDEN
     );
+    step_up(&app, &admin, origin).await;
     let created = app
         .post_json(
             "/api/admin/api-keys",
@@ -526,6 +539,7 @@ async fn backup_settings_lifecycle_dry_run_restore_and_schedule() {
         serde_json::from_slice(preview.body()).expect("backup dry run");
     assert!(preview["tables"]["users"].as_u64().unwrap_or(0) >= 2);
     assert!(preview["total_rows"].as_u64().unwrap_or(0) > 0);
+    step_up(&app, &admin, origin).await;
     let rejected = app
         .post_json(
             "/api/admin/backups/restore",

@@ -58,6 +58,7 @@ fn sns_notification(signature: &str, certificate_url: &str) -> Bytes {
 async fn configure_ses() -> (support::Harness, String) {
     let harness = support::setup().await;
     let admin = support::login(&harness.app, DEMO_ALICE_EMAIL).await;
+    support::step_up(&harness.app, &admin).await;
     harness
         .http
         .push_response(sts_response())
@@ -174,6 +175,7 @@ async fn ses_provider_uses_sts_validation_and_sends_raw_content_through_resolver
 async fn ses_provider_credentials_are_not_saved_when_sts_validation_fails() {
     let harness = support::setup().await;
     let admin = support::login(&harness.app, DEMO_ALICE_EMAIL).await;
+    support::step_up(&harness.app, &admin).await;
     harness
         .http
         .push_response(HttpResponse {

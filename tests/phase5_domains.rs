@@ -173,6 +173,7 @@ async fn domain_crud_dns_checks_audit_and_admin_guard() {
         )
         .await;
     assert_eq!(confirmed.status(), StatusCode::OK);
+    support::step_up(&harness.app, &admin).await;
     let configured_providers = harness
         .app
         .put_json(

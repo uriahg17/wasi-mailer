@@ -51,6 +51,7 @@ fn dns_empty() -> HttpResponse {
 async fn cloudflare_domain_status_dns_preview_apply_and_enable_use_mock_http() {
     let harness = support::setup().await;
     let admin = support::login(&harness.app, DEMO_ALICE_EMAIL).await;
+    support::step_up(&harness.app, &admin).await;
     let headers = [
         ("cookie", admin.as_str()),
         ("origin", "http://localhost:8787"),
@@ -274,6 +275,7 @@ async fn cloudflare_control_plane_rejects_non_cloudflare_receiving_domains_witho
 async fn cloudflare_mailbox_alias_and_catch_all_lifecycle_syncs_mocked_rules() {
     let harness = support::setup().await;
     let admin = support::login(&harness.app, DEMO_ALICE_EMAIL).await;
+    support::step_up(&harness.app, &admin).await;
     let headers = [
         ("cookie", admin.as_str()),
         ("origin", "http://localhost:8787"),

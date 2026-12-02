@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod admin;
+pub mod api_v1;
 pub mod audit;
 pub mod aws;
 pub mod aws_sigv4;

@@ -119,6 +119,20 @@ fn render_modals() -> &'static str {
     <div class="modal-results" id="palette-results"></div>
   </div>
 </div>
+<div class="modal-backdrop" id="step-up-modal" aria-hidden="true">
+  <div class="modal-card settings-dialog" role="dialog" aria-labelledby="step-up-title">
+    <form id="step-up-form" class="settings-stack">
+      <header><h2 id="step-up-title">Confirm it’s you</h2></header>
+      <p class="settings-empty">Re-enter your password to continue. If MFA is enabled, enter a current code or recovery code.</p>
+      <label class="field-label" for="step-up-password">Password</label>
+      <input class="input" id="step-up-password" name="password" type="password" autocomplete="current-password" required>
+      <label class="field-label" for="step-up-code">Authenticator or recovery code</label>
+      <input class="input" id="step-up-code" name="code" autocomplete="one-time-code">
+      <p id="step-up-error" class="alert alert-danger" role="alert" hidden></p>
+      <div class="settings-actions"><button class="pill-btn primary" type="submit">Continue</button></div>
+    </form>
+  </div>
+</div>
 <div class="modal-backdrop" id="search-modal" aria-hidden="true">
   <div class="modal-card" role="dialog" aria-label="Search mail">
     <div class="modal-head">

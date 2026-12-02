@@ -1538,6 +1538,9 @@ async fn authenticate(state: &AppState, req: &Request) -> Result<User> {
             ],
         )
         .await?;
+    if requires_step_up(req) {
+        require_step_up(state, req, &user).await?;
+    }
     Ok(user)
 }
 
@@ -2602,7 +2605,16 @@ async fn render_mail_view(
     .into_response()
 }
 
-async fn perform_login(state: &AppState, email: &str, pw: &str) -> Result<(User, String)> {
+enum LoginOutcome {
+    Authenticated(User, String),
+    MfaRequired(User, String),
+}
+
+const MFA_CHALLENGE_COOKIE: &str = "mail_gol_mfa_challenge";
+const MFA_CHALLENGE_TTL_SECS: i64 = 300;
+const STEP_UP_TTL_SECS: i64 = 600;
+
+async fn perform_login(state: &AppState, email: &str, pw: &str) -> Result<LoginOutcome> {
     let rl_key = format!("login:{}", email.trim().to_ascii_lowercase());
     enforce_rate_limit(
         state.rate_limiter.as_ref(),
@@ -2626,6 +2638,41 @@ async fn perform_login(state: &AppState, email: &str, pw: &str) -> Result<(User,
             "invalid email or password".to_owned(),
         ));
     }
+    let mfa_enabled = state
+        .db
+        .query_one(
+            "SELECT enabled FROM user_mfa WHERE user_id = ?",
+            &[gol::db::SqlValue::from(record.user.id.as_str())],
+        )
+        .await?
+        .is_some_and(|row| row.bool("enabled").unwrap_or(false));
+    if mfa_enabled {
+        let challenge = password::generate_opaque_token("mfc")?;
+        let challenge_id = password::generate_opaque_token("mfaid")?;
+        let token_hash = password::hash_token_sha256(&challenge);
+        let now = state.clock.now_unix();
+        state
+            .db
+            .execute(
+                "INSERT INTO login_mfa_challenges (id, user_id, token_hash, created_at, expires_at, used_at, attempts)
+                 VALUES (?, ?, ?, ?, ?, NULL, 0)",
+                &[
+                    gol::db::SqlValue::from(challenge_id.as_str()),
+                    gol::db::SqlValue::from(record.user.id.as_str()),
+                    gol::db::SqlValue::from(token_hash.as_str()),
+                    gol::db::SqlValue::from(now),
+                    gol::db::SqlValue::from(now.saturating_add(MFA_CHALLENGE_TTL_SECS)),
+                ],
+            )
+            .await?;
+        let cookie = build_session_cookie(
+            MFA_CHALLENGE_COOKIE,
+            &challenge,
+            MFA_CHALLENGE_TTL_SECS,
+            state.secure_cookies,
+        );
+        return Ok(LoginOutcome::MfaRequired(record.user, cookie));
+    }
     let sessions = DbSessionStore::new(state.db.as_ref());
     let issued = sessions
         .create(
@@ -2640,7 +2687,117 @@ async fn perform_login(state: &AppState, email: &str, pw: &str) -> Result<(User,
         DEFAULT_SESSION_TTL_SECS,
         state.secure_cookies,
     );
-    Ok((record.user, cookie))
+    Ok(LoginOutcome::Authenticated(record.user, cookie))
+}
+
+async fn complete_mfa_login(state: &AppState, req: &Request, code: &str) -> Result<(User, String)> {
+    let challenge = req
+        .cookie(MFA_CHALLENGE_COOKIE)
+        .ok_or_else(|| GolError::Unauthorized("invalid or expired MFA challenge".to_owned()))?;
+    let token_hash = password::hash_token_sha256(&challenge);
+    let now = state.clock.now_unix();
+    let row = state
+        .db
+        .query_one(
+            "SELECT id, user_id, attempts FROM login_mfa_challenges
+             WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
+            &[
+                gol::db::SqlValue::from(token_hash.as_str()),
+                gol::db::SqlValue::from(now),
+            ],
+        )
+        .await?
+        .ok_or_else(|| GolError::Unauthorized("invalid or expired MFA challenge".to_owned()))?;
+    if row.i64("attempts")? >= 5 {
+        return Err(GolError::Unauthorized(
+            "invalid or expired MFA challenge".to_owned(),
+        ));
+    }
+    let user_id = row.text("user_id")?;
+    let valid = verify_mfa_or_recovery(state.db.as_ref(), &user_id, code, now).await?;
+    if !valid {
+        state
+            .db
+            .execute(
+                "UPDATE login_mfa_challenges SET attempts = attempts + 1 WHERE id = ? AND used_at IS NULL",
+                &[gol::db::SqlValue::from(row.text("id")?)],
+            )
+            .await?;
+        return Err(GolError::Unauthorized("invalid MFA code".to_owned()));
+    }
+    let consumed = state
+        .db
+        .execute(
+            "UPDATE login_mfa_challenges SET used_at = ?
+             WHERE id = ? AND used_at IS NULL AND expires_at > ? AND attempts < 5",
+            &[
+                gol::db::SqlValue::from(now),
+                gol::db::SqlValue::from(row.text("id")?),
+                gol::db::SqlValue::from(now),
+            ],
+        )
+        .await?;
+    if consumed == 0 {
+        return Err(GolError::Unauthorized(
+            "invalid or expired MFA challenge".to_owned(),
+        ));
+    }
+    let user = find_user_by_id(state.db.as_ref(), &user_id)
+        .await?
+        .ok_or_else(|| GolError::Unauthorized("account not found".to_owned()))?;
+    let sessions = DbSessionStore::new(state.db.as_ref());
+    let issued = sessions
+        .create(&user.id, now, DEFAULT_SESSION_TTL_SECS)
+        .await?;
+    let cookie = build_session_cookie(
+        DEFAULT_SESSION_COOKIE,
+        &issued.raw_token,
+        DEFAULT_SESSION_TTL_SECS,
+        state.secure_cookies,
+    );
+    Ok((user, cookie))
+}
+
+async fn require_step_up(state: &AppState, req: &Request, user: &User) -> Result<()> {
+    let token = req
+        .cookie(DEFAULT_SESSION_COOKIE)
+        .ok_or_else(|| GolError::Unauthorized("step_up_required".to_owned()))?;
+    let session_hash = password::hash_token_sha256(&token);
+    let valid = state
+        .db
+        .query_one(
+            "SELECT id FROM auth_step_ups
+             WHERE user_id = ? AND session_hash = ? AND expires_at > ?",
+            &[
+                gol::db::SqlValue::from(user.id.as_str()),
+                gol::db::SqlValue::from(session_hash.as_str()),
+                gol::db::SqlValue::from(state.clock.now_unix()),
+            ],
+        )
+        .await?
+        .is_some();
+    if valid {
+        Ok(())
+    } else {
+        Err(GolError::Unauthorized("step_up_required".to_owned()))
+    }
+}
+
+fn requires_step_up(req: &Request) -> bool {
+    let path = req.path();
+    (req.method() == http::Method::POST
+        && matches!(
+            path,
+            "/api/settings/password"
+                | "/api/settings/api-keys"
+                | "/api/admin/api-keys"
+                | "/api/mfa/totp/disable"
+                | "/api/admin/backup/restore"
+                | "/api/admin/backups/restore"
+        ))
+        || (req.method() == http::Method::PUT
+            && path.starts_with("/api/admin/domains/")
+            && path.ends_with("/providers"))
 }
 
 async fn create_auth_account(
@@ -3748,7 +3905,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(e) => return e.into_response(),
             };
             match perform_login(&s, &payload.email, &payload.password).await {
-                Ok((user, cookie)) => {
+                Ok(LoginOutcome::Authenticated(user, cookie)) => {
                     audit_request(
                         &s,
                         &req,
@@ -3769,6 +3926,24 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     append_header(&mut resp, header::SET_COOKIE, &cookie);
                     resp
                 }
+                Ok(LoginOutcome::MfaRequired(user, cookie)) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&user.id),
+                        "auth.login.mfa_required",
+                        Some(("user", &user.id)),
+                        serde_json::json!({}),
+                    )
+                    .await;
+                    let mut resp = Json(serde_json::json!({
+                        "mfa_required": true,
+                        "next_path": "/login/mfa"
+                    }))
+                    .into_response();
+                    append_header(&mut resp, header::SET_COOKIE, &cookie);
+                    resp
+                }
                 Err(e) => {
                     audit_request(
                         &s,
@@ -3781,6 +3956,160 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .await;
                     e.into_response()
                 }
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/auth/mfa/verify", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct MfaCode {
+                code: String,
+            }
+            let body: MfaCode = match req.json() {
+                Ok(body) => body,
+                Err(error) => return error.into_response(),
+            };
+            match complete_mfa_login(&s, &req, &body.code).await {
+                Ok((user, cookie)) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&user.id),
+                        "auth.login.mfa_success",
+                        Some(("user", &user.id)),
+                        serde_json::json!({}),
+                    )
+                    .await;
+                    let next_path = if user_needs_onboarding(&s, &user).await {
+                        "/onboarding"
+                    } else {
+                        "/inbox"
+                    };
+                    let mut response = Json(serde_json::json!({
+                        "user": user,
+                        "next_path": next_path
+                    }))
+                    .into_response();
+                    append_header(&mut response, header::SET_COOKIE, &cookie);
+                    append_header(
+                        &mut response,
+                        header::SET_COOKIE,
+                        &clear_session_cookie(MFA_CHALLENGE_COOKIE, s.secure_cookies),
+                    );
+                    response
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/auth/step-up", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct StepUpInput {
+                password: String,
+                #[serde(default)]
+                code: Option<String>,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let Some(session_token) = req.cookie(DEFAULT_SESSION_COOKIE) else {
+                return GolError::Unauthorized("step_up_required".to_owned()).into_response();
+            };
+            let input: StepUpInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            let Some(row) = (match s
+                .db
+                .query_one(
+                    "SELECT password_hash FROM users WHERE id = ?",
+                    &[gol::db::SqlValue::from(user.id.as_str())],
+                )
+                .await
+            {
+                Ok(row) => row,
+                Err(error) => return error.into_response(),
+            }) else {
+                return GolError::Unauthorized("invalid credentials".to_owned()).into_response();
+            };
+            let password_hash = match row.text("password_hash") {
+                Ok(hash) => hash,
+                Err(error) => return error.into_response(),
+            };
+            if !password::verify_password(&input.password, &password_hash).unwrap_or(false) {
+                return GolError::Unauthorized("invalid credentials".to_owned()).into_response();
+            }
+            let mfa_enabled = match s
+                .db
+                .query_one(
+                    "SELECT enabled FROM user_mfa WHERE user_id = ?",
+                    &[gol::db::SqlValue::from(user.id.as_str())],
+                )
+                .await
+            {
+                Ok(row) => row.is_some_and(|row| row.bool("enabled").unwrap_or(false)),
+                Err(error) => return error.into_response(),
+            };
+            if mfa_enabled {
+                let Some(code) = input.code.as_deref() else {
+                    return GolError::Unauthorized("additional verification required".to_owned())
+                        .into_response();
+                };
+                match verify_mfa_or_recovery(s.db.as_ref(), &user.id, code, s.clock.now_unix())
+                    .await
+                {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        return GolError::Unauthorized("invalid verification code".to_owned())
+                            .into_response();
+                    }
+                    Err(error) => return error.into_response(),
+                }
+            }
+            let session_hash = password::hash_token_sha256(&session_token);
+            let now = s.clock.now_unix();
+            let id = match password::generate_opaque_token("stepup") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            if let Err(error) =
+                s.db.execute(
+                    "DELETE FROM auth_step_ups WHERE user_id = ? AND session_hash = ?",
+                    &[
+                        gol::db::SqlValue::from(user.id.as_str()),
+                        gol::db::SqlValue::from(session_hash.as_str()),
+                    ],
+                )
+                .await
+            {
+                return error.into_response();
+            }
+            match s
+                .db
+                .execute(
+                    "INSERT INTO auth_step_ups (id, user_id, session_hash, verified_at, expires_at)
+                     VALUES (?, ?, ?, ?, ?)",
+                    &[
+                        gol::db::SqlValue::from(id.as_str()),
+                        gol::db::SqlValue::from(user.id.as_str()),
+                        gol::db::SqlValue::from(session_hash.as_str()),
+                        gol::db::SqlValue::from(now),
+                        gol::db::SqlValue::from(now.saturating_add(STEP_UP_TTL_SECS)),
+                    ],
+                )
+                .await
+            {
+                Ok(_) => Json(serde_json::json!({ "expires_at": now + STEP_UP_TTL_SECS }))
+                    .into_response(),
+                Err(error) => error.into_response(),
             }
         }
     })?;
@@ -4719,7 +5048,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 expires_in_days: Option<i64>,
             }
             const VALID_SCOPES: &[&str] = &[
-                "messages:read", "messages:write", "send", "contacts", "calendar", "drive", "jmap",
+                "messages:read",
+                "messages:write",
+                "send",
+                "contacts",
+                "calendar",
+                "drive",
+                "jmap",
+                "mcp",
             ];
             let user = match authenticate(&s, &req).await {
                 Ok(user) => user,
@@ -6448,7 +6784,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 }
             };
             match perform_login(&s, &payload.email, &payload.password).await {
-                Ok((user, cookie)) => {
+                Ok(LoginOutcome::Authenticated(user, cookie)) => {
                     audit_request(
                         &s,
                         &req,
@@ -6464,6 +6800,20 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         "/inbox"
                     };
                     let mut resp = Redirect::see_other(target).into_response();
+                    append_header(&mut resp, header::SET_COOKIE, &cookie);
+                    resp
+                }
+                Ok(LoginOutcome::MfaRequired(user, cookie)) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&user.id),
+                        "auth.login.mfa_required",
+                        Some(("user", &user.id)),
+                        serde_json::json!({}),
+                    )
+                    .await;
+                    let mut resp = Redirect::see_other("/login/mfa").into_response();
                     append_header(&mut resp, header::SET_COOKIE, &cookie);
                     resp
                 }
@@ -12865,6 +13215,69 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
 
     // GET /login (alias for sign-in page)
     let s = Arc::clone(&state);
+    let router = router.get("/login/mfa", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let Some(challenge) = req.cookie(MFA_CHALLENGE_COOKIE) else {
+                return Redirect::see_other("/login").into_response();
+            };
+            let hash = password::hash_token_sha256(&challenge);
+            match s
+                .db
+                .query_one(
+                    "SELECT id FROM login_mfa_challenges
+                     WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? AND attempts < 5",
+                    &[
+                        gol::db::SqlValue::from(hash.as_str()),
+                        gol::db::SqlValue::from(s.clock.now_unix()),
+                    ],
+                )
+                .await
+            {
+                Ok(Some(_)) => Html(
+                    r#"<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Verify sign-in — mail-gol</title><link rel="stylesheet" href="/static/app.css"></head><body><main class="login-shell"><section class="login-card"><h1>Verify it’s you</h1><p class="login-sub">Enter an authenticator code or a recovery code to finish signing in.</p><form method="post" action="/login/mfa" class="form-stack"><label class="field-label" for="code">Verification code</label><input class="input" id="code" name="code" autocomplete="one-time-code" inputmode="numeric" required autofocus><button class="pill-btn primary" type="submit">Continue</button></form></section></main></body></html>"#.to_owned(),
+                )
+                .into_response(),
+                Ok(None) => Redirect::see_other("/login").into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/login/mfa", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct MfaCode {
+                code: String,
+            }
+            let body: MfaCode = match req.form() {
+                Ok(body) => body,
+                Err(_) => return Redirect::see_other("/login").into_response(),
+            };
+            match complete_mfa_login(&s, &req, &body.code).await {
+                Ok((user, cookie)) => {
+                    let target = if user_needs_onboarding(&s, &user).await {
+                        "/onboarding"
+                    } else {
+                        "/inbox"
+                    };
+                    let mut response = Redirect::see_other(target).into_response();
+                    append_header(&mut response, header::SET_COOKIE, &cookie);
+                    append_header(
+                        &mut response,
+                        header::SET_COOKIE,
+                        &clear_session_cookie(MFA_CHALLENGE_COOKIE, s.secure_cookies),
+                    );
+                    response
+                }
+                Err(_) => Redirect::see_other("/login/mfa?error=1").into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
     let router = router.get("/login", move |req| {
         let s = Arc::clone(&s);
         async move {
@@ -12881,5 +13294,6 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
+    let router = crate::api_v1::register(router, Arc::clone(&state))?;
     Ok(router)
 }

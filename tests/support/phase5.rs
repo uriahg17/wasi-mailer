@@ -101,3 +101,14 @@ pub async fn login(app: &TestApp, email: &str) -> String {
         .await;
     TestApp::extract_cookie(&response, DEFAULT_SESSION_COOKIE).expect("session cookie")
 }
+
+pub async fn step_up(app: &TestApp, cookie: &str) {
+    let response = app
+        .post_json(
+            "/api/auth/step-up",
+            &serde_json::json!({"password": DEMO_PASSWORD}),
+            &[("cookie", cookie), ("origin", "http://localhost:8787")],
+        )
+        .await;
+    assert_eq!(response.status(), http::StatusCode::OK);
+}

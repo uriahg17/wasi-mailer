@@ -554,3 +554,149 @@ async fn password_reset_token_expiry_and_rate_limit_are_enforced() {
         }
     }
 }
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "MFA challenge fixtures need actionable failures"
+)]
+async fn login_mfa_blocks_pre_factor_access_and_consumes_challenge() {
+    let harness = support::setup().await;
+    let secret = mail_gol::mfa::base32_encode(b"01234567890123456789");
+    harness
+        .db
+        .execute(
+            "INSERT INTO user_mfa (user_id, totp_secret_b32, enabled, created_at, verified_at)
+             VALUES ('usr_alice', ?, 1, 1, 1)",
+            &[SqlValue::from(secret.as_str())],
+        )
+        .await
+        .expect("enable TOTP");
+    let login = harness
+        .app
+        .post_json(
+            "/api/auth/login",
+            &serde_json::json!({
+                "email": DEMO_ALICE_EMAIL,
+                "password": mail_gol::seed::DEMO_PASSWORD
+            }),
+            &[],
+        )
+        .await;
+    assert_eq!(login.status(), StatusCode::OK);
+    let login_json: serde_json::Value =
+        serde_json::from_slice(login.body()).expect("login response JSON");
+    assert_eq!(login_json["mfa_required"], true);
+    let challenge = TestApp::extract_cookie(&login, "mail_gol_mfa_challenge")
+        .expect("pre-MFA challenge cookie");
+    assert!(TestApp::extract_cookie(&login, gol::auth::DEFAULT_SESSION_COOKIE).is_none());
+    let pre_mfa_inbox = harness.app.get("/inbox", &[("cookie", &challenge)]).await;
+    assert_eq!(pre_mfa_inbox.status(), StatusCode::FOUND);
+    assert_eq!(
+        pre_mfa_inbox
+            .headers()
+            .get(http::header::LOCATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("/")
+    );
+
+    let secret_bytes = mail_gol::mfa::base32_decode(&secret).expect("decode TOTP secret");
+    let code =
+        mail_gol::mfa::generate_totp(&secret_bytes, 1_764_690_000).expect("current TOTP code");
+    let verified = harness
+        .app
+        .post_json(
+            "/api/auth/mfa/verify",
+            &serde_json::json!({"code": code}),
+            &[("cookie", &challenge), ("origin", "http://localhost:8787")],
+        )
+        .await;
+    assert_eq!(verified.status(), StatusCode::OK);
+    assert!(TestApp::extract_cookie(&verified, gol::auth::DEFAULT_SESSION_COOKIE).is_some());
+    let reused = harness
+        .app
+        .post_json(
+            "/api/auth/mfa/verify",
+            &serde_json::json!({
+                "code": mail_gol::mfa::generate_totp(&secret_bytes, 1_764_690_000)
+                    .expect("current TOTP code")
+            }),
+            &[("cookie", &challenge), ("origin", "http://localhost:8787")],
+        )
+        .await;
+    assert_eq!(reused.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "step-up fixtures need actionable failures"
+)]
+async fn step_up_guards_sensitive_routes_and_expires_after_ten_minutes() {
+    let harness = support::setup().await;
+    let cookie = support::login(&harness.app, DEMO_ALICE_EMAIL).await;
+    let origin = ("origin", "http://localhost:8787");
+    let requests = [
+        ("POST", "/api/settings/password"),
+        ("POST", "/api/settings/api-keys"),
+        ("POST", "/api/admin/api-keys"),
+        ("POST", "/api/mfa/totp/disable"),
+        ("PUT", "/api/admin/domains/dom_demo/providers"),
+        ("POST", "/api/admin/backup/restore"),
+        ("POST", "/api/admin/backups/restore"),
+    ];
+    for (method, path) in requests {
+        let response = harness
+            .app
+            .request(
+                Method::from_bytes(method.as_bytes()).expect("HTTP method"),
+                path,
+                &[("cookie", &cookie), origin],
+                Bytes::from_static(b"{}"),
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        let body: serde_json::Value = serde_json::from_slice(response.body()).expect("error JSON");
+        assert!(
+            body["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("step_up_required")),
+            "{path}: {body}"
+        );
+    }
+
+    let confirmed = harness
+        .app
+        .post_json(
+            "/api/auth/step-up",
+            &serde_json::json!({"password": mail_gol::seed::DEMO_PASSWORD}),
+            &[("cookie", &cookie), origin],
+        )
+        .await;
+    assert_eq!(confirmed.status(), StatusCode::OK);
+    let session_hash = gol::auth::password::hash_token_sha256(
+        cookie
+            .split_once('=')
+            .map_or(cookie.as_str(), |(_, value)| value),
+    );
+    harness
+        .db
+        .execute(
+            "UPDATE auth_step_ups SET expires_at = ? WHERE session_hash = ?",
+            &[
+                SqlValue::from(1_764_689_999_i64),
+                SqlValue::from(session_hash.as_str()),
+            ],
+        )
+        .await
+        .expect("expire step-up");
+    let expired = harness
+        .app
+        .post_json(
+            "/api/settings/api-keys",
+            &serde_json::json!({}),
+            &[("cookie", &cookie), origin],
+        )
+        .await;
+    assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
+}

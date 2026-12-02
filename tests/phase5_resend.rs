@@ -43,6 +43,7 @@ fn svix_signature(secret: &str, id: &str, timestamp: &str, body: &[u8]) -> Strin
 async fn resend_inbound_verifies_svix_before_mock_fetch_and_enqueues_raw_email() {
     let harness = support::setup().await;
     let admin = support::login(&harness.app, DEMO_ALICE_EMAIL).await;
+    support::step_up(&harness.app, &admin).await;
     let webhook_secret = "whsec_ZmFrZS1yZXNlbmQta2V5";
     let configured = harness
         .app
