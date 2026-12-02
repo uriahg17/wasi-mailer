@@ -1773,4 +1773,69 @@ CREATE TABLE outbound_jobs (
 ",
         ),
     },
+    Migration {
+        version: "0023",
+        name: "phase_7_auth_flows",
+        sqlite_sql: r"
+CREATE TABLE invites (
+    id TEXT PRIMARY KEY NOT NULL,
+    token_hash TEXT NOT NULL UNIQUE,
+    email TEXT,
+    created_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER
+);
+CREATE INDEX idx_invites_expiry ON invites(expires_at, used_at);
+
+CREATE TABLE password_reset_tokens (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER
+);
+CREATE INDEX idx_password_reset_user ON password_reset_tokens(user_id, expires_at);
+
+CREATE TABLE login_mfa_challenges (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    token_hash TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE auth_step_ups (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    session_hash TEXT NOT NULL,
+    verified_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL,
+    UNIQUE(user_id, session_hash)
+);
+CREATE INDEX idx_auth_step_ups_expiry ON auth_step_ups(expires_at);
+",
+        postgres_sql: Some(
+            r"
+CREATE TABLE IF NOT EXISTS invites (id TEXT PRIMARY KEY NOT NULL, token_hash TEXT NOT NULL UNIQUE, email TEXT, created_by TEXT REFERENCES users(id) ON DELETE SET NULL, created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, used_at BIGINT);
+CREATE INDEX IF NOT EXISTS idx_invites_expiry ON invites(expires_at, used_at);
+CREATE TABLE IF NOT EXISTS password_reset_tokens (id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, token_hash TEXT NOT NULL UNIQUE, created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, used_at BIGINT);
+CREATE INDEX IF NOT EXISTS idx_password_reset_user ON password_reset_tokens(user_id, expires_at);
+CREATE TABLE IF NOT EXISTS login_mfa_challenges (id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, token_hash TEXT NOT NULL UNIQUE, created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, used_at BIGINT, attempts BIGINT NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS auth_step_ups (id TEXT PRIMARY KEY NOT NULL, user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE, session_hash TEXT NOT NULL, verified_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, UNIQUE(user_id, session_hash));
+CREATE INDEX IF NOT EXISTS idx_auth_step_ups_expiry ON auth_step_ups(expires_at);
+",
+        ),
+        mysql_sql: Some(
+            r"
+CREATE TABLE invites (id VARCHAR(64) PRIMARY KEY NOT NULL, token_hash VARCHAR(64) NOT NULL UNIQUE, email VARCHAR(255), created_by VARCHAR(64) NULL, created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, used_at BIGINT NULL, INDEX idx_invites_expiry (expires_at, used_at), FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE SET NULL);
+CREATE TABLE password_reset_tokens (id VARCHAR(64) PRIMARY KEY NOT NULL, user_id VARCHAR(64) NOT NULL, token_hash VARCHAR(64) NOT NULL UNIQUE, created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, used_at BIGINT NULL, INDEX idx_password_reset_user (user_id, expires_at), FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE);
+CREATE TABLE login_mfa_challenges (id VARCHAR(64) PRIMARY KEY NOT NULL, user_id VARCHAR(64) NOT NULL, token_hash VARCHAR(64) NOT NULL UNIQUE, created_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, used_at BIGINT NULL, attempts BIGINT NOT NULL DEFAULT 0, FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE);
+CREATE TABLE auth_step_ups (id VARCHAR(64) PRIMARY KEY NOT NULL, user_id VARCHAR(64) NOT NULL, session_hash VARCHAR(64) NOT NULL, verified_at BIGINT NOT NULL, expires_at BIGINT NOT NULL, UNIQUE KEY uq_auth_step_up_session (user_id, session_hash), INDEX idx_auth_step_ups_expiry (expires_at), FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE);
+",
+        ),
+    },
 ];

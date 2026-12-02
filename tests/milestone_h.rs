@@ -70,7 +70,11 @@ async fn login(app: &TestApp, email: &str) -> String {
 
 #[test]
 fn all_migrations_ship_sqlite_postgres_and_mysql_dialects() {
-    assert_eq!(MIGRATIONS.len(), 22);
+    assert_eq!(MIGRATIONS.len(), 23);
+    assert_eq!(
+        MIGRATIONS.last().map(|migration| migration.version),
+        Some("0023")
+    );
     for m in MIGRATIONS {
         assert!(
             !m.sqlite_sql.trim().is_empty(),
@@ -87,6 +91,29 @@ fn all_migrations_ship_sqlite_postgres_and_mysql_dialects() {
             "missing mysql_sql on {}",
             m.version
         );
+    }
+    for auth_migration in MIGRATIONS
+        .iter()
+        .filter(|migration| migration.version == "0023")
+    {
+        for table in [
+            "invites",
+            "password_reset_tokens",
+            "login_mfa_challenges",
+            "auth_step_ups",
+        ] {
+            assert!(auth_migration.sqlite_sql.contains(table));
+            assert!(
+                auth_migration
+                    .postgres_sql
+                    .is_some_and(|sql| sql.contains(table))
+            );
+            assert!(
+                auth_migration
+                    .mysql_sql
+                    .is_some_and(|sql| sql.contains(table))
+            );
+        }
     }
 }
 
@@ -180,6 +207,11 @@ async fn admin_backup_export_restore_and_mbox_import() {
         doc.additional_tables
             .iter()
             .any(|table| table.table == "webhook_deliveries")
+    );
+    assert!(
+        doc.additional_tables
+            .iter()
+            .any(|table| table.table == "invites")
     );
 
     // Restore into a completely fresh SQLite DB and verify round-trip
