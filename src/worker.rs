@@ -14,7 +14,7 @@ use gol::storage::r2::R2Store;
 use worker::MessageExt;
 
 use crate::import::process_import_job_chunk;
-use crate::inbound::{InboundJob, ingest_raw_email, process_inbound_job_with_transport};
+use crate::inbound::{InboundJob, ingest_raw_email, process_inbound_job_with_transport_and_secret};
 use crate::routes::{AppState, Clock, build_router};
 
 struct WorkersMailTransport(worker::SendEmail);
@@ -125,6 +125,12 @@ pub async fn queue(
     let store = R2Store::new(env.bucket("BUCKET")?);
     let mail_transport = WorkersMailTransport(env.send_email("OUTBOUND_EMAIL")?);
     let import_queue = WorkersQueueProducer::new(env.queue("INBOUND_QUEUE")?);
+    let app_secret = env
+        .secret("APP_SECRET")
+        .ok()
+        .map(|value| value.to_string())
+        .or_else(|| env.var("APP_SECRET").ok().map(|value| value.to_string()));
+    let secret_key = crate::secret_box::key_from_secret(app_secret.as_deref());
 
     for msg in batch.messages()? {
         let payload_str = msg
@@ -132,6 +138,60 @@ pub async fn queue(
             .get("payload")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload_str)
+            && value.get("kind").and_then(serde_json::Value::as_str) == Some("webhook_retry")
+        {
+            let Some(delivery_id) = value.get("delivery_id").and_then(serde_json::Value::as_str)
+            else {
+                msg.ack();
+                continue;
+            };
+            let now = (worker::Date::now().as_millis() / 1_000) as i64;
+            let Some(row) = db.query_one(
+                "SELECT next_attempt_at FROM webhook_deliveries WHERE id = ? AND status = 'pending'",
+                &[gol::db::SqlValue::from(delivery_id)],
+            ).await.ok().flatten() else {
+                msg.ack();
+                continue;
+            };
+            if row
+                .opt_i64("next_attempt_at")
+                .ok()
+                .flatten()
+                .is_some_and(|due| due > now)
+            {
+                msg.retry();
+                continue;
+            }
+            let http = gol::http_client::WorkersHttpClient;
+            match crate::webhooks::dispatch_delivery(&db, &http, &secret_key, delivery_id, now)
+                .await
+            {
+                Ok(()) => {
+                    if let Ok(Some(next)) = db.query_one(
+                        "SELECT next_attempt_at FROM webhook_deliveries WHERE id = ? AND status = 'pending'",
+                        &[gol::db::SqlValue::from(delivery_id)],
+                    ).await {
+                        let delay = next.opt_i64("next_attempt_at").ok().flatten()
+                            .map(|due| due.saturating_sub(now).max(0)).unwrap_or(0);
+                        let payload = serde_json::json!({
+                            "kind":"webhook_retry",
+                            "delivery_id":delivery_id,
+                            "delaySeconds":delay
+                        });
+                        if let Ok(payload) = serde_json::to_vec(&payload) {
+                            if import_queue.enqueue("inbound", Bytes::from(payload), None).await.is_err() {
+                                msg.retry();
+                                continue;
+                            }
+                        }
+                    }
+                    msg.ack();
+                }
+                Err(_) => msg.retry(),
+            }
+            continue;
+        }
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload_str)
             && value.get("kind").and_then(serde_json::Value::as_str) == Some("import")
         {
@@ -162,7 +222,23 @@ pub async fn queue(
             msg.ack();
             continue;
         };
-        match process_inbound_job_with_transport(&db, &store, &job, Some(&mail_transport)).await {
+        let result = process_inbound_job_with_transport_and_secret(
+            &db,
+            &store,
+            &job,
+            Some(&mail_transport),
+            &secret_key,
+        )
+        .await;
+        if matches!(&result, Ok(QueueOutcome::Ack)) {
+            let _ = crate::webhooks::enqueue_retries(
+                &db,
+                &import_queue,
+                (worker::Date::now().as_millis() / 1_000) as i64,
+            )
+            .await;
+        }
+        match result {
             Ok(QueueOutcome::Ack | QueueOutcome::DeadLetter { .. }) => msg.ack(),
             Ok(QueueOutcome::Retry { .. }) | Err(_) => msg.retry(),
         }

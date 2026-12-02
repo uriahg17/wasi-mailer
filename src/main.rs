@@ -46,6 +46,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ),
         allowed_origins: vec![format!("http://{addr}")],
     });
+    let retry_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(10));
+        loop {
+            timer.tick().await;
+            if let Ok(http) = mail_gol::webhooks::runtime_http_client() {
+                let _ = mail_gol::webhooks::retry_due(
+                    retry_state.db.as_ref(),
+                    http.as_ref(),
+                    &retry_state.secret_key,
+                    retry_state.clock.now_unix(),
+                )
+                .await;
+            }
+        }
+    });
     let router = Arc::new(build_router(state)?);
     eprintln!(
         "mail-gol listening on http://{addr} (demo login: alice@example.test / demo-password-123)"

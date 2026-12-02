@@ -29,6 +29,7 @@ pub mod spam;
 pub mod threading;
 pub mod trash;
 pub mod views;
+pub mod webhooks;
 
 #[cfg(feature = "workers")]
 pub mod worker;

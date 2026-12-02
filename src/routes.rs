@@ -707,11 +707,50 @@ async fn audit_request(
         actor,
         action,
         target,
-        meta,
+        meta.clone(),
         request_ip(req),
         state.clock.now_unix(),
     )
     .await;
+    let webhook_event = match action {
+        "admin.mailbox.create" => Some("mailbox.created"),
+        "admin.user.create" => Some("account.created"),
+        _ => None,
+    };
+    if let Some(event) = webhook_event {
+        publish_webhook_event(
+            state,
+            event,
+            serde_json::json!({
+                "action": action,
+                "actor_id": actor,
+                "target": target.map(|(kind, id)| serde_json::json!({ "kind": kind, "id": id })),
+                "metadata": meta,
+            }),
+        )
+        .await;
+    }
+}
+
+async fn publish_webhook_event(state: &AppState, event: &str, payload: serde_json::Value) {
+    let Ok(http) = crate::webhooks::runtime_http_client() else {
+        return;
+    };
+    let now = state.clock.now_unix();
+    if crate::webhooks::dispatch_event(
+        state.db.as_ref(),
+        http.as_ref(),
+        &state.secret_key,
+        event,
+        &payload,
+        now,
+    )
+    .await
+    .is_ok()
+    {
+        let _ =
+            crate::webhooks::enqueue_retries(state.db.as_ref(), state.queue.as_ref(), now).await;
+    }
 }
 
 async fn apply_message_action(
@@ -4075,6 +4114,16 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                             timestamp: now,
                         })
                         .await;
+                    publish_webhook_event(
+                        &s,
+                        "message.sent",
+                        serde_json::json!({
+                            "id": res.id,
+                            "thread_id": res.thread_id,
+                            "mailbox_id": input.mailbox_id,
+                        }),
+                    )
+                    .await;
                     let mut resp = Json(res).into_response();
                     *resp.status_mut() = StatusCode::CREATED;
                     resp
@@ -7443,6 +7492,266 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .unwrap_or(true),
             };
             Html(render_drive_page(&ctx, &files)).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/webhooks", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            match s.db.query(
+                "SELECT id, name, target_url, events_json, enabled, created_at FROM webhooks ORDER BY created_at DESC",
+                &[],
+            ).await {
+                Ok(rows) => Json(serde_json::json!({ "webhooks": rows.into_iter().map(|row| serde_json::json!({
+                    "id": row.text("id").unwrap_or_default(),
+                    "name": row.text("name").unwrap_or_default(),
+                    "target_url": row.text("target_url").unwrap_or_default(),
+                    "events": serde_json::from_str::<Vec<String>>(&row.text("events_json").unwrap_or_default()).unwrap_or_default(),
+                    "enabled": row.bool("enabled").unwrap_or(false),
+                    "created_at": row.i64("created_at").unwrap_or(0),
+                })).collect::<Vec<_>>() })).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/webhooks", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let input: serde_json::Value = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            let name = input["name"].as_str().unwrap_or_default().trim();
+            let endpoint = input["target_url"].as_str().unwrap_or_default().trim();
+            let events = input["events"].as_array().cloned().unwrap_or_default()
+                .into_iter().filter_map(|event| event.as_str().map(str::to_owned)).collect::<Vec<_>>();
+            let allowed = ["message.received", "message.sent", "message.bounced", "mailbox.created", "account.created"];
+            if name.is_empty() || !crate::webhooks::valid_endpoint(endpoint)
+                || events.is_empty() || events.iter().any(|event| !allowed.contains(&event.as_str()))
+            {
+                return settings_validation_response("webhook", "requires a name, HTTPS/localhost URL, and supported events");
+            }
+            let id = match password::generate_opaque_token("whk") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            let secret = match password::generate_opaque_token("wsec") {
+                Ok(secret) => secret,
+                Err(error) => return error.into_response(),
+            };
+            let encrypted = match crate::secret_box::encrypt(&s.secret_key, &secret) {
+                Ok(value) => value,
+                Err(error) => return error.into_response(),
+            };
+            let events_json = serde_json::to_string(&events).unwrap_or_else(|_| "[]".to_owned());
+            let now = s.clock.now_unix();
+            match s.db.execute(
+                "INSERT INTO webhooks (id, name, target_url, secret_box, events_json, enabled, retry_limit, created_at, updated_at) VALUES (?, ?, ?, ?, ?, TRUE, 6, ?, ?)",
+                &[
+                    gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(name),
+                    gol::db::SqlValue::from(endpoint), gol::db::SqlValue::from(encrypted.as_str()),
+                    gol::db::SqlValue::from(events_json.as_str()), gol::db::SqlValue::from(now),
+                    gol::db::SqlValue::from(now),
+                ],
+            ).await {
+                Ok(_) => {
+                    audit_request(&s, &req, Some(&actor.id), "admin.webhook.create", Some(("webhook", &id)), serde_json::json!({})).await;
+                    let mut response = Json(serde_json::json!({ "id": id, "secret": secret })).into_response();
+                    *response.status_mut() = StatusCode::CREATED;
+                    response
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.put("/api/admin/webhooks/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: serde_json::Value = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            let name = input["name"].as_str().unwrap_or_default().trim();
+            let endpoint = input["target_url"].as_str().unwrap_or_default().trim();
+            let events = input["events"].as_array().cloned().unwrap_or_default()
+                .into_iter().filter_map(|event| event.as_str().map(str::to_owned)).collect::<Vec<_>>();
+            let enabled = input["enabled"].as_bool().unwrap_or(true);
+            let allowed = ["message.received", "message.sent", "message.bounced", "mailbox.created", "account.created"];
+            if name.is_empty() || !crate::webhooks::valid_endpoint(endpoint)
+                || events.is_empty() || events.iter().any(|event| !allowed.contains(&event.as_str()))
+            {
+                return settings_validation_response("webhook", "requires a name, HTTPS/localhost URL, and supported events");
+            }
+            let events_json = serde_json::to_string(&events).unwrap_or_else(|_| "[]".to_owned());
+            match s.db.execute(
+                "UPDATE webhooks SET name = ?, target_url = ?, events_json = ?, enabled = ?, updated_at = ? WHERE id = ?",
+                &[
+                    gol::db::SqlValue::from(name), gol::db::SqlValue::from(endpoint),
+                    gol::db::SqlValue::from(events_json.as_str()), gol::db::SqlValue::from(enabled),
+                    gol::db::SqlValue::from(s.clock.now_unix()), gol::db::SqlValue::from(id.as_str()),
+                ],
+            ).await {
+                Ok(0) => GolError::NotFound("webhook not found".to_owned()).into_response(),
+                Ok(_) => {
+                    audit_request(&s, &req, Some(&actor.id), "admin.webhook.update", Some(("webhook", &id)), serde_json::json!({ "enabled": enabled })).await;
+                    Json(serde_json::json!({ "updated": true })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/admin/webhooks/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match s
+                .db
+                .execute(
+                    "DELETE FROM webhooks WHERE id = ?",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                )
+                .await
+            {
+                Ok(0) => GolError::NotFound("webhook not found".to_owned()).into_response(),
+                Ok(_) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&actor.id),
+                        "admin.webhook.delete",
+                        Some(("webhook", &id)),
+                        serde_json::json!({}),
+                    )
+                    .await;
+                    Json(serde_json::json!({ "deleted": true })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/webhooks/:id/deliveries", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match s.db.query(
+                "SELECT id, event_type, payload_json, status, attempts, next_attempt_at, response_code, response_body, created_at, delivered_at FROM webhook_deliveries WHERE webhook_id = ? ORDER BY created_at DESC LIMIT 100",
+                &[gol::db::SqlValue::from(id.as_str())],
+            ).await {
+                Ok(rows) => Json(serde_json::json!({ "deliveries": rows.into_iter().map(|row| serde_json::json!({
+                    "id": row.text("id").unwrap_or_default(), "event": row.text("event_type").unwrap_or_default(),
+                    "payload": row.text("payload_json").unwrap_or_default(), "status": row.text("status").unwrap_or_default(),
+                    "attempts": row.i64("attempts").unwrap_or(0), "next_attempt_at": row.opt_i64("next_attempt_at").ok().flatten(),
+                    "response_code": row.opt_i64("response_code").ok().flatten(), "response_body": row.opt_text("response_body").ok().flatten(),
+                    "created_at": row.i64("created_at").unwrap_or(0), "delivered_at": row.opt_i64("delivered_at").ok().flatten(),
+                })).collect::<Vec<_>>() })).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/webhooks/:id/test", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let webhook_id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let delivery_id = match password::generate_opaque_token("whd") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            let now = s.clock.now_unix();
+            let payload = serde_json::json!({ "event": "ping", "created_at": now });
+            let payload = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+            match s.db.execute(
+                "INSERT INTO webhook_deliveries (id, webhook_id, event_type, payload_json, status, attempts, next_attempt_at, created_at) VALUES (?, ?, 'ping', ?, 'pending', 0, ?, ?)",
+                &[
+                    gol::db::SqlValue::from(delivery_id.as_str()), gol::db::SqlValue::from(webhook_id.as_str()),
+                    gol::db::SqlValue::from(payload.as_str()), gol::db::SqlValue::from(now), gol::db::SqlValue::from(now),
+                ],
+            ).await {
+                Ok(_) => match crate::webhooks::runtime_http_client() {
+                    Ok(http) => match crate::webhooks::dispatch_delivery(s.db.as_ref(), http.as_ref(), &s.secret_key, &delivery_id, now).await {
+                        Ok(()) => {
+                            audit_request(&s, &req, Some(&actor.id), "admin.webhook.test", Some(("webhook", &webhook_id)), serde_json::json!({})).await;
+                            Json(serde_json::json!({ "delivery_id": delivery_id })).into_response()
+                        }
+                        Err(error) => error.into_response(),
+                    },
+                    Err(error) => error.into_response(),
+                },
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/webhooks/deliveries/:id/retry", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let now = s.clock.now_unix();
+            match s.db.execute(
+                "UPDATE webhook_deliveries SET status = 'pending', next_attempt_at = ?, attempts = 0 WHERE id = ? AND status != 'delivered'",
+                &[gol::db::SqlValue::from(now), gol::db::SqlValue::from(id.as_str())],
+            ).await {
+                Ok(0) => return GolError::NotFound("retryable webhook delivery not found".to_owned()).into_response(),
+                Ok(_) => {}
+                Err(error) => return error.into_response(),
+            }
+            match crate::webhooks::runtime_http_client() {
+                Ok(http) => match crate::webhooks::dispatch_delivery(s.db.as_ref(), http.as_ref(), &s.secret_key, &id, now).await {
+                    Ok(()) => {
+                        audit_request(&s, &req, Some(&actor.id), "admin.webhook.retry", Some(("webhook_delivery", &id)), serde_json::json!({})).await;
+                        Json(serde_json::json!({ "retried": true })).into_response()
+                    }
+                    Err(error) => error.into_response(),
+                },
+                Err(error) => error.into_response(),
+            }
         }
     })?;
 

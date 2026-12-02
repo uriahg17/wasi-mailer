@@ -251,6 +251,18 @@ pub async fn process_inbound_job_with_transport(
     job: &InboundJob,
     mail_transport: Option<&dyn MailTransport>,
 ) -> Result<QueueOutcome> {
+    let secret_key = crate::secret_box::key_from_secret(None);
+    process_inbound_job_with_transport_and_secret(db, store, job, mail_transport, &secret_key).await
+}
+
+/// Processes an inbound job with the configured secret key for webhook delivery.
+pub async fn process_inbound_job_with_transport_and_secret(
+    db: &dyn Database,
+    store: &dyn ObjectStore,
+    job: &InboundJob,
+    mail_transport: Option<&dyn MailTransport>,
+    secret_key: &[u8; 32],
+) -> Result<QueueOutcome> {
     // 1. Idempotency check
     if let Some(existing) = db
         .query_one(
@@ -652,6 +664,17 @@ pub async fn process_inbound_job_with_transport(
         "subject": subject,
         "sender": sender_name,
     });
+    if let Ok(http) = crate::webhooks::runtime_http_client() {
+        let _ = crate::webhooks::dispatch_event(
+            db,
+            http.as_ref(),
+            secret_key,
+            "message.received",
+            &notification_payload,
+            job.received_at,
+        )
+        .await;
+    }
     let notification_payload = serde_json::to_string(&notification_payload)
         .map_err(|error| GolError::Internal(format!("serialize realtime event failed: {error}")))?;
     let notification_id = job.idempotency_key.as_str();

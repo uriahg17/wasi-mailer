@@ -254,6 +254,124 @@ async fn general_policy_blocks_oversize_mail_and_flagged_attachments() {
     clippy::expect_used,
     reason = "test fixture failures need contextual diagnostics"
 )]
+async fn webhook_admin_crud_ping_retry_and_audit_are_admin_only() {
+    let (app, db, _) = setup().await;
+    let admin = login(&app, DEMO_ALICE_EMAIL).await;
+    let member = login(&app, DEMO_BOB_EMAIL).await;
+    let origin = "http://localhost:8787";
+    assert_eq!(
+        app.get("/api/admin/webhooks", &[("cookie", &member)])
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let input = serde_json::json!({
+        "name":"Local integration hook",
+        "target_url":"http://127.0.0.1:1/hook",
+        "events":["message.received"]
+    });
+    assert_eq!(
+        app.post_json(
+            "/api/admin/webhooks",
+            &input,
+            &[("cookie", &member), ("origin", origin)]
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let created = app
+        .post_json(
+            "/api/admin/webhooks",
+            &input,
+            &[("cookie", &admin), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: serde_json::Value =
+        serde_json::from_slice(created.body()).expect("webhook creation response");
+    let id = created["id"].as_str().expect("webhook ID");
+    assert!(
+        created["secret"]
+            .as_str()
+            .is_some_and(|secret| secret.starts_with("wsec_"))
+    );
+    let listed = app.get("/api/admin/webhooks", &[("cookie", &admin)]).await;
+    let listed: serde_json::Value =
+        serde_json::from_slice(listed.body()).expect("webhook list response");
+    assert_eq!(listed["webhooks"][0]["id"], id);
+    assert!(listed["webhooks"][0].get("secret").is_none());
+
+    let ping = app
+        .request(
+            Method::POST,
+            &format!("/api/admin/webhooks/{id}/test"),
+            &[("cookie", &admin), ("origin", origin)],
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(ping.status(), StatusCode::OK);
+    let deliveries = app
+        .get(
+            &format!("/api/admin/webhooks/{id}/deliveries"),
+            &[("cookie", &admin)],
+        )
+        .await;
+    let deliveries: serde_json::Value =
+        serde_json::from_slice(deliveries.body()).expect("delivery list response");
+    let delivery_id = deliveries["deliveries"][0]["id"]
+        .as_str()
+        .expect("delivery ID");
+    assert_eq!(deliveries["deliveries"][0]["event"], "ping");
+    assert_eq!(deliveries["deliveries"][0]["attempts"], 1);
+
+    let retried = app
+        .request(
+            Method::POST,
+            &format!("/api/admin/webhooks/deliveries/{delivery_id}/retry"),
+            &[("cookie", &admin), ("origin", origin)],
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(retried.status(), StatusCode::OK);
+    let updated = app
+        .put_json(
+            &format!("/api/admin/webhooks/{id}"),
+            &serde_json::json!({
+                "name":"Paused hook",
+                "target_url":"http://127.0.0.1:1/hook",
+                "events":["message.received"],
+                "enabled":false
+            }),
+            &[("cookie", &admin), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(updated.status(), StatusCode::OK);
+    let deleted = app
+        .delete(
+            &format!("/api/admin/webhooks/{id}"),
+            &[("cookie", &admin), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(deleted.status(), StatusCode::OK);
+    let audit_count = db
+        .query_one(
+            "SELECT COUNT(*) AS count FROM audit_logs WHERE action IN ('admin.webhook.create', 'admin.webhook.test', 'admin.webhook.retry', 'admin.webhook.update', 'admin.webhook.delete')",
+            &[],
+        )
+        .await
+        .expect("webhook audit query")
+        .expect("webhook audit count")
+        .i64("count")
+        .expect("webhook audit count value");
+    assert_eq!(audit_count, 5);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "test fixture failures need contextual diagnostics"
+)]
 async fn account_admin_lifecycle_is_scoped_audited_and_seeds_timezone() {
     let (app, db, _) = setup().await;
     let alice = login(&app, DEMO_ALICE_EMAIL).await;

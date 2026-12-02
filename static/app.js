@@ -871,6 +871,106 @@
       };
       refreshSpam();
     }
+    const webhookForm = document.getElementById("admin-webhook-form");
+    const webhookList = document.getElementById("admin-webhook-list");
+    if (webhookList) {
+      let configuredWebhooks = [];
+      const refreshWebhooks = async () => {
+        const response = await fetch("/api/admin/webhooks");
+        if (!response.ok) {
+          webhookList.innerHTML = '<p class="settings-empty">Could not load webhooks.</p>';
+          return;
+        }
+        configuredWebhooks = (await response.json()).webhooks || [];
+        webhookList.innerHTML = configuredWebhooks.map((webhook) =>
+          '<div class="settings-list-row"><span><strong>' + esc(webhook.name) + '</strong><small>' +
+          esc(webhook.target_url) + ' · ' + esc((webhook.events || []).join(", ")) + '</small></span>' +
+          '<span class="settings-actions"><span class="status-pill ' + (webhook.enabled ? "ok" : "") + '">' +
+          (webhook.enabled ? "Enabled" : "Paused") + '</span><button class="pill-btn" type="button" data-webhook-toggle="' +
+          esc(webhook.id) + '">' + (webhook.enabled ? "Disable" : "Enable") + '</button><button class="pill-btn" type="button" data-webhook-test="' +
+          esc(webhook.id) + '">Test ping</button><button class="pill-btn" type="button" data-webhook-deliveries="' +
+          esc(webhook.id) + '">Deliveries</button><button class="pill-btn" type="button" data-webhook-delete="' +
+          esc(webhook.id) + '">Delete</button></span></div>'
+        ).join("") || '<p class="settings-empty">No webhook endpoints.</p>';
+        webhookList.querySelectorAll("[data-webhook-toggle]").forEach((button) => {
+          button.onclick = async () => {
+            const webhook = configuredWebhooks.find((entry) => entry.id === button.dataset.webhookToggle);
+            if (!webhook) return;
+            const response = await fetch("/api/admin/webhooks/" + encodeURIComponent(webhook.id), {
+              method: "PUT", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ ...webhook, enabled: !webhook.enabled }),
+            });
+            if (response.ok) refreshWebhooks();
+          };
+        });
+        webhookList.querySelectorAll("[data-webhook-delete]").forEach((button) => {
+          button.onclick = async () => {
+            if (!confirm("Delete this webhook and its delivery history?")) return;
+            const response = await fetch("/api/admin/webhooks/" + encodeURIComponent(button.dataset.webhookDelete), { method: "DELETE" });
+            if (response.ok) refreshWebhooks();
+          };
+        });
+        webhookList.querySelectorAll("[data-webhook-test]").forEach((button) => {
+          button.onclick = async () => {
+            const response = await fetch("/api/admin/webhooks/" + encodeURIComponent(button.dataset.webhookTest) + "/test", { method: "POST" });
+            if (response.ok) {
+              toast("Test ping sent");
+              loadWebhookDeliveries(button.dataset.webhookTest);
+            } else toast("Test ping failed");
+          };
+        });
+        webhookList.querySelectorAll("[data-webhook-deliveries]").forEach((button) => {
+          button.onclick = () => loadWebhookDeliveries(button.dataset.webhookDeliveries);
+        });
+      };
+      const loadWebhookDeliveries = async (id) => {
+        const drawer = document.getElementById("admin-webhook-drawer");
+        const deliveries = document.getElementById("admin-webhook-deliveries");
+        drawer.hidden = false;
+        deliveries.innerHTML = '<p class="settings-empty">Loading deliveries…</p>';
+        const response = await fetch("/api/admin/webhooks/" + encodeURIComponent(id) + "/deliveries");
+        if (!response.ok) {
+          deliveries.innerHTML = '<p class="settings-empty">Could not load deliveries.</p>';
+          return;
+        }
+        const data = await response.json();
+        deliveries.innerHTML = (data.deliveries || []).map((delivery) =>
+          '<div class="settings-list-row"><span><strong>' + esc(delivery.event) + ' · ' + esc(delivery.status) +
+          '</strong><small>Attempt ' + esc(delivery.attempts) + ' · HTTP ' + esc(delivery.response_code ?? "—") +
+          (delivery.response_body ? ' · ' + esc(delivery.response_body) : "") + '</small><details><summary>Payload</summary><pre>' +
+          esc(delivery.payload) + '</pre></details></span>' + (delivery.status !== "delivered" ?
+          '<button class="pill-btn" type="button" data-webhook-retry="' + esc(delivery.id) + '">Retry</button>' : "") + '</div>'
+        ).join("") || '<p class="settings-empty">No deliveries yet.</p>';
+        deliveries.querySelectorAll("[data-webhook-retry]").forEach((button) => {
+          button.onclick = async () => {
+            const result = await fetch("/api/admin/webhooks/deliveries/" + encodeURIComponent(button.dataset.webhookRetry) + "/retry", { method: "POST" });
+            if (result.ok) loadWebhookDeliveries(id);
+          };
+        });
+      };
+      const closeDrawer = document.getElementById("admin-webhook-drawer-close");
+      if (closeDrawer) closeDrawer.onclick = () => { document.getElementById("admin-webhook-drawer").hidden = true; };
+      if (webhookForm) webhookForm.onsubmit = async (event) => {
+        event.preventDefault();
+        const input = Object.fromEntries(new FormData(webhookForm));
+        input.events = Array.from(webhookForm.querySelectorAll('[name="event"]:checked')).map((entry) => entry.value);
+        const response = await fetch("/api/admin/webhooks", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+        });
+        if (!response.ok) { toast("Could not create webhook"); return; }
+        const created = await response.json();
+        document.getElementById("webhook-secret-value").textContent = created.secret;
+        document.getElementById("webhook-secret-dialog").showModal();
+        webhookForm.reset();
+        refreshWebhooks();
+      };
+      const secretCopy = document.getElementById("webhook-secret-copy");
+      if (secretCopy) secretCopy.onclick = async () => {
+        await navigator.clipboard.writeText(document.getElementById("webhook-secret-value").textContent || "");
+        toast("Signing secret copied");
+      };
+      refreshWebhooks();
+    }
     const createUserForm = document.getElementById("admin-create-user-form");
     if (createUserForm) {
       createUserForm.onsubmit = async (e) => {

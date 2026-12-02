@@ -167,15 +167,23 @@ pub fn render_admin_section_page(
         ),
         "webhooks" => (
             "Webhooks",
-            r#"<div class="card">
-  <h2>Outbound Webhooks</h2>
-  <p style="margin:0 0 12px;color:var(--muted)">Receive signed HTTP notifications on inbound email, outbound delivery, or bounce events.</p>
-  <form class="form-stack" onsubmit="event.preventDefault();document.getElementById('toast').textContent='Webhook endpoint saved locally';document.getElementById('toast').classList.add('show')">
-    <div><label class="field-label">Endpoint URL</label><input class="input" placeholder="https://hooks.example.test/mail-gol"></div>
-    <div><label class="field-label">Events</label><input class="input" value="message.received, message.sent, message.bounced"></div>
-    <div><button type="submit" class="pill-btn primary">Save Webhook</button></div>
+            r#"<section class="card settings-section"><header><h2>Add endpoint</h2><p>HTTPS is required except for localhost development. The signing secret is shown only once.</p></header>
+  <form id="admin-webhook-form" class="settings-stack">
+    <div class="settings-form-row"><label for="webhook-name">Name</label><input class="input" id="webhook-name" name="name" required maxlength="120" placeholder="Production notifications"></div>
+    <div class="settings-form-row"><label for="webhook-url">Endpoint URL</label><input class="input" id="webhook-url" name="target_url" type="url" required placeholder="https://hooks.example.test/mail-gol"></div>
+    <fieldset class="settings-stack"><legend>Events</legend>
+      <label><input type="checkbox" name="event" value="message.received" checked> Message received</label>
+      <label><input type="checkbox" name="event" value="message.sent" checked> Message sent</label>
+      <label><input type="checkbox" name="event" value="message.bounced"> Message bounced</label>
+      <label><input type="checkbox" name="event" value="mailbox.created"> Mailbox created</label>
+      <label><input type="checkbox" name="event" value="account.created"> Account created</label>
+    </fieldset>
+    <div><button class="pill-btn primary" type="submit">Create webhook</button></div>
   </form>
-</div>"#
+</section>
+<section class="card settings-section"><header><h2>Endpoints</h2><p>Signed requests use HMAC-SHA256 and a ten-second timeout.</p></header><div id="admin-webhook-list" class="settings-list"><p class="settings-empty">Loading endpoints…</p></div></section>
+<aside id="admin-webhook-drawer" class="card settings-section" hidden aria-label="Webhook deliveries"><div class="settings-actions"><h2>Recent deliveries</h2><button class="pill-btn" id="admin-webhook-drawer-close" type="button">Close</button></div><div id="admin-webhook-deliveries" class="settings-list"></div></aside>
+<dialog id="webhook-secret-dialog" class="card" style="width:min(520px,calc(100vw - 32px));border:1px solid var(--border);border-radius:16px;background:var(--panel);color:var(--text)"><form method="dialog"><h2>Webhook created</h2><p>Copy this signing secret now. It will not be shown again.</p><code id="webhook-secret-value"></code><div class="settings-actions"><button class="pill-btn" type="button" id="webhook-secret-copy">Copy secret</button><button class="pill-btn primary" type="submit">Done</button></div></form></dialog>"#
                 .to_owned(),
         ),
         "spam-filter" => (
