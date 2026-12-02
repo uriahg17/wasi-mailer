@@ -111,4 +111,33 @@ CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(mailbox_id, thread_id
         postgres_sql: None,
         mysql_sql: None,
     },
+    Migration {
+        version: "0003",
+        name: "inbound_routing_rules",
+        sqlite_sql: r"
+CREATE TABLE IF NOT EXISTS routing_rules (
+    id TEXT PRIMARY KEY NOT NULL,
+    domain_id TEXT REFERENCES domains(id) ON DELETE CASCADE,
+    mailbox_id TEXT REFERENCES mailboxes(id) ON DELETE CASCADE,
+    match_field TEXT NOT NULL,
+    match_value TEXT NOT NULL,
+    action TEXT NOT NULL,
+    action_value TEXT,
+    priority INTEGER NOT NULL DEFAULT 100,
+    enabled INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_routing_rules_scope ON routing_rules(enabled, priority ASC);
+
+CREATE TABLE IF NOT EXISTS inbound_events (
+    idempotency_key TEXT PRIMARY KEY NOT NULL,
+    raw_storage_key TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 1,
+    last_error TEXT,
+    created_at INTEGER NOT NULL
+);
+",
+        postgres_sql: None,
+        mysql_sql: None,
+    },
 ];

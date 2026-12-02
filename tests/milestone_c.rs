@@ -1,0 +1,295 @@
+//! Milestone C end-to-end tests: MIME ingestion, `mail-parser`, routing rules, idempotency, retries.
+
+#![allow(missing_docs)]
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use gol::db::sqlite::SqliteDatabase;
+use gol::db::{Database, SqlValue, run_migrations};
+use gol::queue::{MemoryQueue, QueueProducer};
+use gol::storage::{MemoryObjectStore, ObjectStore};
+use mail_gol::access::{MailboxPermission, resolve_mailbox_scope};
+use mail_gol::inbound::{INBOUND_QUEUE_NAME, InboundConsumer, InboundJob, ingest_raw_email};
+use mail_gol::repo::{get_attachment, get_message_detail, list_messages};
+use mail_gol::schema::MIGRATIONS;
+use mail_gol::seed::seed_demo_data;
+
+const MULTIPART_RAW_EML: &[u8] = concat!(
+    "From: External Sender <ext@sender.test>\r\n",
+    "To: alice@example.test\r\n",
+    "Subject: Re: Q4 Architecture Notes (with attachment)\r\n",
+    "Message-ID: <reply-99@sender.test>\r\n",
+    "In-Reply-To: <m1@example.test>\r\n",
+    "MIME-Version: 1.0\r\n",
+    "Content-Type: multipart/mixed; boundary=\"B1\"\r\n",
+    "\r\n",
+    "--B1\r\n",
+    "Content-Type: multipart/alternative; boundary=\"B2\"\r\n",
+    "\r\n",
+    "--B2\r\n",
+    "Content-Type: text/plain; charset=utf-8\r\n",
+    "\r\n",
+    "Plain text reply body.\r\n",
+    "--B2\r\n",
+    "Content-Type: text/html; charset=utf-8\r\n",
+    "\r\n",
+    "<p>HTML <b>reply</b></p><script>evil()</script><img src=\"https://track.test/p.png\">\r\n",
+    "--B2--\r\n",
+    "--B1\r\n",
+    "Content-Type: text/plain; name=\"notes.txt\"\r\n",
+    "Content-Disposition: attachment; filename=\"notes.txt\"\r\n",
+    "\r\n",
+    "Inbound attachment content\r\n",
+    "--B1--\r\n",
+)
+.as_bytes();
+
+async fn setup() -> (Arc<SqliteDatabase>, Arc<MemoryObjectStore>, MemoryQueue) {
+    let db = Arc::new(
+        SqliteDatabase::in_memory()
+            .ok()
+            .unwrap_or_else(|| unreachable!()),
+    );
+    let store = Arc::new(MemoryObjectStore::new());
+    let _ = run_migrations(db.as_ref(), MIGRATIONS).await;
+    let _ = seed_demo_data(db.as_ref(), store.as_ref()).await;
+    (db, store, MemoryQueue::new())
+}
+
+#[tokio::test]
+async fn inbound_mime_parse_threading_attachments_and_idempotency() {
+    let (db, store, queue) = setup().await;
+    let consumer = InboundConsumer::new(
+        Arc::clone(&db) as Arc<dyn Database>,
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+    );
+
+    // Ingest same raw email twice -> second delivery must be idempotent no-op
+    let job1 = ingest_raw_email(
+        store.as_ref(),
+        &queue,
+        "ext@sender.test",
+        "alice@example.test",
+        Bytes::from_static(MULTIPART_RAW_EML),
+        1_764_675_000,
+    )
+    .await
+    .ok()
+    .unwrap_or_else(|| unreachable!());
+
+    let job2 = ingest_raw_email(
+        store.as_ref(),
+        &queue,
+        "ext@sender.test",
+        "alice@example.test",
+        Bytes::from_static(MULTIPART_RAW_EML),
+        1_764_675_001,
+    )
+    .await
+    .ok()
+    .unwrap_or_else(|| unreachable!());
+    assert_eq!(job1.idempotency_key, job2.idempotency_key);
+
+    let report = queue
+        .drain_with(&consumer, 3)
+        .await
+        .ok()
+        .unwrap_or_default();
+    assert_eq!(report.acked, 2);
+    assert_eq!(report.dead_lettered, 0);
+
+    // Alice's inbox should have ONLY ONE new message (2 total in mb_alice inbox: seed + inbound)
+    let scope = resolve_mailbox_scope(db.as_ref(), "usr_alice", MailboxPermission::ReadOnly)
+        .await
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+    let page = list_messages(
+        db.as_ref(),
+        &scope,
+        Some("inbox"),
+        Some("mb_alice"),
+        gol::PageRequest::default(),
+    )
+    .await
+    .ok()
+    .unwrap_or_else(|| unreachable!());
+    assert_eq!(page.total, 2);
+
+    let newest = &page.items[0];
+    assert_eq!(newest.thread_id, "thr_1");
+    assert_eq!(newest.attachment_count, 1);
+
+    let detail = get_message_detail(db.as_ref(), &scope, &newest.id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| unreachable!());
+    let html = detail.body_html_sanitized.as_deref().unwrap_or("");
+    assert!(html.contains("<b>reply</b>"));
+    assert!(!html.contains("<script"));
+    assert!(!html.contains("track.test"));
+
+    let att_rec = get_attachment(db.as_ref(), &scope, &detail.attachments[0].id)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(att_rec.meta.filename, "notes.txt");
+    let att_obj = store
+        .get(&att_rec.storage_key)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| unreachable!());
+    assert_eq!(
+        att_obj.bytes.as_ref().trim_ascii(),
+        b"Inbound attachment content"
+    );
+}
+
+#[tokio::test]
+async fn routing_rules_move_star_mark_read_and_reject() {
+    let (db, store, queue) = setup().await;
+    let consumer = InboundConsumer::new(
+        Arc::clone(&db) as Arc<dyn Database>,
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+    );
+
+    // Rule 1: messages with subject containing "newsletter" -> move to archive + mark_read
+    let _ = db
+        .execute(
+            "INSERT INTO routing_rules (id, domain_id, mailbox_id, match_field, match_value, action, action_value, priority, enabled)
+             VALUES ('r1', 'dom_demo', 'mb_alice', 'subject', 'newsletter', 'move_folder', 'archive', 10, 1)",
+            &[],
+        )
+        .await;
+    let _ = db
+        .execute(
+            "INSERT INTO routing_rules (id, domain_id, mailbox_id, match_field, match_value, action, action_value, priority, enabled)
+             VALUES ('r2', 'dom_demo', 'mb_alice', 'subject', 'newsletter', 'mark_read', NULL, 20, 1)",
+            &[],
+        )
+        .await;
+    // Rule 2: sender "spammer@bad.test" -> reject
+    let _ = db
+        .execute(
+            "INSERT INTO routing_rules (id, domain_id, mailbox_id, match_field, match_value, action, action_value, priority, enabled)
+             VALUES ('r3', 'dom_demo', NULL, 'sender', 'spammer@bad.test', 'reject', NULL, 5, 1)",
+            &[],
+        )
+        .await;
+
+    let newsletter_eml = b"From: News <news@digest.test>\r\nTo: alice@example.test\r\nSubject: Weekly Newsletter\r\n\r\nHello!";
+    let _ = ingest_raw_email(
+        store.as_ref(),
+        &queue,
+        "news@digest.test",
+        "alice@example.test",
+        Bytes::from_static(newsletter_eml),
+        1_764_676_000,
+    )
+    .await;
+
+    let spam_eml = b"From: Spammer <spammer@bad.test>\r\nTo: alice@example.test\r\nSubject: Free money\r\n\r\nClick!";
+    let _ = ingest_raw_email(
+        store.as_ref(),
+        &queue,
+        "spammer@bad.test",
+        "alice@example.test",
+        Bytes::from_static(spam_eml),
+        1_764_676_001,
+    )
+    .await;
+
+    let report = queue
+        .drain_with(&consumer, 3)
+        .await
+        .ok()
+        .unwrap_or_default();
+    assert_eq!(report.acked, 2);
+
+    let scope = resolve_mailbox_scope(db.as_ref(), "usr_alice", MailboxPermission::ReadOnly)
+        .await
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+    // Archive now has seed (1) + newsletter (1) = 2; newsletter is marked read
+    let archive = list_messages(
+        db.as_ref(),
+        &scope,
+        Some("archive"),
+        Some("mb_alice"),
+        gol::PageRequest::default(),
+    )
+    .await
+    .ok()
+    .unwrap_or_else(|| unreachable!());
+    assert_eq!(archive.total, 2);
+    assert_eq!(archive.items[0].subject, "Weekly Newsletter");
+    assert!(archive.items[0].is_read);
+
+    // Rejected spam is NOT in inbox
+    let inbox = list_messages(
+        db.as_ref(),
+        &scope,
+        Some("inbox"),
+        Some("mb_alice"),
+        gol::PageRequest::default(),
+    )
+    .await
+    .ok()
+    .unwrap_or_else(|| unreachable!());
+    assert_eq!(inbox.total, 1);
+}
+
+#[tokio::test]
+async fn unknown_recipient_dead_letters_and_missing_object_retries() {
+    let (db, store, queue) = setup().await;
+    let consumer = InboundConsumer::new(
+        Arc::clone(&db) as Arc<dyn Database>,
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+    );
+
+    // Unknown recipient -> immediate dead letter
+    let _ = ingest_raw_email(
+        store.as_ref(),
+        &queue,
+        "ext@sender.test",
+        "nobody@example.test",
+        Bytes::from_static(
+            b"From: ext@sender.test\r\nTo: nobody@example.test\r\nSubject: Hi\r\n\r\nBody",
+        ),
+        1_764_677_000,
+    )
+    .await;
+
+    // Job pointing to missing object -> retries up to max_attempts then dead-letters
+    let missing_job = InboundJob {
+        idempotency_key: "missing_key_1".to_owned(),
+        envelope_from: "ext@sender.test".to_owned(),
+        envelope_to: "alice@example.test".to_owned(),
+        raw_storage_key: "inbound/does-not-exist.eml".to_owned(),
+        received_at: 1_764_677_001,
+    };
+    let payload = serde_json::to_vec(&missing_job).unwrap_or_default();
+    let _ = queue
+        .enqueue(
+            INBOUND_QUEUE_NAME,
+            Bytes::from(payload),
+            Some("missing_key_1"),
+        )
+        .await;
+
+    let report = queue
+        .drain_with(&consumer, 3)
+        .await
+        .ok()
+        .unwrap_or_default();
+    assert_eq!(report.acked, 0);
+    assert_eq!(report.retried, 2);
+    assert_eq!(report.dead_lettered, 2);
+    assert_eq!(queue.dead_letters().unwrap_or_default().len(), 2);
+
+    // Unused import check prevention
+    let _ = SqlValue::Null;
+}
