@@ -1,0 +1,556 @@
+#![allow(missing_docs)]
+
+use bytes::Bytes;
+use gol::db::{Database, SqlValue};
+use gol::testing::TestApp;
+use http::{Method, StatusCode};
+use mail_gol::general::{load_general, save_general};
+use mail_gol::seed::DEMO_ALICE_EMAIL;
+
+#[path = "support/phase5.rs"]
+mod support;
+
+fn encoded_form(fields: &[(&str, &str)]) -> Bytes {
+    let encode = |value: &str| {
+        value
+            .bytes()
+            .map(|byte| match byte {
+                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                    char::from(byte).to_string()
+                }
+                b' ' => "+".to_owned(),
+                _ => format!("%{byte:02X}"),
+            })
+            .collect::<String>()
+    };
+    Bytes::from(
+        fields
+            .iter()
+            .map(|(key, value)| format!("{}={}", encode(key), encode(value)))
+            .collect::<Vec<_>>()
+            .join("&"),
+    )
+}
+
+async fn post_form(
+    app: &TestApp,
+    path: &str,
+    fields: &[(&str, &str)],
+    extra_headers: &[(&str, &str)],
+) -> gol::response::Response {
+    let mut headers = vec![("content-type", "application/x-www-form-urlencoded")];
+    headers.extend_from_slice(extra_headers);
+    app.request(Method::POST, path, &headers, encoded_form(fields))
+        .await
+}
+
+#[expect(clippy::expect_used, reason = "test settings must be valid")]
+async fn set_signup_mode(harness: &support::Harness, mode: &str) {
+    let mut general = load_general(harness.db.as_ref())
+        .await
+        .expect("load general settings");
+    general.signup_mode = mode.to_owned();
+    save_general(harness.db.as_ref(), general, 1_764_690_000)
+        .await
+        .expect("save general settings");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "auth flow fixtures need actionable failures"
+)]
+async fn signup_modes_and_first_login_onboarding() {
+    let harness = support::setup().await;
+    assert_eq!(
+        harness.app.get("/register", &[]).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    set_signup_mode(&harness, "open").await;
+    assert_eq!(
+        harness.app.get("/register", &[]).await.status(),
+        StatusCode::OK
+    );
+
+    let registration = post_form(
+        &harness.app,
+        "/register",
+        &[
+            ("display_name", "New Member"),
+            ("email", "new-member@example.test"),
+            ("password", "new-member-password"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(registration.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        registration
+            .headers()
+            .get(http::header::LOCATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("/login")
+    );
+
+    let login = harness
+        .app
+        .post_json(
+            "/api/auth/login",
+            &serde_json::json!({
+                "email": "new-member@example.test",
+                "password": "new-member-password"
+            }),
+            &[],
+        )
+        .await;
+    assert_eq!(login.status(), StatusCode::OK);
+    let login_json: serde_json::Value =
+        serde_json::from_slice(login.body()).expect("login response JSON");
+    assert_eq!(login_json["next_path"], "/onboarding");
+    let cookie =
+        TestApp::extract_cookie(&login, gol::auth::DEFAULT_SESSION_COOKIE).expect("session cookie");
+    assert_eq!(
+        harness
+            .app
+            .get("/onboarding", &[("cookie", &cookie)])
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let completed = post_form(
+        &harness.app,
+        "/onboarding",
+        &[
+            ("display_name", "New Member Updated"),
+            ("time_zone", "America/Los_Angeles"),
+            ("theme", "dark"),
+        ],
+        &[("cookie", &cookie), ("origin", "http://localhost:8787")],
+    )
+    .await;
+    assert_eq!(completed.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        completed
+            .headers()
+            .get(http::header::LOCATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("/inbox")
+    );
+    let user = harness
+        .db
+        .query_one(
+            "SELECT id, display_name FROM users WHERE email = 'new-member@example.test'",
+            &[],
+        )
+        .await
+        .expect("query registered user")
+        .expect("registered user exists");
+    assert_eq!(
+        user.text("display_name").expect("display name"),
+        "New Member Updated"
+    );
+    let preferences =
+        mail_gol::prefs::get_prefs(harness.db.as_ref(), &user.text("id").expect("user ID"))
+            .await
+            .expect("onboarding preferences");
+    assert!(preferences.onboarding_complete);
+    assert_eq!(
+        preferences.time_zone.as_deref(),
+        Some("America/Los_Angeles")
+    );
+    assert_eq!(preferences.theme, "dark");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "invite flow fixtures need actionable failures"
+)]
+async fn invite_registration_is_single_use_and_expiry_checked() {
+    let harness = support::setup().await;
+    let admin = support::login(&harness.app, DEMO_ALICE_EMAIL).await;
+    set_signup_mode(&harness, "invite").await;
+    let invite = harness
+        .app
+        .post_json(
+            "/api/admin/invites",
+            &serde_json::json!({"email":"invitee@example.test","expires_in_days":7}),
+            &[("cookie", &admin), ("origin", "http://localhost:8787")],
+        )
+        .await;
+    assert_eq!(invite.status(), StatusCode::CREATED);
+    let invite_json: serde_json::Value =
+        serde_json::from_slice(invite.body()).expect("invite JSON");
+    let token = invite_json["token"].as_str().expect("invite token");
+    let invite_id = invite_json["id"].as_str().expect("invite ID");
+    let token_hash = gol::auth::password::hash_token_sha256(token);
+    let stored_hash = harness
+        .db
+        .query_one(
+            "SELECT token_hash FROM invites WHERE id = ?",
+            &[SqlValue::from(invite_id)],
+        )
+        .await
+        .expect("invite token query")
+        .expect("invite record")
+        .text("token_hash")
+        .expect("stored hash");
+    assert_eq!(stored_hash, token_hash);
+    assert_ne!(stored_hash, token);
+
+    let registration = post_form(
+        &harness.app,
+        "/register",
+        &[
+            ("display_name", "Invited Member"),
+            ("email", "invitee@example.test"),
+            ("password", "invite-password-123"),
+            ("invite_token", token),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(registration.status(), StatusCode::SEE_OTHER);
+    let reused = post_form(
+        &harness.app,
+        "/register",
+        &[
+            ("display_name", "Second Member"),
+            ("email", "second@example.test"),
+            ("password", "second-password-123"),
+            ("invite_token", token),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(reused.status(), StatusCode::BAD_REQUEST);
+
+    let expired_invite = harness
+        .app
+        .post_json(
+            "/api/admin/invites",
+            &serde_json::json!({"expires_in_days":1}),
+            &[("cookie", &admin), ("origin", "http://localhost:8787")],
+        )
+        .await;
+    let expired_json: serde_json::Value =
+        serde_json::from_slice(expired_invite.body()).expect("expired invite JSON");
+    let expired_token = expired_json["token"].as_str().expect("expired token");
+    let expired_hash = gol::auth::password::hash_token_sha256(expired_token);
+    harness
+        .db
+        .execute(
+            "UPDATE invites SET expires_at = ? WHERE token_hash = ?",
+            &[
+                SqlValue::from(1_764_689_999_i64),
+                SqlValue::from(expired_hash.as_str()),
+            ],
+        )
+        .await
+        .expect("expire invite");
+    let expired = post_form(
+        &harness.app,
+        "/register",
+        &[
+            ("display_name", "Expired Member"),
+            ("email", "expired@example.test"),
+            ("password", "expired-password-123"),
+            ("invite_token", expired_token),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(expired.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "setup flow fixtures need actionable failures"
+)]
+async fn first_run_setup_is_available_only_without_users() {
+    let harness = support::setup().await;
+    assert_eq!(
+        harness.app.get("/setup", &[]).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    harness
+        .db
+        .execute("DELETE FROM users", &[])
+        .await
+        .expect("clear seeded users");
+    assert_eq!(
+        harness.app.get("/setup", &[]).await.status(),
+        StatusCode::OK
+    );
+    let response = post_form(
+        &harness.app,
+        "/setup",
+        &[
+            ("display_name", "Primary Admin"),
+            ("email", "admin@setup.test"),
+            ("password", "primary-admin-password"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        harness.app.get("/setup", &[]).await.status(),
+        StatusCode::NOT_FOUND
+    );
+    let admin = harness
+        .db
+        .query_one(
+            "SELECT role, is_primary FROM users WHERE email = 'admin@setup.test'",
+            &[],
+        )
+        .await
+        .expect("query setup admin")
+        .expect("setup admin");
+    assert_eq!(admin.text("role").expect("role"), "admin");
+    assert!(admin.bool("is_primary").expect("primary flag"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "reset flow fixtures need actionable failures"
+)]
+async fn password_reset_is_enumeration_safe_hashed_single_use_and_revokes_sessions() {
+    let harness = support::setup().await;
+    harness
+        .db
+        .execute(
+            "UPDATE users SET reset_email = 'recovery@example.test' WHERE email = ?",
+            &[SqlValue::from(DEMO_ALICE_EMAIL)],
+        )
+        .await
+        .expect("set recovery email");
+    let unknown = post_form(
+        &harness.app,
+        "/forgot-password",
+        &[("email", "missing@example.test")],
+        &[],
+    )
+    .await;
+    let known = post_form(
+        &harness.app,
+        "/forgot-password",
+        &[("email", DEMO_ALICE_EMAIL)],
+        &[],
+    )
+    .await;
+    assert_eq!(unknown.status(), known.status());
+    assert_eq!(unknown.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        unknown.headers().get(http::header::LOCATION),
+        known.headers().get(http::header::LOCATION)
+    );
+
+    let sent = harness.fallback.sent_messages().expect("sent reset email");
+    assert_eq!(sent.len(), 1);
+    let email = &sent[0];
+    assert_eq!(email.envelope_to, ["recovery@example.test"]);
+    let raw = std::str::from_utf8(&email.raw_mime).expect("reset email MIME");
+    let token = raw
+        .split_once("token=")
+        .and_then(|(_, value)| value.split(['\r', '\n']).next())
+        .expect("reset token in email");
+    let token_hash = gol::auth::password::hash_token_sha256(token);
+    let token_row = harness
+        .db
+        .query_one(
+            "SELECT id, token_hash, created_at, expires_at FROM password_reset_tokens",
+            &[],
+        )
+        .await
+        .expect("reset token query")
+        .expect("reset token record");
+    assert_eq!(
+        token_row.text("token_hash").expect("stored token hash"),
+        token_hash
+    );
+    assert_ne!(
+        token_row.text("token_hash").expect("stored token hash"),
+        token
+    );
+    assert_eq!(
+        token_row.i64("expires_at").expect("expires"),
+        token_row.i64("created_at").expect("created") + 1800
+    );
+
+    let first_session = support::login(&harness.app, DEMO_ALICE_EMAIL).await;
+    let second_login = harness
+        .app
+        .post_json(
+            "/api/auth/login",
+            &serde_json::json!({
+                "email": DEMO_ALICE_EMAIL,
+                "password": mail_gol::seed::DEMO_PASSWORD
+            }),
+            &[],
+        )
+        .await;
+    let second_session = TestApp::extract_cookie(&second_login, gol::auth::DEFAULT_SESSION_COOKIE)
+        .expect("second session");
+    assert_eq!(
+        harness
+            .db
+            .query_one(
+                "SELECT COUNT(*) AS count FROM sessions WHERE user_id = 'usr_alice'",
+                &[],
+            )
+            .await
+            .expect("session count")
+            .expect("session count row")
+            .i64("count")
+            .expect("session count value"),
+        2
+    );
+    let reset = post_form(
+        &harness.app,
+        "/reset-password",
+        &[
+            ("token", token),
+            ("password", "a-new-password-123"),
+            ("confirm_password", "a-new-password-123"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(reset.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        harness
+            .db
+            .query_one(
+                "SELECT COUNT(*) AS count FROM sessions WHERE user_id = 'usr_alice'",
+                &[],
+            )
+            .await
+            .expect("session count after reset")
+            .expect("session count row")
+            .i64("count")
+            .expect("session count value"),
+        0
+    );
+    assert_eq!(
+        harness
+            .app
+            .get("/api/auth/me", &[("cookie", &first_session)])
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        harness
+            .app
+            .get("/api/auth/me", &[("cookie", &second_session)])
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        post_form(
+            &harness.app,
+            "/reset-password",
+            &[
+                ("token", token),
+                ("password", "another-password-456"),
+                ("confirm_password", "another-password-456"),
+            ],
+            &[],
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        harness
+            .app
+            .post_json(
+                "/api/auth/login",
+                &serde_json::json!({
+                    "email": DEMO_ALICE_EMAIL,
+                    "password": "a-new-password-123"
+                }),
+                &[],
+            )
+            .await
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "expiry fixtures need actionable failures"
+)]
+async fn password_reset_token_expiry_and_rate_limit_are_enforced() {
+    let harness = support::setup().await;
+    post_form(
+        &harness.app,
+        "/forgot-password",
+        &[("email", DEMO_ALICE_EMAIL)],
+        &[],
+    )
+    .await;
+    let sent = harness.fallback.sent_messages().expect("sent reset email");
+    let raw = std::str::from_utf8(&sent[0].raw_mime).expect("reset email MIME");
+    let token = raw
+        .split_once("token=")
+        .and_then(|(_, value)| value.split(['\r', '\n']).next())
+        .expect("reset token");
+    let token_hash = gol::auth::password::hash_token_sha256(token);
+    harness
+        .db
+        .execute(
+            "UPDATE password_reset_tokens SET expires_at = ? WHERE token_hash = ?",
+            &[
+                SqlValue::from(1_764_689_999_i64),
+                SqlValue::from(token_hash.as_str()),
+            ],
+        )
+        .await
+        .expect("expire reset token");
+    assert_eq!(
+        harness
+            .app
+            .get(&format!("/reset-password?token={token}"), &[])
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        post_form(
+            &harness.app,
+            "/reset-password",
+            &[
+                ("token", token),
+                ("password", "new-password-123"),
+                ("confirm_password", "new-password-123"),
+            ],
+            &[],
+        )
+        .await
+        .status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    let limited = support::setup().await;
+    for attempt in 0..6 {
+        let response = post_form(
+            &limited.app,
+            "/forgot-password",
+            &[("email", "unknown@example.test")],
+            &[("x-real-ip", "203.0.113.10")],
+        )
+        .await;
+        if attempt < 5 {
+            assert_eq!(response.status(), StatusCode::SEE_OTHER);
+        } else {
+            assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+        }
+    }
+}

@@ -167,6 +167,7 @@ pub async fn create_user_with_mailbox(
     let preferences = crate::prefs::UserPreferences {
         time_zone: Some(settings.default_timezone),
         trash_retention_days: settings.trash_retention_days,
+        onboarding_complete: false,
         ..crate::prefs::UserPreferences::default()
     };
     let prefs_json = serde_json::to_string(&preferences)

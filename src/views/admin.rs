@@ -137,6 +137,16 @@ pub fn render_admin_section_page(
     </div>
     <div><button type="submit" class="pill-btn primary">Create Account</button></div>
   </form>
+</div>
+<div class="card">
+  <h2>Invite someone</h2>
+  <p>Create a single-use registration link. The token is shown once.</p>
+  <form id="admin-invite-form" class="settings-inline">
+    <div><label class="field-label" for="admin-invite-email">Email restriction (optional)</label><input class="input" id="admin-invite-email" name="email" type="email" placeholder="person@example.com"></div>
+    <div><label class="field-label" for="admin-invite-days">Expires in</label><select class="input" id="admin-invite-days" name="expires_in_days"><option value="1">1 day</option><option value="7" selected>7 days</option><option value="30">30 days</option></select></div>
+    <button type="submit" class="pill-btn primary">Create invite</button>
+  </form>
+  <div id="admin-invite-result" class="settings-empty" role="status" hidden></div>
 </div>"#,
                 cnt = users.len()
             ),

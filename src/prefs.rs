@@ -44,6 +44,9 @@ pub struct UserPreferences {
     /// Optional IANA time-zone name.
     #[serde(default)]
     pub time_zone: Option<String>,
+    /// Whether the user has completed first-login onboarding.
+    #[serde(default = "default_onboarding_complete")]
+    pub onboarding_complete: bool,
 }
 
 impl Default for UserPreferences {
@@ -61,6 +64,7 @@ impl Default for UserPreferences {
             undo_send_seconds: default_undo_send_seconds(),
             trash_retention_days: default_trash_retention_days(),
             time_zone: None,
+            onboarding_complete: default_onboarding_complete(),
         }
     }
 }
@@ -95,6 +99,10 @@ fn default_undo_send_seconds() -> u32 {
 
 fn default_trash_retention_days() -> u32 {
     30
+}
+
+fn default_onboarding_complete() -> bool {
+    true
 }
 
 /// Loads preferences for `user_id`, returning defaults when no row exists.

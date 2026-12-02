@@ -529,11 +529,223 @@ pub fn render_login_page(error: Option<&str>, branding: Option<&DomainBranding>)
         </div>
         <button type="submit" class="pill-btn primary" style="justify-content:center;height:36px;width:100%">Sign in</button>
       </form>
+      <div class="auth-links"><a href="/forgot-password">Forgot password?</a><a href="/register">Create an account</a></div>
     </div>
   </main>
   <script src="/static/app.js?v={ver}" defer></script>
 </body>
 </html>"#,
         brand = encode_text(brand),
+    )
+}
+
+fn render_public_auth_page(
+    title: &str,
+    subtitle: &str,
+    body: &str,
+    error: Option<&str>,
+    branding: Option<&DomainBranding>,
+) -> String {
+    let brand = app_name(branding);
+    let brand_mark = brand_mark_html(branding);
+    let feedback = error.map_or_else(String::new, |message| {
+        format!(
+            r#"<div class="alert alert-danger" role="alert">{}</div>"#,
+            encode_text(message)
+        )
+    });
+    let ver = asset_version();
+    format!(
+        r#"<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{title} — {brand}</title>
+  <link rel="stylesheet" href="/static/app.css?v={ver}">
+</head>
+<body>
+  <main class="login-shell">
+    <section class="login-card">
+      <div class="login-head">
+        <a class="brand-link" href="/login">{brand_mark}<span>{brand}</span></a>
+        <div class="seg-pills">
+          <button type="button" class="seg-btn" data-set-theme="light">Light</button>
+          <button type="button" class="seg-btn" data-set-theme="dark">Dark</button>
+        </div>
+      </div>
+      <p class="login-sub">{subtitle}</p>
+      {feedback}
+      {body}
+    </section>
+  </main>
+  <script src="/static/app.js?v={ver}" defer></script>
+</body>
+</html>"#,
+        title = encode_text(title),
+        brand = encode_text(brand),
+        subtitle = encode_text(subtitle),
+    )
+}
+
+/// Renders the public account-registration form.
+#[must_use]
+pub fn render_register_page(
+    error: Option<&str>,
+    invite_required: bool,
+    invite_token: Option<&str>,
+    branding: Option<&DomainBranding>,
+) -> String {
+    let invite_field = if invite_required {
+        format!(
+            r#"<div><label class="field-label" for="invite-token">Invitation token</label><input class="input" id="invite-token" name="invite_token" autocomplete="one-time-code" value="{}" required></div>"#,
+            invite_token.map(encode_text).unwrap_or_default()
+        )
+    } else {
+        String::new()
+    };
+    let body = format!(
+        r#"<form method="post" action="/register" class="form-stack">
+  <div><label class="field-label" for="display-name">Display name</label><input class="input" id="display-name" name="display_name" minlength="2" maxlength="80" autocomplete="name" required></div>
+  <div><label class="field-label" for="email">Email address</label><input class="input" id="email" name="email" type="email" autocomplete="username" required></div>
+  {invite_field}
+  <div><label class="field-label" for="password">Password</label><input class="input" id="password" name="password" type="password" minlength="8" autocomplete="new-password" required></div>
+  <button type="submit" class="pill-btn primary" style="justify-content:center;height:36px;width:100%">Create account</button>
+</form>
+<div class="auth-links"><a href="/login">Back to sign in</a></div>"#
+    );
+    render_public_auth_page(
+        "Create account",
+        "Set up your mailbox",
+        &body,
+        error,
+        branding,
+    )
+}
+
+/// Renders the first-run administrator form.
+#[must_use]
+pub fn render_setup_page(error: Option<&str>, branding: Option<&DomainBranding>) -> String {
+    let body = r#"<form method="post" action="/setup" class="form-stack">
+  <div><label class="field-label" for="display-name">Display name</label><input class="input" id="display-name" name="display_name" minlength="2" maxlength="80" autocomplete="name" required></div>
+  <div><label class="field-label" for="email">Administrator email</label><input class="input" id="email" name="email" type="email" autocomplete="username" required></div>
+  <div><label class="field-label" for="password">Password</label><input class="input" id="password" name="password" type="password" minlength="8" autocomplete="new-password" required></div>
+  <button type="submit" class="pill-btn primary" style="justify-content:center;height:36px;width:100%">Create administrator</button>
+</form>"#;
+    render_public_auth_page(
+        "First-run setup",
+        "Create the primary administrator",
+        body,
+        error,
+        branding,
+    )
+}
+
+/// Renders the post-registration profile and preference onboarding form.
+#[must_use]
+pub fn render_onboarding_page(
+    display_name: &str,
+    time_zone: &str,
+    theme: &str,
+    error: Option<&str>,
+    branding: Option<&DomainBranding>,
+) -> String {
+    let options = [
+        "UTC",
+        "America/Los_Angeles",
+        "America/Denver",
+        "America/Chicago",
+        "America/New_York",
+        "Europe/London",
+        "Europe/Paris",
+        "Asia/Tokyo",
+        "Australia/Sydney",
+    ]
+    .iter()
+    .map(|zone| {
+        format!(
+            r#"<option value="{zone}"{}>{zone}</option>"#,
+            if *zone == time_zone { " selected" } else { "" }
+        )
+    })
+    .collect::<String>();
+    let theme_options = ["system", "light", "dark"]
+        .iter()
+        .map(|value| {
+            format!(
+                r#"<option value="{value}"{}>{}</option>"#,
+                if *value == theme { " selected" } else { "" },
+                value[..1].to_uppercase() + &value[1..]
+            )
+        })
+        .collect::<String>();
+    let body = format!(
+        r#"<form method="post" action="/onboarding" class="form-stack">
+  <div><label class="field-label" for="display-name">Display name</label><input class="input" id="display-name" name="display_name" value="{}" minlength="2" maxlength="80" autocomplete="name" required></div>
+  <div><label class="field-label" for="time-zone">Time zone</label><select class="input" id="time-zone" name="time_zone">{options}</select></div>
+  <div><label class="field-label" for="theme">Theme</label><select class="input" id="theme" name="theme">{theme_options}</select></div>
+  <button type="submit" class="pill-btn primary" style="justify-content:center;height:36px;width:100%">Continue to inbox</button>
+</form>"#,
+        encode_text(display_name)
+    );
+    render_public_auth_page(
+        "Welcome",
+        "Choose your display name, time zone, and theme",
+        &body,
+        error,
+        branding,
+    )
+}
+
+/// Renders the enumeration-safe password-reset request form.
+#[must_use]
+pub fn render_forgot_password_page(
+    submitted: bool,
+    error: Option<&str>,
+    branding: Option<&DomainBranding>,
+) -> String {
+    let notice = if submitted {
+        r#"<div class="alert alert-ok" role="status">If the address belongs to an account, we’ll email a reset link.</div>"#
+    } else {
+        ""
+    };
+    let body = format!(
+        r#"{notice}<form method="post" action="/forgot-password" class="form-stack">
+  <div><label class="field-label" for="email">Account email</label><input class="input" id="email" name="email" type="email" autocomplete="email" required></div>
+  <button type="submit" class="pill-btn primary" style="justify-content:center;height:36px;width:100%">Send reset link</button>
+</form>
+<div class="auth-links"><a href="/login">Back to sign in</a></div>"#
+    );
+    render_public_auth_page(
+        "Reset password",
+        "If the address belongs to an account, we’ll email a reset link",
+        &body,
+        error,
+        branding,
+    )
+}
+
+/// Renders the one-time password-reset form.
+#[must_use]
+pub fn render_reset_password_page(
+    token: &str,
+    error: Option<&str>,
+    branding: Option<&DomainBranding>,
+) -> String {
+    let body = format!(
+        r#"<form method="post" action="/reset-password" class="form-stack">
+  <input type="hidden" name="token" value="{}">
+  <div><label class="field-label" for="password">New password</label><input class="input" id="password" name="password" type="password" minlength="8" autocomplete="new-password" required></div>
+  <div><label class="field-label" for="confirm-password">Confirm password</label><input class="input" id="confirm-password" name="confirm_password" type="password" minlength="8" autocomplete="new-password" required></div>
+  <button type="submit" class="pill-btn primary" style="justify-content:center;height:36px;width:100%">Set new password</button>
+</form>"#,
+        encode_text(token)
+    );
+    render_public_auth_page(
+        "Choose a new password",
+        "Reset your password and sign out other sessions",
+        &body,
+        error,
+        branding,
     )
 }

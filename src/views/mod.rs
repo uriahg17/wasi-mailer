@@ -34,7 +34,10 @@ pub use contacts::render_contacts_page;
 pub use drive::render_drive_page;
 pub use mail::{render_inbox_page, render_message_page, render_search_page};
 pub use settings::{render_mailbox_detail_page, render_settings_page};
-pub use shell::render_login_page;
+pub use shell::{
+    render_forgot_password_page, render_login_page, render_onboarding_page, render_register_page,
+    render_reset_password_page, render_setup_page,
+};
 
 /// Context shared across authenticated workspace pages.
 pub struct ShellContext<'a> {

@@ -69,8 +69,9 @@ use crate::search::search_messages_scoped;
 use crate::views::{
     ComposeAlias, ComposePrefill, ShellContext, render_admin_mailbox_detail_page,
     render_admin_section_page, render_calendar_page, render_compose_page, render_contacts_page,
-    render_drive_page, render_inbox_page, render_login_page, render_mailbox_detail_page,
-    render_message_page, render_search_page, render_settings_page,
+    render_drive_page, render_forgot_password_page, render_inbox_page, render_login_page,
+    render_mailbox_detail_page, render_message_page, render_onboarding_page, render_register_page,
+    render_reset_password_page, render_search_page, render_settings_page, render_setup_page,
 };
 
 static DNS_STATUS_CACHE: OnceLock<Mutex<HashMap<String, (Instant, serde_json::Value)>>> =
@@ -154,6 +155,57 @@ pub struct AppState {
 struct LoginPayload {
     email: String,
     password: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RegistrationPayload {
+    display_name: String,
+    email: String,
+    password: String,
+    #[serde(default)]
+    invite_token: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RegistrationQuery {
+    token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OnboardingPayload {
+    display_name: String,
+    time_zone: String,
+    theme: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct InvitePayload {
+    #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
+    expires_in_days: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ForgotPasswordPayload {
+    email: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ForgotPasswordQuery {
+    sent: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResetPasswordQuery {
+    token: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ResetPasswordPayload {
+    token: String,
+    password: String,
+    confirm_password: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2591,6 +2643,357 @@ async fn perform_login(state: &AppState, email: &str, pw: &str) -> Result<(User,
     Ok((record.user, cookie))
 }
 
+async fn create_auth_account(
+    state: &AppState,
+    email: &str,
+    display_name: &str,
+    pw: &str,
+    primary_admin: bool,
+) -> Result<User> {
+    let email = email.trim().to_ascii_lowercase();
+    let display_name = display_name.trim();
+    if !gol::validation::is_valid_email(&email) {
+        return Err(GolError::BadRequest(
+            "enter a valid email address".to_owned(),
+        ));
+    }
+    if !(2..=80).contains(&display_name.chars().count()) {
+        return Err(GolError::BadRequest(
+            "display name must be between 2 and 80 characters".to_owned(),
+        ));
+    }
+    if pw.len() < 8 || pw.len() > 256 {
+        return Err(GolError::BadRequest(
+            "password must be between 8 and 256 characters".to_owned(),
+        ));
+    }
+    if state
+        .db
+        .query_one(
+            "SELECT id FROM users WHERE lower(email) = lower(?)",
+            &[gol::db::SqlValue::from(email.as_str())],
+        )
+        .await?
+        .is_some()
+    {
+        return Err(GolError::Conflict(
+            "an account already exists for this email".to_owned(),
+        ));
+    }
+    let domain_name = email
+        .rsplit_once('@')
+        .map(|(_, domain)| domain)
+        .ok_or_else(|| GolError::BadRequest("enter a valid email address".to_owned()))?;
+    let domain_id = if let Some(row) = state
+        .db
+        .query_one(
+            "SELECT id FROM domains WHERE lower(name) = lower(?)",
+            &[gol::db::SqlValue::from(domain_name)],
+        )
+        .await?
+    {
+        row.text("id")?
+    } else {
+        let id = password::generate_opaque_token("dom")?;
+        state.db.execute(
+            "INSERT INTO domains (id, name, sending_provider, receiving_provider, dns_mode, status, created_at)
+             VALUES (?, ?, 'none', 'none', 'manual', 'pending', ?)",
+            &[
+                gol::db::SqlValue::from(id.as_str()),
+                gol::db::SqlValue::from(domain_name),
+                gol::db::SqlValue::from(state.clock.now_unix()),
+            ],
+        ).await?;
+        id
+    };
+    let user_id = password::generate_opaque_token("usr")?;
+    let mailbox_id = password::generate_opaque_token("mb")?;
+    let password_hash = password::hash_password(pw, 10)?;
+    let now = state.clock.now_unix();
+    let role = if primary_admin { "admin" } else { "member" };
+    state.db.execute(
+        "INSERT INTO users (id, email, display_name, password_hash, role, disabled, created_at, is_primary)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        &[
+            gol::db::SqlValue::from(user_id.as_str()),
+            gol::db::SqlValue::from(email.as_str()),
+            gol::db::SqlValue::from(display_name),
+            gol::db::SqlValue::from(password_hash.as_str()),
+            gol::db::SqlValue::from(role),
+            gol::db::SqlValue::from(false),
+            gol::db::SqlValue::from(now),
+            gol::db::SqlValue::from(primary_admin),
+        ],
+    ).await?;
+    state
+        .db
+        .execute(
+            "INSERT INTO mailboxes (id, domain_id, address, display_name, is_shared, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)",
+            &[
+                gol::db::SqlValue::from(mailbox_id.as_str()),
+                gol::db::SqlValue::from(domain_id.as_str()),
+                gol::db::SqlValue::from(email.as_str()),
+                gol::db::SqlValue::from(display_name),
+                gol::db::SqlValue::from(false),
+                gol::db::SqlValue::from(now),
+            ],
+        )
+        .await?;
+    state
+        .db
+        .execute(
+            "INSERT INTO mailbox_members (mailbox_id, user_id, permission, created_at)
+         VALUES (?, ?, 'full_access', ?)",
+            &[
+                gol::db::SqlValue::from(mailbox_id.as_str()),
+                gol::db::SqlValue::from(user_id.as_str()),
+                gol::db::SqlValue::from(now),
+            ],
+        )
+        .await?;
+    ensure_system_folders(state.db.as_ref(), &mailbox_id).await?;
+    let general = load_general(state.db.as_ref()).await?;
+    let preferences = crate::prefs::UserPreferences {
+        time_zone: Some(general.default_timezone),
+        trash_retention_days: general.trash_retention_days,
+        onboarding_complete: false,
+        ..crate::prefs::UserPreferences::default()
+    };
+    let prefs_json = serde_json::to_string(&preferences)
+        .map_err(|error| GolError::Internal(format!("serialize preferences: {error}")))?;
+    state
+        .db
+        .execute(
+            "INSERT INTO user_preferences (user_id, prefs_json, updated_at) VALUES (?, ?, ?)",
+            &[
+                gol::db::SqlValue::from(user_id.as_str()),
+                gol::db::SqlValue::from(prefs_json.as_str()),
+                gol::db::SqlValue::from(now),
+            ],
+        )
+        .await?;
+    Ok(User {
+        id: user_id,
+        email,
+        display_name: display_name.to_owned(),
+        role: UserRole::parse(role),
+        disabled: false,
+    })
+}
+
+async fn first_run_setup_available(state: &AppState) -> Result<bool> {
+    let count = state
+        .db
+        .query_one("SELECT COUNT(*) AS count FROM users", &[])
+        .await?
+        .map(|row| row.i64("count").unwrap_or(0))
+        .unwrap_or(0);
+    Ok(count == 0)
+}
+
+async fn claim_first_run_setup(state: &AppState) -> Result<bool> {
+    let now = state.clock.now_unix();
+    let stale_before = now.saturating_sub(300);
+    let token = password::generate_opaque_token("setup_lock")?;
+    let sql = match state.db.dialect() {
+        gol::db::SqlDialect::Mysql => {
+            "INSERT INTO app_settings (`key`, `value`, updated_at)
+             VALUES ('first_run_setup_lock', ?, ?)
+             ON DUPLICATE KEY UPDATE
+               `value` = IF(updated_at < ?, VALUES(`value`), `value`),
+               updated_at = IF(updated_at < ?, VALUES(updated_at), updated_at)"
+        }
+        gol::db::SqlDialect::Sqlite | gol::db::SqlDialect::Postgres => {
+            "INSERT INTO app_settings (key, value, updated_at)
+             VALUES ('first_run_setup_lock', ?, ?)
+             ON CONFLICT (key) DO UPDATE SET
+               value = excluded.value, updated_at = excluded.updated_at
+             WHERE app_settings.updated_at < ?"
+        }
+    };
+    let params = if state.db.dialect() == gol::db::SqlDialect::Mysql {
+        vec![
+            gol::db::SqlValue::from(token.as_str()),
+            gol::db::SqlValue::from(now),
+            gol::db::SqlValue::from(stale_before),
+            gol::db::SqlValue::from(stale_before),
+        ]
+    } else {
+        vec![
+            gol::db::SqlValue::from(token.as_str()),
+            gol::db::SqlValue::from(now),
+            gol::db::SqlValue::from(stale_before),
+        ]
+    };
+    state.db.execute(sql, &params).await?;
+    Ok(state
+        .db
+        .query_one(
+            "SELECT value FROM app_settings WHERE key = 'first_run_setup_lock'",
+            &[],
+        )
+        .await?
+        .is_some_and(|row| row.text("value").is_ok_and(|value| value == token)))
+}
+
+async fn release_first_run_setup(state: &AppState) {
+    let _ = state
+        .db
+        .execute(
+            "DELETE FROM app_settings WHERE key = 'first_run_setup_lock'",
+            &[],
+        )
+        .await;
+}
+
+async fn user_needs_onboarding(state: &AppState, user: &User) -> bool {
+    crate::prefs::get_prefs(state.db.as_ref(), &user.id)
+        .await
+        .map(|preferences| !preferences.onboarding_complete)
+        .unwrap_or(false)
+}
+
+fn valid_timezone(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 100
+        && (value == "UTC" || value.contains('/'))
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'+' | b'-' | b'/'))
+}
+
+async fn claim_invite(state: &AppState, token: &str, email: &str) -> Result<()> {
+    let token_hash = password::hash_token_sha256(token.trim());
+    let result = state
+        .db
+        .execute(
+            "UPDATE invites SET used_at = ?
+             WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?
+               AND (email IS NULL OR lower(email) = lower(?))",
+            &[
+                gol::db::SqlValue::from(state.clock.now_unix()),
+                gol::db::SqlValue::from(token_hash.as_str()),
+                gol::db::SqlValue::from(state.clock.now_unix()),
+                gol::db::SqlValue::from(email.trim()),
+            ],
+        )
+        .await?;
+    if result != 1 {
+        return Err(GolError::BadRequest(
+            "invitation is invalid, expired, or already used".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+async fn send_password_reset(state: &AppState, req: &Request, email: &str) -> Result<()> {
+    let Some(account) = state
+        .db
+        .query_one(
+            "SELECT id, email, reset_email FROM users
+             WHERE lower(email) = lower(?) AND disabled = FALSE AND deleted_at IS NULL",
+            &[gol::db::SqlValue::from(email)],
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+    let user_id = account.text("id")?;
+    let primary_email = account.text("email")?;
+    let recipient = account
+        .opt_text("reset_email")?
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| primary_email.clone())
+        .trim()
+        .to_ascii_lowercase();
+    let Some((_, sender_domain)) = primary_email.rsplit_once('@') else {
+        return Ok(());
+    };
+    if !gol::validation::is_valid_email(&recipient) {
+        return Ok(());
+    }
+    let token = password::generate_opaque_token("reset")?;
+    let token_hash = password::hash_token_sha256(&token);
+    let id = password::generate_opaque_token("rst")?;
+    let now = state.clock.now_unix();
+    let expires_at = now.saturating_add(30 * 60);
+    state
+        .db
+        .execute(
+            "UPDATE password_reset_tokens SET used_at = ?
+             WHERE user_id = ? AND used_at IS NULL",
+            &[
+                gol::db::SqlValue::from(now),
+                gol::db::SqlValue::from(user_id.as_str()),
+            ],
+        )
+        .await?;
+    state
+        .db
+        .execute(
+            "INSERT INTO password_reset_tokens
+             (id, user_id, token_hash, created_at, expires_at)
+             VALUES (?, ?, ?, ?, ?)",
+            &[
+                gol::db::SqlValue::from(id.as_str()),
+                gol::db::SqlValue::from(user_id.as_str()),
+                gol::db::SqlValue::from(token_hash.as_str()),
+                gol::db::SqlValue::from(now),
+                gol::db::SqlValue::from(expires_at),
+            ],
+        )
+        .await?;
+    let general = load_general(state.db.as_ref()).await?;
+    let url = format!(
+        "{}/reset-password?token={token}",
+        general.app_url.trim_end_matches('/')
+    );
+    let from = format!("no-reply@{sender_domain}");
+    let message_id = format!(
+        "<{}@{sender_domain}>",
+        password::generate_opaque_token("resetmail")?
+    );
+    let raw_mime = Bytes::from(format!(
+        "From: {from}\r\nTo: {recipient}\r\nSubject: Reset your mail-gol password\r\nMessage-ID: {message_id}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nUse this one-time link to reset your password. It expires in 30 minutes:\r\n\r\n{url}\r\n"
+    ));
+    audit_request(
+        state,
+        req,
+        Some(&user_id),
+        "auth.password_reset.request",
+        Some(("user", &user_id)),
+        serde_json::json!({}),
+    )
+    .await;
+    if let Err(error) = state
+        .transport_resolver
+        .send_for_domain(
+            sender_domain,
+            gol::mail::OutboundEmail {
+                envelope_from: from,
+                envelope_to: vec![recipient],
+                message_id,
+                raw_mime,
+            },
+        )
+        .await
+    {
+        let _ = state
+            .db
+            .execute(
+                "UPDATE password_reset_tokens SET used_at = ? WHERE id = ?",
+                &[
+                    gol::db::SqlValue::from(state.clock.now_unix()),
+                    gol::db::SqlValue::from(id.as_str()),
+                ],
+            )
+            .await;
+        return Err(error);
+    }
+    Ok(())
+}
+
 /// Builds the complete Milestone A [`Router`] for `mail-gol`.
 pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     let router = Router::new()
@@ -2602,6 +3005,704 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     let router = router.get("/health", move |_req| {
         let _ = Arc::clone(&s);
         async { Json(serde_json::json!({ "status": "ok", "service": "mail-gol" })) }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/register", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let general = match load_general(s.db.as_ref()).await {
+                Ok(general) => general,
+                Err(error) => return error.into_response(),
+            };
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let query = req.query::<RegistrationQuery>().unwrap_or_default();
+            if general.signup_mode == "closed" {
+                let mut response = Html(render_register_page(
+                    Some("Registration is closed"),
+                    false,
+                    None,
+                    branding.as_ref(),
+                ))
+                .into_response();
+                *response.status_mut() = StatusCode::NOT_FOUND;
+                return response;
+            }
+            Html(render_register_page(
+                None,
+                general.signup_mode == "invite",
+                query.token.as_deref(),
+                branding.as_ref(),
+            ))
+            .into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/register", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let general = match load_general(s.db.as_ref()).await {
+                Ok(general) => general,
+                Err(error) => return error.into_response(),
+            };
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let input: RegistrationPayload = match req.form() {
+                Ok(input) => input,
+                Err(_) => {
+                    let mut response = Html(render_register_page(
+                        Some("Check the registration form and try again"),
+                        general.signup_mode == "invite",
+                        None,
+                        branding.as_ref(),
+                    ))
+                    .into_response();
+                    *response.status_mut() = StatusCode::BAD_REQUEST;
+                    return response;
+                }
+            };
+            if general.signup_mode == "closed" {
+                let mut response = Html(render_register_page(
+                    Some("Registration is closed"),
+                    false,
+                    None,
+                    branding.as_ref(),
+                ))
+                .into_response();
+                *response.status_mut() = StatusCode::NOT_FOUND;
+                return response;
+            }
+            let email = input.email.trim().to_ascii_lowercase();
+            if !gol::validation::is_valid_email(&email)
+                || !(2..=80).contains(&input.display_name.trim().chars().count())
+                || input.password.len() < 8
+                || input.password.len() > 256
+            {
+                let mut response = Html(render_register_page(
+                    Some("Enter a valid email, a display name, and a password of at least 8 characters"),
+                    general.signup_mode == "invite",
+                    input.invite_token.as_deref(),
+                    branding.as_ref(),
+                ))
+                .into_response();
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                return response;
+            }
+            match s
+                .db
+                .query_one(
+                    "SELECT id FROM users WHERE lower(email) = lower(?)",
+                    &[gol::db::SqlValue::from(email.as_str())],
+                )
+                .await
+            {
+                Ok(Some(_)) => {
+                    let mut response = Html(render_register_page(
+                        Some("An account already exists for this email"),
+                        general.signup_mode == "invite",
+                        input.invite_token.as_deref(),
+                        branding.as_ref(),
+                    ))
+                    .into_response();
+                    *response.status_mut() = StatusCode::CONFLICT;
+                    return response;
+                }
+                Ok(None) => {}
+                Err(error) => return error.into_response(),
+            }
+            if general.signup_mode == "invite" {
+                let Some(token) = input.invite_token.as_deref() else {
+                    let mut response = Html(render_register_page(
+                        Some("An invitation token is required"),
+                        true,
+                        None,
+                        branding.as_ref(),
+                    ))
+                    .into_response();
+                    *response.status_mut() = StatusCode::BAD_REQUEST;
+                    return response;
+                };
+                if let Err(error) = claim_invite(&s, token, &email).await {
+                    let mut response = Html(render_register_page(
+                        Some(&error.public_message()),
+                        true,
+                        Some(token),
+                        branding.as_ref(),
+                    ))
+                    .into_response();
+                    *response.status_mut() = error.status_code();
+                    return response;
+                }
+            }
+            match create_auth_account(
+                &s,
+                &email,
+                &input.display_name,
+                &input.password,
+                false,
+            )
+            .await
+            {
+                Ok(user) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        None,
+                        "auth.register",
+                        Some(("user", &user.id)),
+                        serde_json::json!({}),
+                    )
+                    .await;
+                    Redirect::see_other("/login").into_response()
+                }
+                Err(error) => {
+                    let mut response = Html(render_register_page(
+                        Some(&error.public_message()),
+                        general.signup_mode == "invite",
+                        input.invite_token.as_deref(),
+                        branding.as_ref(),
+                    ))
+                    .into_response();
+                    *response.status_mut() = error.status_code();
+                    response
+                }
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/setup", move |_req| {
+        let s = Arc::clone(&s);
+        async move {
+            let available = match first_run_setup_available(&s).await {
+                Ok(available) => available,
+                Err(error) => return error.into_response(),
+            };
+            if !available {
+                let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+                let mut response =
+                    Html(render_setup_page(Some("Page not found"), branding.as_ref()))
+                        .into_response();
+                *response.status_mut() = StatusCode::NOT_FOUND;
+                return response;
+            }
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            Html(render_setup_page(None, branding.as_ref())).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/setup", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let available = match first_run_setup_available(&s).await {
+                Ok(available) => available,
+                Err(error) => return error.into_response(),
+            };
+            if !available {
+                let mut response =
+                    Html(render_setup_page(Some("Page not found"), branding.as_ref()))
+                        .into_response();
+                *response.status_mut() = StatusCode::NOT_FOUND;
+                return response;
+            }
+            let claimed = match claim_first_run_setup(&s).await {
+                Ok(claimed) => claimed,
+                Err(error) => return error.into_response(),
+            };
+            if !claimed {
+                let mut response =
+                    Html(render_setup_page(Some("Page not found"), branding.as_ref()))
+                        .into_response();
+                *response.status_mut() = StatusCode::NOT_FOUND;
+                return response;
+            }
+            let input: RegistrationPayload = match req.form() {
+                Ok(input) => input,
+                Err(_) => {
+                    release_first_run_setup(&s).await;
+                    let mut response = Html(render_setup_page(
+                        Some("Check the setup form and try again"),
+                        branding.as_ref(),
+                    ))
+                    .into_response();
+                    *response.status_mut() = StatusCode::BAD_REQUEST;
+                    return response;
+                }
+            };
+            let still_available = match first_run_setup_available(&s).await {
+                Ok(available) => available,
+                Err(error) => {
+                    release_first_run_setup(&s).await;
+                    return error.into_response();
+                }
+            };
+            if !still_available {
+                release_first_run_setup(&s).await;
+                let mut response =
+                    Html(render_setup_page(Some("Page not found"), branding.as_ref()))
+                        .into_response();
+                *response.status_mut() = StatusCode::NOT_FOUND;
+                return response;
+            }
+            match create_auth_account(&s, &input.email, &input.display_name, &input.password, true)
+                .await
+            {
+                Ok(user) => {
+                    release_first_run_setup(&s).await;
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&user.id),
+                        "auth.setup.complete",
+                        Some(("user", &user.id)),
+                        serde_json::json!({ "primary_admin": true }),
+                    )
+                    .await;
+                    Redirect::see_other("/login").into_response()
+                }
+                Err(error) => {
+                    release_first_run_setup(&s).await;
+                    let mut response = Html(render_setup_page(
+                        Some(&error.public_message()),
+                        branding.as_ref(),
+                    ))
+                    .into_response();
+                    *response.status_mut() = error.status_code();
+                    response
+                }
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/invites", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let input: InvitePayload = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            let email = input
+                .email
+                .map(|email| email.trim().to_ascii_lowercase())
+                .filter(|email| !email.is_empty());
+            if email
+                .as_deref()
+                .is_some_and(|email| !gol::validation::is_valid_email(email))
+            {
+                return GolError::BadRequest("invite email is invalid".to_owned()).into_response();
+            }
+            let expires_in_days = input.expires_in_days.unwrap_or(7);
+            if !(1..=30).contains(&expires_in_days) {
+                return GolError::BadRequest("invite expiration must be 1–30 days".to_owned())
+                    .into_response();
+            }
+            let token = match password::generate_opaque_token("invite") {
+                Ok(token) => token,
+                Err(error) => return error.into_response(),
+            };
+            let token_hash = password::hash_token_sha256(&token);
+            let id = match password::generate_opaque_token("inv") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            let now = s.clock.now_unix();
+            let expires_at = now.saturating_add(expires_in_days.saturating_mul(86_400));
+            match s.db.execute(
+                "INSERT INTO invites (id, token_hash, email, created_by, created_at, expires_at)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                &[
+                    gol::db::SqlValue::from(id.as_str()),
+                    gol::db::SqlValue::from(token_hash.as_str()),
+                    gol::db::SqlValue::from(email.as_deref()),
+                    gol::db::SqlValue::from(actor.id.as_str()),
+                    gol::db::SqlValue::from(now),
+                    gol::db::SqlValue::from(expires_at),
+                ],
+            ).await {
+                Ok(_) => {
+                    audit_request(
+                        &s, &req, Some(&actor.id), "admin.invite.create",
+                        Some(("invite", &id)), serde_json::json!({ "email_restricted": email.is_some(), "expires_at": expires_at }),
+                    ).await;
+                    let mut response = Json(serde_json::json!({ "id": id, "token": token, "expires_at": expires_at })).into_response();
+                    *response.status_mut() = StatusCode::CREATED;
+                    response
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/onboarding", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(_) => return Redirect::found("/login").into_response(),
+            };
+            if !user_needs_onboarding(&s, &user).await {
+                return Redirect::found("/inbox").into_response();
+            }
+            let preferences = crate::prefs::get_prefs(s.db.as_ref(), &user.id)
+                .await
+                .unwrap_or_default();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            Html(render_onboarding_page(
+                &user.display_name,
+                preferences.time_zone.as_deref().unwrap_or("UTC"),
+                &preferences.theme,
+                None,
+                branding.as_ref(),
+            ))
+            .into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/onboarding", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(_) => return Redirect::found("/login").into_response(),
+            };
+            let input: OnboardingPayload = match req.form() {
+                Ok(input) => input,
+                Err(_) => {
+                    return settings_validation_response("onboarding", "invalid form");
+                }
+            };
+            let name = input.display_name.trim();
+            if !(2..=80).contains(&name.chars().count())
+                || !valid_timezone(input.time_zone.trim())
+                || !matches!(input.theme.as_str(), "system" | "light" | "dark")
+            {
+                let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+                let mut response = Html(render_onboarding_page(
+                    name,
+                    input.time_zone.trim(),
+                    &input.theme,
+                    Some("Choose a valid display name, time zone, and theme"),
+                    branding.as_ref(),
+                ))
+                .into_response();
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                return response;
+            }
+            if let Err(error) =
+                s.db.execute(
+                    "UPDATE users SET display_name = ? WHERE id = ?",
+                    &[
+                        gol::db::SqlValue::from(name),
+                        gol::db::SqlValue::from(user.id.as_str()),
+                    ],
+                )
+                .await
+            {
+                return error.into_response();
+            }
+            if let Err(error) = crate::prefs::put_prefs(
+                s.db.as_ref(),
+                &user.id,
+                serde_json::json!({
+                    "theme": input.theme,
+                    "time_zone": input.time_zone.trim(),
+                    "onboarding_complete": true
+                }),
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                return error.into_response();
+            }
+            audit_request(
+                &s,
+                &req,
+                Some(&user.id),
+                "auth.onboarding.complete",
+                Some(("user", &user.id)),
+                serde_json::json!({ "theme": input.theme, "time_zone": input.time_zone }),
+            )
+            .await;
+            Redirect::see_other("/inbox").into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/forgot-password", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let query = req.query::<ForgotPasswordQuery>().unwrap_or_default();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            Html(render_forgot_password_page(
+                query.sent.as_deref() == Some("1"),
+                None,
+                branding.as_ref(),
+            ))
+            .into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/forgot-password", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let email = req
+                .form::<ForgotPasswordPayload>()
+                .map(|payload| payload.email.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let ip = request_ip(&req).unwrap_or("unknown");
+            let rate_result = enforce_rate_limit(
+                s.rate_limiter.as_ref(),
+                &format!("password-reset:ip:{ip}"),
+                20,
+                3600,
+                s.clock.now_unix(),
+            )
+            .await
+            .err();
+            let rate_result = if let Some(error) = rate_result {
+                Some(error)
+            } else {
+                enforce_rate_limit(
+                    s.rate_limiter.as_ref(),
+                    &format!("password-reset:email:{email}"),
+                    5,
+                    900,
+                    s.clock.now_unix(),
+                )
+                .await
+                .err()
+            };
+            if let Some(error) = rate_result {
+                let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+                let mut response = Html(render_forgot_password_page(true, None, branding.as_ref()))
+                    .into_response();
+                *response.status_mut() = error.status_code();
+                return response;
+            }
+            if gol::validation::is_valid_email(&email) {
+                let _ = send_password_reset(&s, &req, &email).await;
+            }
+            Redirect::see_other("/forgot-password?sent=1").into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/reset-password", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let query = req.query::<ResetPasswordQuery>().unwrap_or_default();
+            let token = query.token.unwrap_or_default();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let valid = if token.is_empty() {
+                false
+            } else {
+                let token_hash = password::hash_token_sha256(&token);
+                s.db.query_one(
+                    "SELECT id FROM password_reset_tokens
+                     WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
+                    &[
+                        gol::db::SqlValue::from(token_hash.as_str()),
+                        gol::db::SqlValue::from(s.clock.now_unix()),
+                    ],
+                )
+                .await
+                .is_ok_and(|row| row.is_some())
+            };
+            if !valid {
+                let mut response = Html(render_reset_password_page(
+                    &token,
+                    Some("This reset link is invalid, expired, or already used"),
+                    branding.as_ref(),
+                ))
+                .into_response();
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                return response;
+            }
+            Html(render_reset_password_page(&token, None, branding.as_ref())).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/reset-password", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let input: ResetPasswordPayload = match req.form() {
+                Ok(input) => input,
+                Err(_) => {
+                    let mut response = Html(render_reset_password_page(
+                        "",
+                        Some("Check the reset form and try again"),
+                        branding.as_ref(),
+                    ))
+                    .into_response();
+                    *response.status_mut() = StatusCode::BAD_REQUEST;
+                    return response;
+                }
+            };
+            if input.password.len() < 8
+                || input.password.len() > 256
+                || input.password != input.confirm_password
+            {
+                let mut response = Html(render_reset_password_page(
+                    &input.token,
+                    Some("Passwords must match and contain at least 8 characters"),
+                    branding.as_ref(),
+                ))
+                .into_response();
+                *response.status_mut() = StatusCode::BAD_REQUEST;
+                return response;
+            }
+            let ip = request_ip(&req).unwrap_or("unknown");
+            let token_hash = password::hash_token_sha256(&input.token);
+            let rate_error = enforce_rate_limit(
+                s.rate_limiter.as_ref(),
+                &format!("password-reset-token:{token_hash}"),
+                10,
+                900,
+                s.clock.now_unix(),
+            )
+            .await
+            .err();
+            let rate_error = if let Some(error) = rate_error {
+                Some(error)
+            } else {
+                enforce_rate_limit(
+                    s.rate_limiter.as_ref(),
+                    &format!("password-reset-attempt:ip:{ip}"),
+                    20,
+                    900,
+                    s.clock.now_unix(),
+                )
+                .await
+                .err()
+            };
+            if let Some(error) = rate_error {
+                let mut response = Html(render_reset_password_page(
+                    &input.token,
+                    Some(&error.public_message()),
+                    branding.as_ref(),
+                ))
+                .into_response();
+                *response.status_mut() = error.status_code();
+                return response;
+            }
+            let now = s.clock.now_unix();
+            let token_row = match s
+                .db
+                .query_one(
+                    "SELECT id, user_id FROM password_reset_tokens
+                 WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
+                    &[
+                        gol::db::SqlValue::from(token_hash.as_str()),
+                        gol::db::SqlValue::from(now),
+                    ],
+                )
+                .await
+            {
+                Ok(Some(row)) => row,
+                Ok(None) => {
+                    let mut response = Html(render_reset_password_page(
+                        &input.token,
+                        Some("This reset link is invalid, expired, or already used"),
+                        branding.as_ref(),
+                    ))
+                    .into_response();
+                    *response.status_mut() = StatusCode::BAD_REQUEST;
+                    return response;
+                }
+                Err(error) => return error.into_response(),
+            };
+            let token_id = match token_row.text("id") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            let user_id = match token_row.text("user_id") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            let password_hash = match password::hash_password(&input.password, 10) {
+                Ok(hash) => hash,
+                Err(error) => return error.into_response(),
+            };
+            match s
+                .db
+                .execute(
+                    "UPDATE password_reset_tokens SET used_at = ?
+                 WHERE id = ? AND used_at IS NULL AND expires_at > ?",
+                    &[
+                        gol::db::SqlValue::from(now),
+                        gol::db::SqlValue::from(token_id.as_str()),
+                        gol::db::SqlValue::from(now),
+                    ],
+                )
+                .await
+            {
+                Ok(1) => {}
+                Ok(_) => {
+                    let mut response = Html(render_reset_password_page(
+                        &input.token,
+                        Some("This reset link is invalid, expired, or already used"),
+                        branding.as_ref(),
+                    ))
+                    .into_response();
+                    *response.status_mut() = StatusCode::BAD_REQUEST;
+                    return response;
+                }
+                Err(error) => return error.into_response(),
+            }
+            if let Err(error) =
+                s.db.execute(
+                    "UPDATE users SET password_hash = ? WHERE id = ?",
+                    &[
+                        gol::db::SqlValue::from(password_hash.as_str()),
+                        gol::db::SqlValue::from(user_id.as_str()),
+                    ],
+                )
+                .await
+            {
+                return error.into_response();
+            }
+            if let Err(error) =
+                s.db.execute(
+                    "DELETE FROM sessions WHERE user_id = ?",
+                    &[gol::db::SqlValue::from(user_id.as_str())],
+                )
+                .await
+            {
+                return error.into_response();
+            }
+            let _ =
+                s.db.execute(
+                    "UPDATE password_reset_tokens SET used_at = ?
+                 WHERE user_id = ? AND used_at IS NULL",
+                    &[
+                        gol::db::SqlValue::from(now),
+                        gol::db::SqlValue::from(user_id.as_str()),
+                    ],
+                )
+                .await;
+            audit_request(
+                &s,
+                &req,
+                Some(&user_id),
+                "auth.password_reset.complete",
+                Some(("user", &user_id)),
+                serde_json::json!({}),
+            )
+            .await;
+            Redirect::see_other("/login?reset=1").into_response()
+        }
     })?;
 
     let s = Arc::clone(&state);
@@ -2657,7 +3758,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         serde_json::json!({}),
                     )
                     .await;
-                    let mut resp = Json(serde_json::json!({ "user": user })).into_response();
+                    let next_path = if user_needs_onboarding(&s, &user).await {
+                        "/onboarding"
+                    } else {
+                        "/inbox"
+                    };
+                    let mut resp =
+                        Json(serde_json::json!({ "user": user, "next_path": next_path }))
+                            .into_response();
                     append_header(&mut resp, header::SET_COOKIE, &cookie);
                     resp
                 }
@@ -5307,8 +6415,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     let router = router.get("/", move |req| {
         let s = Arc::clone(&s);
         async move {
-            if authenticate(&s, &req).await.is_ok() {
-                Redirect::found("/inbox").into_response()
+            if let Ok(user) = authenticate(&s, &req).await {
+                let target = if user_needs_onboarding(&s, &user).await {
+                    "/onboarding"
+                } else {
+                    "/inbox"
+                };
+                Redirect::found(target).into_response()
             } else {
                 let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
                 Html(render_login_page(None, branding.as_ref())).into_response()
@@ -5345,7 +6458,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         serde_json::json!({}),
                     )
                     .await;
-                    let mut resp = Redirect::see_other("/inbox").into_response();
+                    let target = if user_needs_onboarding(&s, &user).await {
+                        "/onboarding"
+                    } else {
+                        "/inbox"
+                    };
+                    let mut resp = Redirect::see_other(target).into_response();
                     append_header(&mut resp, header::SET_COOKIE, &cookie);
                     resp
                 }
@@ -11750,8 +12868,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     let router = router.get("/login", move |req| {
         let s = Arc::clone(&s);
         async move {
-            if authenticate(&s, &req).await.is_ok() {
-                return Redirect::found("/inbox").into_response();
+            if let Ok(user) = authenticate(&s, &req).await {
+                let target = if user_needs_onboarding(&s, &user).await {
+                    "/onboarding"
+                } else {
+                    "/inbox"
+                };
+                return Redirect::found(target).into_response();
             }
             let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
             Html(render_login_page(None, branding.as_ref())).into_response()

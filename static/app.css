@@ -1939,7 +1939,7 @@ body.ai-expanded .ai-foot-inner {
 
 /* Login Page */
 .login-shell {
-  height: 100vh;
+  min-height: 100vh;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -1962,6 +1962,15 @@ body.ai-expanded .ai-foot-inner {
   margin-bottom: 20px;
 }
 .login-sub { font-size: 13px; color: var(--muted); margin: 0 0 18px; }
+.auth-links {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 16px;
+  font-size: 12px;
+}
+.auth-links a { color: var(--accent); text-decoration: none; }
+.auth-links a:hover { text-decoration: underline; }
 
 /* Modals: Command Palette, Search, Create Contact, Lightbox */
 .modal-backdrop {

@@ -91,6 +91,13 @@
     });
   }
   applyTheme();
+  const onboardingForm = document.querySelector('form[action="/onboarding"]');
+  if (onboardingForm) {
+    onboardingForm.addEventListener("submit", () => {
+      const selectedTheme = onboardingForm.elements.theme?.value;
+      if (selectedTheme) applyTheme(selectedTheme);
+    });
+  }
 
   /* 1b. Responsive Viewport Sync (Desktop full/mini, Tablet auto-mini, Mobile hamburger drawer) */
   let userSidebarPref = localStorage.getItem("mg_sidebar_mini");
@@ -1486,6 +1493,36 @@
         } else {
           toast("Could not create account");
         }
+      };
+    }
+    const inviteForm = document.getElementById("admin-invite-form");
+    if (inviteForm) {
+      inviteForm.onsubmit = async (event) => {
+        event.preventDefault();
+        const fields = new FormData(inviteForm);
+        const result = document.getElementById("admin-invite-result");
+        const response = await fetch("/api/admin/invites", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: fields.get("email") || null,
+            expires_in_days: Number(fields.get("expires_in_days") || 7),
+          }),
+        });
+        const payload = await response.json().catch(() => ({}));
+        if (!response.ok || !payload.token) {
+          toast(payload.error || "Could not create invite");
+          return;
+        }
+        const inviteUrl = new URL("/register?token=" + encodeURIComponent(payload.token), window.location.href).toString();
+        result.hidden = false;
+        result.className = "settings-list-row";
+        result.innerHTML = '<span><strong>Copy this one-time invite</strong><small>' + esc(inviteUrl) + '</small></span><button type="button" class="ico-btn sm" data-copy-invite title="Copy invite link" aria-label="Copy invite link">⧉</button>';
+        result.querySelector("[data-copy-invite]").onclick = async () => {
+          await navigator.clipboard.writeText(inviteUrl);
+          toast("Invite link copied");
+        };
+        inviteForm.reset();
       };
     }
     const accountList = document.getElementById("admin-account-list");
