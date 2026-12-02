@@ -109,6 +109,11 @@ pub fn render_calendar_page(
       <div><h2>Booking event types</h2><p>Share a link so people can book time with you.</p></div>
       <button type="button" class="ico-btn accent-pill" id="booking-new-event" title="New event type" aria-label="New event type">{ICO_PLUS}</button>
     </header>
+    <form id="booking-slug-form" class="booking-slug-form">
+      <label>Public booking URL<input name="slug" value="{booking_user_slug}" maxlength="80" pattern="[a-z0-9-]+" required></label>
+      <button type="submit" class="ico-btn" title="Save public URL" aria-label="Save public URL">{ICO_CHECKLIST}</button>
+      <span id="booking-slug-status" class="booking-muted" role="status"></span>
+    </form>
     <div id="booking-event-cards" class="booking-event-cards"><p class="booking-muted">Loading event types…</p></div>
     <form id="booking-event-form" class="booking-editor" hidden>
       <input type="hidden" name="id">

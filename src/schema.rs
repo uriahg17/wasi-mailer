@@ -2130,4 +2130,193 @@ CREATE TABLE IF NOT EXISTS booking_events (
 ",
         ),
     },
+    Migration {
+        version: "0030",
+        name: "persistent_booking_slugs",
+        sqlite_sql: r"
+ALTER TABLE users ADD COLUMN booking_slug TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_booking_slug_unique ON users(booking_slug);
+",
+        postgres_sql: Some(
+            r"
+ALTER TABLE users ADD COLUMN booking_slug TEXT;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_booking_slug_unique ON users(booking_slug);
+",
+        ),
+        mysql_sql: Some(
+            r"
+ALTER TABLE users ADD COLUMN booking_slug VARCHAR(191) NULL;
+CREATE UNIQUE INDEX idx_users_booking_slug_unique ON users(booking_slug);
+",
+        ),
+    },
+    Migration {
+        version: "0031",
+        name: "drive_folders_shares_and_uploads",
+        sqlite_sql: r"
+CREATE TABLE IF NOT EXISTS drive_folders (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    parent_id TEXT REFERENCES drive_folders(id) ON DELETE SET NULL,
+    name TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_drive_folders_parent ON drive_folders(user_id, parent_id, name);
+ALTER TABLE drive_files ADD COLUMN parent_id TEXT REFERENCES drive_folders(id) ON DELETE SET NULL;
+CREATE TABLE IF NOT EXISTS drive_permissions (
+    id TEXT PRIMARY KEY NOT NULL,
+    owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    shared_with_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    file_id TEXT NOT NULL REFERENCES drive_files(id) ON DELETE CASCADE,
+    permission TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE (shared_with_user_id, file_id)
+);
+CREATE TABLE IF NOT EXISTS drive_public_shares (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    file_id TEXT NOT NULL REFERENCES drive_files(id) ON DELETE CASCADE,
+    token_hash CHAR(64) NOT NULL UNIQUE,
+    expires_at INTEGER,
+    password_hash TEXT,
+    download_count INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS drive_uploads (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    parent_id TEXT REFERENCES drive_folders(id) ON DELETE SET NULL,
+    filename TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    total_size INTEGER NOT NULL,
+    part_size INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS drive_upload_parts (
+    upload_id TEXT NOT NULL REFERENCES drive_uploads(id) ON DELETE CASCADE,
+    part_number INTEGER NOT NULL,
+    storage_key TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    uploaded_at INTEGER NOT NULL,
+    PRIMARY KEY (upload_id, part_number)
+);
+",
+        postgres_sql: Some(
+            r"
+CREATE TABLE IF NOT EXISTS drive_folders (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    parent_id TEXT REFERENCES drive_folders(id) ON DELETE SET NULL,
+    name TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_drive_folders_parent ON drive_folders(user_id, parent_id, name);
+ALTER TABLE drive_files ADD COLUMN parent_id TEXT REFERENCES drive_folders(id) ON DELETE SET NULL;
+CREATE TABLE IF NOT EXISTS drive_permissions (
+    id TEXT PRIMARY KEY NOT NULL,
+    owner_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    shared_with_user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    file_id TEXT NOT NULL REFERENCES drive_files(id) ON DELETE CASCADE,
+    permission TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    UNIQUE (shared_with_user_id, file_id)
+);
+CREATE TABLE IF NOT EXISTS drive_public_shares (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    file_id TEXT NOT NULL REFERENCES drive_files(id) ON DELETE CASCADE,
+    token_hash CHAR(64) NOT NULL UNIQUE,
+    expires_at BIGINT,
+    password_hash TEXT,
+    download_count BIGINT NOT NULL DEFAULT 0,
+    created_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS drive_uploads (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    parent_id TEXT REFERENCES drive_folders(id) ON DELETE SET NULL,
+    filename TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    total_size BIGINT NOT NULL,
+    part_size BIGINT NOT NULL,
+    created_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS drive_upload_parts (
+    upload_id TEXT NOT NULL REFERENCES drive_uploads(id) ON DELETE CASCADE,
+    part_number INTEGER NOT NULL,
+    storage_key TEXT NOT NULL,
+    size_bytes BIGINT NOT NULL,
+    uploaded_at BIGINT NOT NULL,
+    PRIMARY KEY (upload_id, part_number)
+);
+",
+        ),
+        mysql_sql: Some(
+            r"
+CREATE TABLE IF NOT EXISTS drive_folders (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    user_id VARCHAR(64) NOT NULL,
+    parent_id VARCHAR(64),
+    name VARCHAR(255) NOT NULL,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    INDEX idx_drive_folders_parent (user_id, parent_id, name),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (parent_id) REFERENCES drive_folders(id) ON DELETE SET NULL
+);
+ALTER TABLE drive_files ADD COLUMN parent_id VARCHAR(64) NULL,
+    ADD CONSTRAINT fk_drive_files_parent FOREIGN KEY (parent_id) REFERENCES drive_folders(id) ON DELETE SET NULL;
+CREATE TABLE IF NOT EXISTS drive_permissions (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    owner_user_id VARCHAR(64) NOT NULL,
+    shared_with_user_id VARCHAR(64) NOT NULL,
+    file_id VARCHAR(64) NOT NULL,
+    permission VARCHAR(8) NOT NULL,
+    created_at BIGINT NOT NULL,
+    UNIQUE KEY uq_drive_permission_user_file (shared_with_user_id, file_id),
+    FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (shared_with_user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (file_id) REFERENCES drive_files(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS drive_public_shares (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    user_id VARCHAR(64) NOT NULL,
+    file_id VARCHAR(64) NOT NULL,
+    token_hash CHAR(64) NOT NULL UNIQUE,
+    expires_at BIGINT,
+    password_hash VARCHAR(255),
+    download_count BIGINT NOT NULL DEFAULT 0,
+    created_at BIGINT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (file_id) REFERENCES drive_files(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS drive_uploads (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    user_id VARCHAR(64) NOT NULL,
+    parent_id VARCHAR(64),
+    filename VARCHAR(255) NOT NULL,
+    content_type VARCHAR(128) NOT NULL,
+    total_size BIGINT NOT NULL,
+    part_size BIGINT NOT NULL,
+    created_at BIGINT NOT NULL,
+    expires_at BIGINT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (parent_id) REFERENCES drive_folders(id) ON DELETE SET NULL
+);
+CREATE TABLE IF NOT EXISTS drive_upload_parts (
+    upload_id VARCHAR(64) NOT NULL,
+    part_number INT NOT NULL,
+    storage_key VARCHAR(512) NOT NULL,
+    size_bytes BIGINT NOT NULL,
+    uploaded_at BIGINT NOT NULL,
+    PRIMARY KEY (upload_id, part_number),
+    FOREIGN KEY (upload_id) REFERENCES drive_uploads(id) ON DELETE CASCADE
+);
+",
+        ),
+    },
 ];

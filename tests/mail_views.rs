@@ -113,6 +113,32 @@ async fn login(app: &TestApp, email: &str) -> String {
 }
 
 #[tokio::test]
+async fn message_mutations_publish_realtime_count_events() {
+    let (app, _, _) = seeded_app().await;
+    let alice_cookie = login(&app, DEMO_ALICE_EMAIL).await;
+    let response = app
+        .post_json(
+            "/api/messages/msg_alice_1/read",
+            &serde_json::json!({"is_read": true}),
+            &[
+                ("cookie", &alice_cookie),
+                ("origin", "http://localhost:8787"),
+            ],
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let events = app
+        .get("/api/events?since=0", &[("cookie", &alice_cookie)])
+        .await;
+    let events: Value = serde_json::from_slice(events.body()).unwrap_or_default();
+    assert!(events["events"].as_array().is_some_and(|items| {
+        items
+            .iter()
+            .any(|event| event["event_type"] == "message.counts")
+    }));
+}
+
+#[tokio::test]
 async fn mail_views_apply_folder_snooze_and_star_filters() -> gol::error::Result<()> {
     let db = seeded_db().await?;
     for (id, role, received_at) in [

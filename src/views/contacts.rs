@@ -78,6 +78,7 @@ pub fn render_contacts_page(ctx: &ShellContext<'_>, contacts: &[Contact]) -> Str
         let unblock_hidden = if c.is_blocked { "" } else { "hidden" };
         format!(
             r#"<div id="crm-inspector-body" data-active-id="{id}" data-avatar="{avatar}">
+  <div class="crm-inspector-head"><strong>Contact details</strong><button type="button" class="ico-btn sm" data-close-crm-inspector title="Close contact details" aria-label="Close contact details">{ICO_X}</button></div>
   <div class="crm-hero">
     <span class="avatar lg {tone}" id="crm-det-avatar">{init}</span>
     <h2 class="crm-hero-name" id="crm-det-name">{name}</h2>
@@ -100,7 +101,7 @@ pub fn render_contacts_page(ctx: &ShellContext<'_>, contacts: &[Contact]) -> Str
     <div><label class="crm-field-label">Notes</label><textarea class="crm-notes-area" id="crm-ed-notes" placeholder="Add private notes…">{notes}</textarea></div>
     <div style="display:flex;align-items:center;justify-content:space-between">
       <span class="crm-save-status" id="crm-save-status"></span>
-      <button type="submit" class="pill-btn primary">Save</button>
+      <button type="submit" class="ico-btn accent-pill" title="Save contact" aria-label="Save contact">{ICO_CHECKLIST}</button>
     </div>
   </form>
   <section class="crm-field-group" style="margin-top:18px">
@@ -160,6 +161,7 @@ pub fn render_contacts_page(ctx: &ShellContext<'_>, contacts: &[Contact]) -> Str
       <div class="crm-rows" id="crm-rows">{rows}</div>
     </section>
     <aside class="crm-inspector">{first_inspector}</aside>
+    <button type="button" class="crm-inspector-backdrop" data-close-crm-inspector aria-label="Close contact details"></button>
   </div>
   <div class="modal-backdrop" id="contact-modal" aria-hidden="true">
     <div class="modal-card" role="dialog" aria-label="New contact">

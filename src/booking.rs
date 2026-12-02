@@ -67,6 +67,8 @@ pub struct BookingEventInput {
 pub struct PublicBookingEvent {
     /// Event definition.
     pub event: BookingEvent,
+    /// Stable public account slug.
+    pub user_slug: String,
     /// Host display name.
     pub host_name: String,
     /// Host notification address.
@@ -265,20 +267,30 @@ pub async fn find_public_booking_event(
     let rows = db
         .query(
             "SELECT b.id, b.user_id, b.title, b.slug, b.duration_minutes, b.buffer_minutes,
-                    b.availability, b.enabled, u.display_name AS host_name, u.email AS host_email
+                    b.availability, b.enabled, u.display_name AS host_name, u.email AS host_email,
+                    u.booking_slug
              FROM booking_events b JOIN users u ON u.id = b.user_id
              WHERE b.slug = ? AND b.enabled = TRUE",
             &[SqlValue::from(event_slug)],
         )
         .await?;
     for row in rows {
-        if public_user_slug(&row.text("user_id")?) != user_slug {
+        let user_id = row.text("user_id")?;
+        let current_slug = match row
+            .opt_text("booking_slug")?
+            .filter(|slug| !slug.is_empty())
+        {
+            Some(slug) => slug,
+            None => ensure_booking_slug(db, &user_id).await?,
+        };
+        if user_slug != current_slug && public_user_slug(&user_id) != user_slug {
             continue;
         }
         let host_name = row.text("host_name")?;
         let host_email = row.text("host_email")?;
         return Ok(Some(PublicBookingEvent {
             event: read_booking_event(row)?,
+            user_slug: current_slug,
             host_name,
             host_email,
         }));
@@ -293,6 +305,74 @@ pub fn public_user_slug(user_id: &str) -> String {
         .strip_prefix("usr_")
         .unwrap_or(user_id)
         .to_ascii_lowercase()
+}
+
+/// Creates a unique URL slug from a display name, adding a stable suffix on collision.
+pub async fn ensure_booking_slug(db: &dyn Database, user_id: &str) -> Result<String> {
+    let Some(user) = db
+        .query_one(
+            "SELECT display_name, booking_slug FROM users WHERE id = ?",
+            &[SqlValue::from(user_id)],
+        )
+        .await?
+    else {
+        return Err(GolError::NotFound("user not found".to_owned()));
+    };
+    if let Some(slug) = user
+        .opt_text("booking_slug")?
+        .filter(|slug| !slug.is_empty())
+    {
+        return Ok(slug);
+    }
+    let base = slugify_display_name(&user.text("display_name")?);
+    let base = if base.is_empty() {
+        "user".to_owned()
+    } else {
+        base
+    };
+    let suffix = user_id
+        .chars()
+        .rev()
+        .take(6)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect::<String>();
+    for candidate in [base.clone(), format!("{base}-{suffix}")] {
+        if db
+            .query_one(
+                "SELECT id FROM users WHERE booking_slug = ? AND id <> ?",
+                &[SqlValue::from(candidate.as_str()), SqlValue::from(user_id)],
+            )
+            .await?
+            .is_some()
+        {
+            continue;
+        }
+        db.execute(
+            "UPDATE users SET booking_slug = ? WHERE id = ? AND booking_slug IS NULL",
+            &[SqlValue::from(candidate.as_str()), SqlValue::from(user_id)],
+        )
+        .await?;
+        return Ok(candidate);
+    }
+    Err(GolError::Conflict(
+        "could not create a unique booking slug".to_owned(),
+    ))
+}
+
+/// Slugifies a user-facing display name.
+#[must_use]
+pub fn slugify_display_name(name: &str) -> String {
+    let mut slug = String::new();
+    for character in name.chars().flat_map(char::to_lowercase) {
+        if character.is_ascii_alphanumeric() {
+            slug.push(character);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.trim_matches('-').to_owned()
 }
 
 /// Loads existing event ranges overlapping a UTC interval.

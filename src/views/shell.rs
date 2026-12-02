@@ -203,6 +203,13 @@ pub(super) fn render_shell_page(
         .map(|m| m.address.as_str())
         .unwrap_or("All Mailboxes");
     let active_mb_id = ctx.active_mailbox_id.unwrap_or("");
+    let sidebar_mode = if ctx.active_nav.starts_with("admin:") {
+        "admin"
+    } else if ctx.active_nav.starts_with("settings:") {
+        "settings"
+    } else {
+        "mail"
+    };
 
     let folder_defs = [
         ("inbox", "/inbox", "Inbox", ICO_INBOX),
@@ -469,7 +476,7 @@ pub(super) fn render_shell_page(
     <div class="app-body">
       <div class="drawer-backdrop" id="drawer-backdrop" aria-hidden="true"></div>
       <div class="ai-backdrop" id="ai-backdrop" aria-hidden="true"></div>
-      <aside class="sidebar">
+      <aside class="sidebar" data-sidebar-mode="{sidebar_mode}">
         {sidebar_inner}
         <div class="sidebar-foot">
           <button type="button" class="shortcuts-trigger" data-open-shortcuts title="Shortcuts (?)">
@@ -480,7 +487,7 @@ pub(super) fn render_shell_page(
       </aside>
 
       <div class="workspace-area">
-        {content_html}
+        <div class="page-content" data-pjax-content>{content_html}</div>
         {ai_sidebar}
       </div>
     </div>
@@ -493,6 +500,7 @@ pub(super) fn render_shell_page(
         brand = encode_text(brand),
         mb_id = encode_text(active_mb_id),
         mb_label = encode_text(active_mb_label),
+        sidebar_mode = sidebar_mode,
         shortcuts = if ctx.shortcuts_enabled { "on" } else { "off" },
         modals = render_modals(),
     )

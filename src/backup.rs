@@ -276,6 +276,78 @@ pub async fn run_scheduled_backup(
 
 const ADDITIONAL_BACKUP_TABLES: &[(&str, &[&str])] = &[
     (
+        "drive_folders",
+        &[
+            "id",
+            "user_id",
+            "parent_id",
+            "name",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "drive_files",
+        &[
+            "id",
+            "user_id",
+            "filename",
+            "content_type",
+            "size_bytes",
+            "storage_key",
+            "created_at",
+            "parent_id",
+        ],
+    ),
+    (
+        "drive_permissions",
+        &[
+            "id",
+            "owner_user_id",
+            "shared_with_user_id",
+            "file_id",
+            "permission",
+            "created_at",
+        ],
+    ),
+    (
+        "drive_public_shares",
+        &[
+            "id",
+            "user_id",
+            "file_id",
+            "token_hash",
+            "expires_at",
+            "password_hash",
+            "download_count",
+            "created_at",
+        ],
+    ),
+    (
+        "drive_uploads",
+        &[
+            "id",
+            "user_id",
+            "parent_id",
+            "filename",
+            "content_type",
+            "total_size",
+            "part_size",
+            "created_at",
+            "expires_at",
+        ],
+    ),
+    (
+        "drive_upload_parts",
+        &[
+            "upload_id",
+            "part_number",
+            "storage_key",
+            "size_bytes",
+            "uploaded_at",
+        ],
+    ),
+    (
         "booking_events",
         &[
             "id",
@@ -705,6 +777,9 @@ pub struct BackupUser {
     pub email: String,
     /// Display name.
     pub display_name: String,
+    /// Optional stable public booking slug.
+    #[serde(default)]
+    pub booking_slug: Option<String>,
     /// Password hash or `!passkey-only`.
     pub password_hash: String,
     /// Role.
@@ -872,7 +947,7 @@ async fn export_backup_contents(db: &dyn Database, now_unix: i64) -> Result<Back
     let mut users = Vec::new();
     for r in db
         .query(
-            "SELECT id, email, display_name, password_hash, role, disabled, created_at FROM users ORDER BY id",
+            "SELECT id, email, display_name, password_hash, role, disabled, created_at, booking_slug FROM users ORDER BY id",
             &[],
         )
         .await?
@@ -881,6 +956,7 @@ async fn export_backup_contents(db: &dyn Database, now_unix: i64) -> Result<Back
             id: r.text("id")?,
             email: r.text("email")?,
             display_name: r.text("display_name")?,
+            booking_slug: r.opt_text("booking_slug")?,
             password_hash: r.text("password_hash")?,
             role: r.text("role")?,
             disabled: r.bool("disabled")?,
@@ -1142,8 +1218,8 @@ pub async fn restore_backup(
 
     for u in &doc.users {
         db.execute(
-            "INSERT OR IGNORE INTO users (id, email, display_name, password_hash, role, disabled, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            "INSERT OR IGNORE INTO users (id, email, display_name, password_hash, role, disabled, created_at, booking_slug)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
             &[
                 SqlValue::from(u.id.as_str()),
                 SqlValue::from(u.email.as_str()),
@@ -1152,6 +1228,7 @@ pub async fn restore_backup(
                 SqlValue::from(u.role.as_str()),
                 SqlValue::from(u.disabled),
                 SqlValue::from(u.created_at),
+                SqlValue::from(u.booking_slug.as_deref()),
             ],
         )
         .await?;
@@ -1392,6 +1469,28 @@ pub async fn restore_backup(
                 )
             }
         };
+        let folder_parent_columns = if table.table == "drive_folders" {
+            let id_index = table
+                .columns
+                .iter()
+                .position(|column| column == "id")
+                .ok_or_else(|| {
+                    GolError::BadRequest("backup drive_folders table has no id column".to_owned())
+                })?;
+            let parent_index = table
+                .columns
+                .iter()
+                .position(|column| column == "parent_id")
+                .ok_or_else(|| {
+                    GolError::BadRequest(
+                        "backup drive_folders table has no parent_id column".to_owned(),
+                    )
+                })?;
+            Some((id_index, parent_index))
+        } else {
+            None
+        };
+        let mut folder_parents = Vec::new();
         for row in &table.rows {
             if row.len() != table.columns.len() {
                 return Err(GolError::BadRequest(format!(
@@ -1426,8 +1525,36 @@ pub async fn restore_backup(
                     }
                 });
             }
-            db.execute(&insert, &params).await?;
+            let folder_parent = if let Some((id_index, parent_index)) = folder_parent_columns {
+                let id = row[id_index]
+                    .as_str()
+                    .ok_or_else(|| {
+                        GolError::BadRequest("backup drive folder id must be text".to_owned())
+                    })?
+                    .to_owned();
+                let parent_id = row[parent_index].as_str().map(str::to_owned);
+                params[parent_index] = SqlValue::Null;
+                Some((id, parent_id))
+            } else {
+                None
+            };
+            let inserted = db.execute(&insert, &params).await?;
+            if inserted > 0
+                && let Some(folder_parent) = folder_parent
+            {
+                folder_parents.push(folder_parent);
+            }
             restored += 1;
+        }
+        for (id, parent_id) in folder_parents {
+            db.execute(
+                "UPDATE drive_folders SET parent_id = ? WHERE id = ?",
+                &[
+                    SqlValue::from(parent_id.as_deref()),
+                    SqlValue::from(id.as_str()),
+                ],
+            )
+            .await?;
         }
     }
 

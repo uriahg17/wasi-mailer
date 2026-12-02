@@ -136,6 +136,7 @@ pub async fn create_user_with_mailbox(
         ],
     )
     .await?;
+    crate::booking::ensure_booking_slug(db, &user_id).await?;
 
     db.execute(
         "INSERT INTO mailboxes (id, domain_id, address, display_name, is_shared, created_at)

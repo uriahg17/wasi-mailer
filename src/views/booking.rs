@@ -1,5 +1,6 @@
 //! Public booking pages.
 
+use super::icons::*;
 use crate::booking::PublicBookingEvent;
 use html_escape::encode_text;
 
@@ -25,13 +26,25 @@ pub fn render_public_booking_page(booking: &PublicBookingEvent, user_slug: &str)
       <p class="booking-duration">{duration} minutes · {host}</p>
       <p class="booking-description">Choose a day and time that works for you.</p>
       <div class="booking-form-grid">
-        <label for="booking-date">Date</label>
-        <input id="booking-date" type="date" value="" required>
         <label for="booking-timezone">Your time zone</label>
         <input id="booking-timezone" type="text" autocomplete="off" placeholder="America/New_York">
       </div>
-      <div id="booking-slots" class="booking-slots" aria-live="polite">
-        <p class="booking-muted">Choose a date to see available times.</p>
+      <div class="booking-calendar-layout">
+        <section class="booking-month-panel">
+          <header class="booking-month-header">
+            <button type="button" class="ico-btn sm" id="booking-month-prev" aria-label="Previous month" title="Previous month">{ICO_CHEV_L}</button>
+            <h2 id="booking-month-label"></h2>
+            <button type="button" class="ico-btn sm" id="booking-month-next" aria-label="Next month" title="Next month">{ICO_CHEV_R}</button>
+          </header>
+          <div class="booking-weekdays" aria-hidden="true"><span>Su</span><span>Mo</span><span>Tu</span><span>We</span><span>Th</span><span>Fr</span><span>Sa</span></div>
+          <div id="booking-calendar-days" class="booking-calendar-days" role="grid" aria-label="Available booking dates"></div>
+        </section>
+        <section class="booking-slot-panel">
+          <h2 id="booking-selected-label">Choose a date</h2>
+          <div id="booking-slots" class="booking-slots" aria-live="polite">
+            <p class="booking-muted">Available days are highlighted.</p>
+          </div>
+        </section>
       </div>
       <form id="public-booking-form" class="booking-guest-form">
         <label for="booking-guest-name">Your name</label>

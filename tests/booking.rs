@@ -10,7 +10,8 @@ use gol::db::{Database, SqlValue};
 use http::{Method, StatusCode};
 use mail_gol::backup::BackupDocument;
 use mail_gol::booking::{
-    AvailabilityRange, BookingEventInput, WeeklyAvailability, save_booking_event,
+    AvailabilityRange, BookingEventInput, WeeklyAvailability, ensure_booking_slug,
+    save_booking_event,
 };
 use mail_gol::seed::DEMO_ALICE_EMAIL;
 
@@ -49,6 +50,38 @@ async fn create_event(harness: &support::Harness) {
 }
 
 #[tokio::test]
+async fn booking_slug_defaults_from_name_and_legacy_links_redirect_to_custom_slug() {
+    let harness = support::setup().await;
+    assert_eq!(
+        ensure_booking_slug(harness.db.as_ref(), "usr_alice")
+            .await
+            .expect("default booking slug"),
+        "alice-chen"
+    );
+    harness
+        .db
+        .execute(
+            "UPDATE users SET booking_slug = 'alice-public' WHERE id = 'usr_alice'",
+            &[],
+        )
+        .await
+        .expect("custom booking slug");
+    create_event(&harness).await;
+    let response = harness
+        .app
+        .request(Method::GET, "/book/alice/intro", &[], Bytes::new())
+        .await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        response
+            .headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok()),
+        Some("/book/alice-public/intro")
+    );
+}
+
+#[tokio::test]
 async fn public_booking_creates_calendar_event_and_emails_both_parties_with_ics() {
     let harness = support::setup().await;
     create_event(&harness).await;
@@ -56,8 +89,19 @@ async fn public_booking_creates_calendar_event_and_emails_both_parties_with_ics(
         .app
         .request(Method::GET, "/book/alice/intro", &[], Bytes::new())
         .await;
+    assert_eq!(page.status(), StatusCode::FOUND);
+    assert_eq!(
+        page.headers()
+            .get("location")
+            .and_then(|value| value.to_str().ok()),
+        Some("/book/alice-chen/intro")
+    );
+    let page = harness
+        .app
+        .request(Method::GET, "/book/alice-chen/intro", &[], Bytes::new())
+        .await;
     assert_eq!(page.status(), StatusCode::OK);
-    assert!(String::from_utf8_lossy(page.body()).contains("Choose a day and time"));
+    assert!(String::from_utf8_lossy(page.body()).contains("booking-calendar-days"));
 
     let response = harness
         .app

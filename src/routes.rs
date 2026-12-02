@@ -40,9 +40,16 @@ use crate::aws;
 use crate::backup::{BackupDocument, export_backup, import_mbox, restore_backup};
 use crate::booking::{
     BookingEventInput, compute_slots, delete_booking_event, find_public_booking_event,
-    list_booking_events, load_busy_times, local_day_bounds, public_user_slug, save_booking_event,
+    list_booking_events, load_busy_times, local_day_bounds, save_booking_event,
 };
-use crate::drive::{delete_drive_file, download_drive_file, list_drive_files, upload_drive_file};
+use crate::drive::{
+    cancel_drive_upload, complete_drive_upload, create_drive_folder, create_public_drive_share,
+    delete_drive_file, delete_drive_folder, download_drive_file, download_public_drive_share,
+    drive_breadcrumbs, find_public_drive_share, grant_drive_file_access, list_all_drive_folders,
+    list_drive_files, list_drive_files_in_folder, list_drive_folders, move_drive_file,
+    preview_public_drive_share, replace_drive_file, start_drive_upload, store_drive_upload_part,
+    update_drive_folder, upload_drive_file_in_folder, zip_drive_files,
+};
 use crate::general::{GeneralSettings, load_general, save_general};
 #[cfg(all(not(target_arch = "wasm32"), feature = "serve"))]
 use crate::import::process_import_job_chunk;
@@ -2444,6 +2451,18 @@ async fn pending_migrations(db: &dyn Database) -> Result<Vec<(String, String)>> 
         .filter(|migration| !applied.contains(migration.version))
         .map(|migration| (migration.version.to_owned(), migration.name.to_owned()))
         .collect())
+}
+
+async fn publish_message_counts_changed(state: &AppState, mailbox_id: &str) {
+    let _ = state
+        .events
+        .publish(RealtimeEvent {
+            topic: format!("mailbox:{mailbox_id}"),
+            event_type: "message.counts".to_owned(),
+            payload: serde_json::json!({ "mailbox_id": mailbox_id }),
+            timestamp: state.clock.now_unix(),
+        })
+        .await;
 }
 
 async fn apply_message_action(
@@ -6392,6 +6411,9 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     return error.into_response();
                 }
             }
+            for mailbox_id in scope.mailbox_ids() {
+                publish_message_counts_changed(&s, mailbox_id.as_str()).await;
+            }
             Json(serde_json::json!({ "updated": input.ids.len() })).into_response()
         }
     })?;
@@ -7299,7 +7321,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Err(e) => return e.into_response(),
                 };
             match set_message_read(s.db.as_ref(), &scope, &msg_id, payload.is_read).await {
-                Ok(true) => Json(serde_json::json!({ "updated": true })).into_response(),
+                Ok(true) => {
+                    for mailbox_id in scope.mailbox_ids() {
+                        publish_message_counts_changed(&s, mailbox_id.as_str()).await;
+                    }
+                    Json(serde_json::json!({ "updated": true })).into_response()
+                }
                 Ok(false) => GolError::NotFound("message not found".to_owned()).into_response(),
                 Err(e) => e.into_response(),
             }
@@ -7335,7 +7362,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Err(e) => return e.into_response(),
                 };
             match set_message_starred(s.db.as_ref(), &scope, &msg_id, payload.is_starred).await {
-                Ok(true) => Json(serde_json::json!({ "updated": true })).into_response(),
+                Ok(true) => {
+                    for mailbox_id in scope.mailbox_ids() {
+                        publish_message_counts_changed(&s, mailbox_id.as_str()).await;
+                    }
+                    Json(serde_json::json!({ "updated": true })).into_response()
+                }
                 Ok(false) => GolError::NotFound("message not found".to_owned()).into_response(),
                 Err(e) => e.into_response(),
             }
@@ -7371,7 +7403,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Err(e) => return e.into_response(),
                 };
             match move_message_to_folder(s.db.as_ref(), &scope, &msg_id, &payload.folder).await {
-                Ok(true) => Json(serde_json::json!({ "moved": true })).into_response(),
+                Ok(true) => {
+                    for mailbox_id in scope.mailbox_ids() {
+                        publish_message_counts_changed(&s, mailbox_id.as_str()).await;
+                    }
+                    Json(serde_json::json!({ "moved": true })).into_response()
+                }
                 Ok(false) => GolError::NotFound("message or target folder not found".to_owned())
                     .into_response(),
                 Err(e) => e.into_response(),
@@ -11230,6 +11267,70 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
 
     // Booking event type management.
     let s = Arc::clone(&state);
+    let router = router.put("/api/calendar/booking-slug", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            #[derive(Deserialize)]
+            struct SlugInput {
+                slug: String,
+            }
+            let input: SlugInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            let slug = input.slug.trim();
+            if !(2..=80).contains(&slug.len())
+                || !slug
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+                || slug.starts_with('-')
+                || slug.ends_with('-')
+            {
+                return GolError::BadRequest(
+                    "slug must use lowercase letters, numbers, and hyphens".to_owned(),
+                )
+                .into_response();
+            }
+            match s
+                .db
+                .query_one(
+                    "SELECT id FROM users WHERE booking_slug = ? AND id <> ?",
+                    &[
+                        gol::db::SqlValue::from(slug),
+                        gol::db::SqlValue::from(user.id.as_str()),
+                    ],
+                )
+                .await
+            {
+                Ok(Some(_)) => {
+                    return GolError::Conflict("booking URL is already in use".to_owned())
+                        .into_response();
+                }
+                Err(error) => return error.into_response(),
+                Ok(None) => {}
+            }
+            match s
+                .db
+                .execute(
+                    "UPDATE users SET booking_slug = ? WHERE id = ?",
+                    &[
+                        gol::db::SqlValue::from(slug),
+                        gol::db::SqlValue::from(user.id.as_str()),
+                    ],
+                )
+                .await
+            {
+                Ok(_) => Json(serde_json::json!({"slug":slug})).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
     let router = router.get("/api/calendar/booking-events", move |req| {
         let s = Arc::clone(&s);
         async move {
@@ -12123,11 +12224,17 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .and_then(|v| v.to_str().ok())
                 .unwrap_or("application/octet-stream")
                 .to_owned();
+            let parent_id = req
+                .headers()
+                .get("x-drive-folder")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
             let body = req.body().clone();
-            match upload_drive_file(
+            match upload_drive_file_in_folder(
                 s.db.as_ref(),
                 s.store.as_ref(),
                 &user.id,
+                parent_id.as_deref(),
                 &filename,
                 &content_type,
                 body,
@@ -12145,7 +12252,70 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
+    let s = Arc::clone(&state);
+    let router = router.put("/api/drive/files/:id/move", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct MoveInput {
+                parent_id: Option<String>,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: MoveInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            match move_drive_file(s.db.as_ref(), &user.id, &id, input.parent_id.as_deref()).await {
+                Ok(true) => Json(serde_json::json!({"moved":true})).into_response(),
+                Ok(false) => GolError::NotFound("drive file not found".to_owned()).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
     // GET /api/drive/files/:id?disposition=inline|attachment
+    let s = Arc::clone(&state);
+    let router = router.put("/api/drive/files/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let content_type = req
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .to_owned();
+            match replace_drive_file(
+                s.db.as_ref(),
+                s.store.as_ref(),
+                &user.id,
+                &id,
+                req.body().clone(),
+                &content_type,
+            )
+            .await
+            {
+                Ok(true) => Json(serde_json::json!({"updated":true})).into_response(),
+                Ok(false) => GolError::NotFound("drive file not found".to_owned()).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
     let s = Arc::clone(&state);
     let router = router.get("/api/drive/files/:id", move |req| {
         let s = Arc::clone(&s);
@@ -12206,6 +12376,730 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),
                 Ok(false) => GolError::NotFound("drive file not found".to_owned()).into_response(),
                 Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/drive/uploads", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct UploadInput {
+                filename: String,
+                content_type: Option<String>,
+                size_bytes: usize,
+                parent_id: Option<String>,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let input: UploadInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            match start_drive_upload(
+                s.db.as_ref(),
+                &user.id,
+                input.parent_id.as_deref(),
+                &input.filename,
+                input
+                    .content_type
+                    .as_deref()
+                    .unwrap_or("application/octet-stream"),
+                input.size_bytes,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(plan) => {
+                    let mut response = Json(plan).into_response();
+                    *response.status_mut() = StatusCode::CREATED;
+                    response
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.put("/api/drive/uploads/:id/parts/:part", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let part = match req
+                .path_params()
+                .require("part")
+                .ok()
+                .and_then(|value| value.parse::<usize>().ok())
+            {
+                Some(part) => part,
+                None => {
+                    return GolError::BadRequest("part number must be an integer".to_owned())
+                        .into_response();
+                }
+            };
+            match store_drive_upload_part(
+                s.db.as_ref(),
+                s.store.as_ref(),
+                &user.id,
+                &id,
+                part,
+                req.body().clone(),
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(()) => Json(serde_json::json!({"stored":true,"part":part})).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/drive/uploads/:id/complete", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match complete_drive_upload(
+                s.db.as_ref(),
+                s.store.as_ref(),
+                &user.id,
+                &id,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(file) => {
+                    let mut response = Json(file).into_response();
+                    *response.status_mut() = StatusCode::CREATED;
+                    response
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/drive/uploads/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match cancel_drive_upload(s.db.as_ref(), s.store.as_ref(), &user.id, &id).await {
+                Ok(true) => Json(serde_json::json!({"cancelled":true})).into_response(),
+                Ok(false) => GolError::NotFound("upload not found".to_owned()).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/drive/bulk", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct BulkInput {
+                action: String,
+                file_ids: Vec<String>,
+                parent_id: Option<String>,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let input: BulkInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            if input.file_ids.is_empty() || input.file_ids.len() > 100 {
+                return GolError::BadRequest("select between 1 and 100 files".to_owned())
+                    .into_response();
+            }
+            for id in &input.file_ids {
+                let result = match input.action.as_str() {
+                    "delete" => {
+                        match delete_drive_file(s.db.as_ref(), s.store.as_ref(), &user.id, id).await
+                        {
+                            Ok(true) => Ok(()),
+                            Ok(false) => Err(GolError::NotFound("drive file not found".to_owned())),
+                            Err(error) => Err(error),
+                        }
+                    }
+                    "move" => match move_drive_file(
+                        s.db.as_ref(),
+                        &user.id,
+                        id,
+                        input.parent_id.as_deref(),
+                    )
+                    .await
+                    {
+                        Ok(true) => Ok(()),
+                        Ok(false) => Err(GolError::NotFound("drive file not found".to_owned())),
+                        Err(error) => Err(error),
+                    },
+                    _ => {
+                        return GolError::BadRequest("action must be move or delete".to_owned())
+                            .into_response();
+                    }
+                };
+                if let Err(error) = result {
+                    return error.into_response();
+                }
+            }
+            Json(serde_json::json!({"updated":input.file_ids.len()})).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/drive/bulk.zip", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct ZipInput {
+                file_ids: Vec<String>,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let input: ZipInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            match zip_drive_files(s.db.as_ref(), s.store.as_ref(), &user.id, &input.file_ids).await
+            {
+                Ok(body) => Binary {
+                    content_type: "application/zip".to_owned(),
+                    body,
+                    content_disposition: Some(
+                        "attachment; filename=\"drive-files.zip\"".to_owned(),
+                    ),
+                }
+                .into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/drive/folders", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Default, Deserialize)]
+            struct FolderQuery {
+                parent_id: Option<String>,
+                all: Option<bool>,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let query: FolderQuery = req.query().unwrap_or_default();
+            let result = if query.all.unwrap_or(false) {
+                list_all_drive_folders(s.db.as_ref(), &user.id).await
+            } else {
+                list_drive_folders(s.db.as_ref(), &user.id, query.parent_id.as_deref()).await
+            };
+            match result {
+                Ok(folders) => Json(serde_json::json!({"folders":folders})).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/drive/folders", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct CreateFolderInput {
+                name: String,
+                parent_id: Option<String>,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let input: CreateFolderInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            match create_drive_folder(
+                s.db.as_ref(),
+                &user.id,
+                input.parent_id.as_deref(),
+                &input.name,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(folder) => {
+                    let mut response = Json(folder).into_response();
+                    *response.status_mut() = StatusCode::CREATED;
+                    response
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.put("/api/drive/folders/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct UpdateFolderInput {
+                name: String,
+                parent_id: Option<String>,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: UpdateFolderInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            match update_drive_folder(
+                s.db.as_ref(),
+                &user.id,
+                &id,
+                input.parent_id.as_deref(),
+                &input.name,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(true) => Json(serde_json::json!({"updated":true})).into_response(),
+                Ok(false) => {
+                    GolError::NotFound("drive folder not found".to_owned()).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/drive/folders/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match delete_drive_folder(s.db.as_ref(), &user.id, &id).await {
+                Ok(true) => Json(serde_json::json!({"deleted":true})).into_response(),
+                Ok(false) => {
+                    GolError::NotFound("drive folder not found".to_owned()).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/drive/users", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            match s.db.query(
+                "SELECT id, display_name, email FROM users WHERE disabled = FALSE AND id <> ? ORDER BY display_name",
+                &[gol::db::SqlValue::from(user.id.as_str())],
+            ).await {
+                Ok(rows) => {
+                    let users = rows.into_iter().map(|row| serde_json::json!({
+                        "id": row.text("id").unwrap_or_default(),
+                        "display_name": row.text("display_name").unwrap_or_default(),
+                        "email": row.text("email").unwrap_or_default(),
+                    })).collect::<Vec<_>>();
+                    Json(serde_json::json!({"users":users})).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/drive/files/:id/shares", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let file_id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match s.db.query_one("SELECT id FROM drive_files WHERE id = ? AND user_id = ?", &[gol::db::SqlValue::from(file_id.as_str()), gol::db::SqlValue::from(user.id.as_str())]).await {
+                Ok(Some(_)) => {}
+                Ok(None) => return GolError::NotFound("drive file not found".to_owned()).into_response(),
+                Err(error) => return error.into_response(),
+            }
+            let workspace_rows = match s.db.query(
+                "SELECT p.id, p.shared_with_user_id, u.display_name, u.email, p.permission, p.created_at FROM drive_permissions p JOIN users u ON u.id = p.shared_with_user_id WHERE p.file_id = ? AND p.owner_user_id = ? ORDER BY u.display_name",
+                &[gol::db::SqlValue::from(file_id.as_str()), gol::db::SqlValue::from(user.id.as_str())],
+            ).await {
+                Ok(rows) => rows,
+                Err(error) => return error.into_response(),
+            };
+            let public_rows = match s.db.query(
+                "SELECT id, expires_at, download_count, created_at, password_hash FROM drive_public_shares WHERE file_id = ? AND user_id = ? ORDER BY created_at DESC",
+                &[gol::db::SqlValue::from(file_id.as_str()), gol::db::SqlValue::from(user.id.as_str())],
+            ).await {
+                Ok(rows) => rows,
+                Err(error) => return error.into_response(),
+            };
+            let users = workspace_rows.into_iter().map(|row| serde_json::json!({
+                "id": row.text("id").unwrap_or_default(),
+                "user_id": row.text("shared_with_user_id").unwrap_or_default(),
+                "display_name": row.text("display_name").unwrap_or_default(),
+                "email": row.text("email").unwrap_or_default(),
+                "permission": row.text("permission").unwrap_or_default(),
+            })).collect::<Vec<_>>();
+            let public = public_rows.into_iter().map(|row| serde_json::json!({
+                "id": row.text("id").unwrap_or_default(),
+                "expires_at": row.opt_i64("expires_at").ok().flatten(),
+                "download_count": row.i64("download_count").unwrap_or(0),
+                "password_protected": row.opt_text("password_hash").ok().flatten().is_some(),
+            })).collect::<Vec<_>>();
+            Json(serde_json::json!({"workspace":users,"public":public})).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/drive/files/:id/shares", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct ShareInput {
+                visibility: String,
+                user_id: Option<String>,
+                permission: Option<String>,
+                expires_at: Option<i64>,
+                password: Option<String>,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let file_id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: ShareInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            match input.visibility.as_str() {
+                "public" => match create_public_drive_share(
+                    s.db.as_ref(),
+                    &user.id,
+                    &file_id,
+                    input.expires_at,
+                    input.password.as_deref(),
+                    s.clock.now_unix(),
+                )
+                .await
+                {
+                    Ok(token) => {
+                        Json(serde_json::json!({"url":format!("/s/{token}"),"token":token}))
+                            .into_response()
+                    }
+                    Err(error) => error.into_response(),
+                },
+                "workspace" => {
+                    let Some(recipient) = input.user_id else {
+                        return GolError::BadRequest("choose a workspace user".to_owned())
+                            .into_response();
+                    };
+                    match grant_drive_file_access(
+                        s.db.as_ref(),
+                        &user.id,
+                        &recipient,
+                        &file_id,
+                        input.permission.as_deref().unwrap_or("read"),
+                        s.clock.now_unix(),
+                    )
+                    .await
+                    {
+                        Ok(id) => Json(serde_json::json!({"id":id})).into_response(),
+                        Err(error) => error.into_response(),
+                    }
+                }
+                _ => GolError::BadRequest("visibility must be public or workspace".to_owned())
+                    .into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/drive/shares/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let removed =
+                s.db.execute(
+                    "DELETE FROM drive_permissions WHERE id = ? AND owner_user_id = ?",
+                    &[
+                        gol::db::SqlValue::from(id.as_str()),
+                        gol::db::SqlValue::from(user.id.as_str()),
+                    ],
+                )
+                .await;
+            match removed {
+                Ok(0) => match s
+                    .db
+                    .execute(
+                        "DELETE FROM drive_public_shares WHERE id = ? AND user_id = ?",
+                        &[
+                            gol::db::SqlValue::from(id.as_str()),
+                            gol::db::SqlValue::from(user.id.as_str()),
+                        ],
+                    )
+                    .await
+                {
+                    Ok(0) => GolError::NotFound("drive share not found".to_owned()).into_response(),
+                    Ok(_) => Json(serde_json::json!({"deleted":true})).into_response(),
+                    Err(error) => error.into_response(),
+                },
+                Ok(_) => Json(serde_json::json!({"deleted":true})).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/s/:token", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let token = match req.path_params().require("token") {
+                Ok(token) => token.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let share = match find_public_drive_share(s.db.as_ref(), &token, s.clock.now_unix()).await {
+                Ok(Some(share)) => share,
+                Ok(None) => return GolError::NotFound("share link not found".to_owned()).into_response(),
+                Err(error) => return error.into_response(),
+            };
+            let title = html_escape::encode_text(&share.file.filename);
+            let body = if share.password_protected {
+                format!(r#"<form method="post" action="/s/{token}/download"><label>Password<input name="password" type="password" required></label><button type="submit" class="ico-btn accent-pill" title="Unlock and download" aria-label="Unlock and download"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg></button></form>"#)
+            } else {
+                let preview = if !is_safe_inline_mime(&share.file.content_type) {
+                    "<p>Preview is unavailable for this file type.</p>".to_owned()
+                } else {
+                    let mime = share
+                        .file
+                        .content_type
+                        .split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let preview_path = format!("/s/{token}/preview");
+                    let preview_url = html_escape::encode_text(&preview_path);
+                    match mime.as_str() {
+                        "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif" => {
+                            format!(
+                                r#"<img class="public-share-preview" src="{preview_url}" alt="{title}">"#
+                            )
+                        }
+                        "text/plain" | "text/csv" | "text/markdown" | "application/json" => {
+                            if share.file.size_bytes > 64 * 1024 {
+                                format!(
+                                    r#"<p>File is too large for an inline text preview. <a href="{preview_url}" target="_blank" rel="noopener">Open preview</a></p>"#
+                                )
+                            } else {
+                                let (_, bytes) = match preview_public_drive_share(
+                                    s.db.as_ref(),
+                                    s.store.as_ref(),
+                                    &token,
+                                    s.clock.now_unix(),
+                                )
+                                .await
+                                {
+                                    Ok(Some(preview)) => preview,
+                                    Ok(None) => {
+                                        return GolError::NotFound(
+                                            "share preview not found".to_owned(),
+                                        )
+                                        .into_response();
+                                    }
+                                    Err(error) => return error.into_response(),
+                                };
+                                let preview_bytes = &bytes[..bytes.len().min(32 * 1024)];
+                                let text = String::from_utf8_lossy(preview_bytes);
+                                let text = html_escape::encode_text(&text);
+                                let truncated = if bytes.len() > preview_bytes.len() {
+                                    "\n\n(Preview truncated)"
+                                } else {
+                                    ""
+                                };
+                                format!(
+                                    r#"<pre class="public-share-text-preview">{text}{truncated}</pre>"#
+                                )
+                            }
+                        }
+                        "audio/mpeg" | "audio/wav" | "audio/ogg" => format!(
+                            r#"<audio class="public-share-preview" controls preload="metadata" src="{preview_url}"></audio>"#
+                        ),
+                        "video/mp4" | "video/webm" => format!(
+                            r#"<video class="public-share-preview" controls preload="metadata" src="{preview_url}"></video>"#
+                        ),
+                        _ => format!(
+                            r#"<p>Open the preview in a new tab: <a href="{preview_url}" target="_blank" rel="noopener">Open preview</a></p>"#
+                        ),
+                    }
+                };
+                format!(r#"{preview}<a href="/s/{token}/download">Download</a>"#)
+            };
+            Html(format!(r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>{title} · Shared file</title><link rel="stylesheet" href="/static/app.css"><main class="public-share-page"><h1>{title}</h1><p>{size}</p>{body}</main></html>"#,
+                size = crate::views::shell::format_bytes(share.file.size_bytes),
+            )).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/s/:token/preview", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let token = match req.path_params().require("token") {
+                Ok(token) => token.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match preview_public_drive_share(
+                s.db.as_ref(),
+                s.store.as_ref(),
+                &token,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(Some((file, body))) if is_safe_inline_mime(&file.content_type) => Binary {
+                    content_type: file.content_type,
+                    body,
+                    content_disposition: Some("inline".to_owned()),
+                }
+                .into_response(),
+                Ok(Some(_)) => {
+                    GolError::Forbidden("preview is unavailable for this file type".to_owned())
+                        .into_response()
+                }
+                Ok(None) => GolError::NotFound("share link not found".to_owned()).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/s/:token/download", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let token = match req.path_params().require("token") {
+                Ok(token) => token.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match download_public_drive_share(
+                s.db.as_ref(),
+                s.store.as_ref(),
+                &token,
+                s.clock.now_unix(),
+                None,
+            )
+            .await
+            {
+                Ok(Some((file, body))) => Binary {
+                    content_type: file.content_type,
+                    body,
+                    content_disposition: Some(format!(
+                        "attachment; filename=\"{}\"",
+                        file.filename.replace(['"', '\r', '\n', '\\'], "_")
+                    )),
+                }
+                .into_response(),
+                Ok(None) => GolError::NotFound("share link not found".to_owned()).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/s/:token/download", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct SharePassword {
+                password: String,
+            }
+            let token = match req.path_params().require("token") {
+                Ok(token) => token.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: SharePassword = match req.form() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            match download_public_drive_share(
+                s.db.as_ref(),
+                s.store.as_ref(),
+                &token,
+                s.clock.now_unix(),
+                Some(&input.password),
+            )
+            .await
+            {
+                Ok(Some((file, body))) => Binary {
+                    content_type: file.content_type,
+                    body,
+                    content_disposition: Some(format!(
+                        "attachment; filename=\"{}\"",
+                        file.filename.replace(['"', '\r', '\n', '\\'], "_")
+                    )),
+                }
+                .into_response(),
+                Ok(None) => GolError::NotFound("share link not found".to_owned()).into_response(),
+                Err(error) => error.into_response(),
             }
         }
     })?;
@@ -12995,7 +13889,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 }
                 Err(error) => return error.into_response(),
             };
-            Html(render_public_booking_page(&booking, &user_slug)).into_response()
+            if user_slug != booking.user_slug {
+                return Redirect::found(format!(
+                    "/book/{}/{}",
+                    booking.user_slug, booking.event.slug
+                ))
+                .into_response();
+            }
+            Html(render_public_booking_page(&booking, &booking.user_slug)).into_response()
         }
     })?;
 
@@ -13265,12 +14166,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .map(|preferences| preferences.shortcuts_enabled)
                     .unwrap_or(true),
             };
-            Html(render_calendar_page(
-                &ctx,
-                &events,
-                &public_user_slug(&user.id),
-            ))
-            .into_response()
+            let booking_slug =
+                match crate::booking::ensure_booking_slug(s.db.as_ref(), &user.id).await {
+                    Ok(slug) => slug,
+                    Err(error) => return error.into_response(),
+                };
+            Html(render_calendar_page(&ctx, &events, &booking_slug)).into_response()
         }
     })?;
 
@@ -13279,9 +14180,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     let router = router.get("/drive", move |req| {
         let s = Arc::clone(&s);
         async move {
+            #[derive(Default, Deserialize)]
+            struct DriveQuery {
+                folder_id: Option<String>,
+            }
             let Ok(user) = authenticate(&s, &req).await else {
                 return Redirect::found("/login").into_response();
             };
+            let query: DriveQuery = req.query().unwrap_or_default();
             let scope =
                 match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
                     .await
@@ -13296,9 +14202,24 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .await
                 .unwrap_or_default();
             let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
-            let files = list_drive_files(s.db.as_ref(), &user.id)
+            let files = list_drive_files_in_folder(s.db.as_ref(), &user.id, query.folder_id.as_deref())
                 .await
                 .unwrap_or_default();
+            let drive_folders = match list_drive_folders(s.db.as_ref(), &user.id, query.folder_id.as_deref()).await {
+                Ok(folders) => folders,
+                Err(error) => return error.into_response(),
+            };
+            let breadcrumbs = match query.folder_id.as_deref() {
+                Some(folder_id) => match drive_breadcrumbs(s.db.as_ref(), &user.id, folder_id).await {
+                    Ok(path) => path,
+                    Err(error) => return error.into_response(),
+                },
+                None => Vec::new(),
+            };
+            let storage_used = s.db.query_one(
+                "SELECT COALESCE(SUM(size_bytes), 0) AS bytes FROM drive_files WHERE user_id = ?",
+                &[gol::db::SqlValue::from(user.id.as_str())],
+            ).await.ok().flatten().and_then(|row| row.opt_i64("bytes").ok().flatten()).unwrap_or(0).max(0) as u64;
             let ctx = ShellContext {
                 user: &user,
                 mailboxes: &mailboxes,
@@ -13311,7 +14232,15 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .map(|preferences| preferences.shortcuts_enabled)
                     .unwrap_or(true),
             };
-            Html(render_drive_page(&ctx, &files)).into_response()
+            Html(render_drive_page(
+                &ctx,
+                &files,
+                &drive_folders,
+                &breadcrumbs,
+                query.folder_id.as_deref(),
+                storage_used,
+            ))
+            .into_response()
         }
     })?;
 

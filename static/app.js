@@ -282,6 +282,21 @@
       if (!res.ok) throw new Error("fetch failed");
       const d = await res.json();
       const s = d.summary;
+      if (!s.is_read) {
+        const response = await fetch("/api/messages/" + encodeURIComponent(id) + "/read", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ is_read: true }),
+        });
+        if (response.ok) {
+          s.is_read = true;
+          const row = Array.from(document.querySelectorAll(".msg-row")).find((item) => item.dataset.msgRow === id);
+          if (row) {
+            row.dataset.unread = "0";
+            row.classList.remove("unread");
+          }
+        }
+      }
       setAiContext(s.id, s.subject);
       const senderName = s.sender_name && s.sender_name.trim() ? s.sender_name : s.sender_address;
       const init = initials(senderName);
@@ -601,7 +616,7 @@
     const cards = document.getElementById("booking-event-cards");
     const form = document.getElementById("booking-event-form");
     const status = document.getElementById("booking-editor-status");
-    const userSlug = panel.dataset.bookingUser;
+    let userSlug = panel.dataset.bookingUser;
     const escape = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
       "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
     })[char]);
@@ -718,35 +733,67 @@
         status.textContent = error.error || "Could not save event type.";
       }
     });
+    const slugForm = document.getElementById("booking-slug-form");
+    slugForm?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const slugStatus = document.getElementById("booking-slug-status");
+      const response = await fetch("/api/calendar/booking-slug", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ slug: slugForm.elements.slug.value }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        if (slugStatus) slugStatus.textContent = data.error || "Could not save booking URL.";
+        return;
+      }
+      userSlug = data.slug;
+      panel.dataset.bookingUser = userSlug;
+      if (slugStatus) slugStatus.textContent = "Saved";
+      loadEvents();
+    });
     loadEvents();
   }
 
   function initPublicBooking() {
     const root = document.querySelector(".public-booking[data-booking-event]");
     if (!root) return;
-    const date = document.getElementById("booking-date");
     const timezone = document.getElementById("booking-timezone");
     const slots = document.getElementById("booking-slots");
+    const daysEl = document.getElementById("booking-calendar-days");
+    const monthLabel = document.getElementById("booking-month-label");
+    const selectedLabel = document.getElementById("booking-selected-label");
+    const prev = document.getElementById("booking-month-prev");
+    const next = document.getElementById("booking-month-next");
     const form = document.getElementById("public-booking-form");
     const submit = document.getElementById("booking-submit");
     const status = document.getElementById("booking-status");
     let selectedSlot = null;
+    let selectedDate = null;
+    let monthRequest = 0;
     if (form) form.hidden = true;
     if (timezone && !timezone.value) {
       timezone.value = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
     }
-    if (date && !date.value) {
-      const today = new Date();
-      date.value = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
-    }
-    async function loadSlots() {
-      if (!date?.value || !timezone?.value || !slots) return;
+    const today = new Date();
+    let visibleMonth = new Date(today.getFullYear(), today.getMonth(), 1);
+    const dateKey = (year, month, day) =>
+      `${year}-${String(month + 1).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
+    const monthKey = (date) => `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}`;
+    const todayKey = dateKey(today.getFullYear(), today.getMonth(), today.getDate());
+    const slotsUrl = (date) => {
+      const query = new URLSearchParams({ date, timezone: timezone?.value || "UTC" });
+      return `/api/book/${encodeURIComponent(root.dataset.bookingUser)}/${encodeURIComponent(root.dataset.bookingEvent)}/slots?${query}`;
+    };
+    async function loadSlots(date) {
+      if (!date || !timezone?.value || !slots) return;
+      selectedDate = date;
       selectedSlot = null;
       if (form) form.hidden = true;
       if (submit) submit.disabled = true;
       slots.textContent = "Loading available times…";
-      const query = new URLSearchParams({ date: date.value, timezone: timezone.value });
-      const response = await fetch(`/api/book/${encodeURIComponent(root.dataset.bookingUser)}/${encodeURIComponent(root.dataset.bookingEvent)}/slots?${query}`);
+      selectedLabel.textContent = new Date(`${date}T12:00:00`).toLocaleDateString(undefined, { weekday: "long", month: "long", day: "numeric" });
+      const response = await fetch(slotsUrl(date));
       const data = await response.json().catch(() => ({}));
       if (!response.ok) {
         slots.textContent = data.error || "Could not load available times.";
@@ -767,9 +814,59 @@
           if (submit) submit.disabled = false;
         });
       });
+      daysEl?.querySelectorAll("[data-booking-date]").forEach((button) =>
+        button.classList.toggle("selected", button.dataset.bookingDate === selectedDate)
+      );
     }
-    date?.addEventListener("change", loadSlots);
-    timezone?.addEventListener("change", loadSlots);
+    async function loadMonth() {
+      const requestId = ++monthRequest;
+      const year = visibleMonth.getFullYear();
+      const month = visibleMonth.getMonth();
+      monthLabel.textContent = visibleMonth.toLocaleDateString(undefined, { month: "long", year: "numeric" });
+      const days = new Date(year, month + 1, 0).getDate();
+      const offset = new Date(year, month, 1).getDay();
+      const dates = Array.from({ length: days }, (_, index) => dateKey(year, month, index + 1));
+      const availability = await Promise.all(dates.map(async (date) => {
+        if (date < todayKey) return false;
+        try {
+          const response = await fetch(slotsUrl(date));
+          const data = await response.json();
+          return response.ok && Array.isArray(data.slots) && data.slots.length > 0;
+        } catch (_) {
+          return false;
+        }
+      }));
+      if (requestId !== monthRequest || !daysEl) return;
+      daysEl.innerHTML = Array.from({ length: offset }, () => '<span class="booking-calendar-empty"></span>').join("") +
+        dates.map((date, index) => {
+          const past = date < todayKey;
+          const available = availability[index];
+          const classes = ["booking-calendar-day", available ? "available" : "", past ? "past" : "", date === selectedDate ? "selected" : ""].filter(Boolean).join(" ");
+          return `<button type="button" class="${classes}" data-booking-date="${date}" ${past || !available ? "disabled" : ""} aria-label="${date}${available ? ", available" : ""}">${index + 1}</button>`;
+        }).join("");
+      daysEl.querySelectorAll("[data-booking-date]").forEach((button) =>
+        button.addEventListener("click", () => loadSlots(button.dataset.bookingDate))
+      );
+      const firstAvailable = dates.find((date, index) => date >= todayKey && availability[index]);
+      if (!selectedDate || selectedDate.slice(0, 7) !== monthKey(visibleMonth)) {
+        if (firstAvailable) await loadSlots(firstAvailable);
+        else {
+          selectedDate = null;
+          selectedLabel.textContent = "No available dates";
+          slots.innerHTML = '<p class="booking-muted">No times are available this month.</p>';
+        }
+      }
+      prev.disabled = monthKey(visibleMonth) <= monthKey(today);
+    }
+    prev?.addEventListener("click", () => {
+      visibleMonth = new Date(visibleMonth.getFullYear(), visibleMonth.getMonth() - 1, 1);
+      loadMonth();
+    });
+    next?.addEventListener("click", () => {
+      visibleMonth = new Date(visibleMonth.getFullYear(), visibleMonth.getMonth() + 1, 1);
+      loadMonth();
+    });
+    timezone?.addEventListener("change", () => loadMonth());
     form?.addEventListener("submit", async (event) => {
       event.preventDefault();
       if (!selectedSlot) return;
@@ -796,13 +893,17 @@
       const confirmation = document.getElementById("booking-confirmation");
       if (confirmation) confirmation.hidden = false;
     });
-    loadSlots();
+    loadMonth();
   }
 
   /* 6. Full CRM Contacts Workspace (P4) */
   function initCrmContacts() {
     const rowsEl = document.getElementById("crm-rows");
-    if (!rowsEl) return;
+    if (!rowsEl) {
+      document.body.classList.remove("crm-inspector-open");
+      return;
+    }
+    if (window.innerWidth <= 767) document.body.classList.remove("crm-inspector-open");
 
     const starredSet = new Set(JSON.parse(localStorage.getItem("mg_starred_contacts") || "[]"));
     const saveStarred = () => localStorage.setItem("mg_starred_contacts", JSON.stringify(Array.from(starredSet)));
@@ -840,6 +941,7 @@
     if (searchEl) searchEl.addEventListener("input", filterRows);
 
     function selectContact(row) {
+      document.body.classList.add("crm-inspector-open");
       rowsEl.querySelectorAll(".crm-row").forEach((r) => r.classList.toggle("active", r === row));
       const rowAvatar = row.querySelector(".avatar.sm");
       if (rowAvatar) {
@@ -939,7 +1041,7 @@
       if (row) selectContact(row);
     });
     const initialContact = rowsEl.querySelector(".crm-row");
-    if (initialContact) selectContact(initialContact);
+    if (initialContact && window.innerWidth > 767) selectContact(initialContact);
 
     const copyBtn = document.getElementById("crm-det-copy");
     if (copyBtn) {
@@ -1056,10 +1158,18 @@
     }
   }
 
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && document.body.classList.contains("crm-inspector-open")) {
+      document.body.classList.remove("crm-inspector-open");
+    }
+  });
+
   /* 7. Drive D2 + D3 Grid/List + Filter + Upload */
   function initDrive() {
     const drop = document.getElementById("drive-dropzone");
     if (!drop) return;
+    const activeUploads = new Map();
+    const progressPanel = document.getElementById("drive-upload-progress");
     const savedView = localStorage.getItem("mg_drive_view") || "grid";
     drop.dataset.view = savedView;
     document.querySelectorAll("[data-drive-view]").forEach((b) => {
@@ -1080,38 +1190,313 @@
         });
       };
     });
-    async function uploadFile(file) {
+    let refreshAfterUploads = false;
+    async function uploadFile(file, destinationFolder = currentFolder) {
       if (!file) return;
-      const buf = await file.arrayBuffer();
-      const bytes = new Uint8Array(buf);
-      let bin = "";
-      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-      const r = await fetch("/api/drive/files", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          filename: file.name,
-          content_type: file.type || "application/octet-stream",
-          content_base64: btoa(bin),
-        }),
-      });
-      if (r.ok) {
+      const controller = new AbortController();
+      let uploadId = null;
+      let progressRow = null;
+      activeUploads.set(file, { controller, cancel: () => uploadId && fetch(`/api/drive/uploads/${encodeURIComponent(uploadId)}`, { method: "DELETE" }) });
+      try {
+        if (file.size > 8 * 1024 * 1024) {
+          progressPanel.hidden = false;
+          progressRow = document.createElement("div");
+          progressRow.className = "drive-upload-row";
+          progressRow.innerHTML = `<div><span data-upload-name></span> · <span data-upload-percent>0%</span><button type="button" class="ico-btn sm" data-cancel-upload aria-label="Cancel upload" title="Cancel upload">×</button></div><progress max="100" value="0"></progress>`;
+          progressRow.querySelector("[data-upload-name]").textContent = file.name;
+          progressPanel.appendChild(progressRow);
+          progressRow.querySelector("[data-cancel-upload]").onclick = () => {
+            controller.abort();
+            activeUploads.get(file)?.cancel();
+          };
+          const progress = progressRow.querySelector("progress");
+          const percentLabel = progressRow.querySelector("[data-upload-percent]");
+          const init = await fetch("/api/drive/uploads", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              filename: file.name,
+              content_type: file.type || "application/octet-stream",
+              size_bytes: file.size,
+              parent_id: destinationFolder,
+            }),
+            signal: controller.signal,
+          });
+          if (!init.ok) throw new Error("Could not start upload");
+          const plan = await init.json();
+          uploadId = plan.id;
+          activeUploads.set(file, { controller, cancel: () => fetch(`/api/drive/uploads/${encodeURIComponent(uploadId)}`, { method: "DELETE" }) });
+          for (let part = 0; part < plan.part_count; part++) {
+            const start = part * plan.part_size;
+            const response = await fetch(`/api/drive/uploads/${encodeURIComponent(plan.id)}/parts/${part}`, {
+              method: "PUT",
+              body: file.slice(start, Math.min(file.size, start + plan.part_size)),
+              signal: controller.signal,
+            });
+            if (!response.ok) throw new Error("Upload part failed");
+            const percent = Math.round(Math.min(file.size, start + plan.part_size) / file.size * 100);
+            progress.value = percent;
+            percentLabel.textContent = `${percent}%`;
+          }
+          const complete = await fetch(`/api/drive/uploads/${encodeURIComponent(plan.id)}/complete`, { method: "POST", signal: controller.signal });
+          if (!complete.ok) throw new Error("Could not complete upload");
+        } else {
+          const response = await fetch("/api/drive/files", {
+            method: "POST",
+            headers: {
+              "Content-Type": file.type || "application/octet-stream",
+              "X-Filename": file.name,
+              ...(destinationFolder ? { "X-Drive-Folder": destinationFolder } : {}),
+            },
+            body: file,
+            signal: controller.signal,
+          });
+          if (!response.ok) throw new Error("Upload failed");
+        }
         toast("Uploaded " + file.name);
-        pjaxNavigate("/drive");
-      } else {
-        toast("Upload failed");
+        refreshAfterUploads = true;
+      } catch (error) {
+        if (uploadId) activeUploads.get(file)?.cancel();
+        if (error.name !== "AbortError") toast(error.message || "Upload failed");
+      } finally {
+        activeUploads.delete(file);
+        progressRow?.remove();
+        if (progressPanel) progressPanel.hidden = progressPanel.childElementCount === 0;
+        if (!activeUploads.size && refreshAfterUploads) {
+          refreshAfterUploads = false;
+          pjaxNavigate(location.pathname + location.search);
+        }
       }
     }
     const fileInput = document.getElementById("drive-file-input");
     const upBtn = document.getElementById("drive-upload-btn");
     if (upBtn && fileInput) upBtn.onclick = () => fileInput.click();
-    if (fileInput) fileInput.onchange = () => uploadFile(fileInput.files[0]);
+    if (fileInput) fileInput.onchange = () => {
+      Array.from(fileInput.files || []).forEach((file) => uploadFile(file));
+      fileInput.value = "";
+    };
     drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("dragover"); });
     drop.addEventListener("dragleave", () => drop.classList.remove("dragover"));
     drop.addEventListener("drop", (e) => {
       e.preventDefault();
       drop.classList.remove("dragover");
-      if (e.dataTransfer.files[0]) uploadFile(e.dataTransfer.files[0]);
+      const destination = e.target.closest("[data-folder-drop]")?.dataset.folderDrop || currentFolder;
+      Array.from(e.dataTransfer.files || []).forEach((file) => uploadFile(file, destination));
+    });
+    const currentFolder = drop.dataset.currentFolder || null;
+    const sendJson = (url, method, data) => fetch(url, {
+      method,
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(data),
+    });
+    document.getElementById("drive-new-folder")?.addEventListener("click", async () => {
+      const name = window.prompt("Folder name");
+      if (!name?.trim()) return;
+      const response = await sendJson("/api/drive/folders", "POST", { name, parent_id: currentFolder });
+      if (response.ok) pjaxNavigate(location.pathname + location.search);
+      else toast("Could not create folder");
+    });
+    drop.querySelectorAll("[data-rename-folder]").forEach((button) => {
+      button.addEventListener("click", async () => {
+        const folder = button.closest("[data-drive-folder]");
+        const name = window.prompt("Rename folder", folder?.dataset.name || "");
+        if (!name?.trim() || !folder) return;
+        const response = await sendJson(`/api/drive/folders/${encodeURIComponent(button.dataset.renameFolder)}`, "PUT", {
+          name, parent_id: folder.dataset.parentId || null,
+        });
+        if (response.ok) pjaxNavigate(location.pathname + location.search);
+        else toast("Could not rename folder");
+      });
+    });
+    drop.querySelectorAll("[data-delete-folder]").forEach((button) => {
+      button.addEventListener("click", async () => {
+        if (!window.confirm("Delete this empty folder?")) return;
+        const response = await fetch(`/api/drive/folders/${encodeURIComponent(button.dataset.deleteFolder)}`, { method: "DELETE" });
+        if (response.ok) pjaxNavigate(location.pathname + location.search);
+        else toast("Move or delete folder contents first");
+      });
+    });
+    const shareDialog = document.getElementById("drive-share-dialog");
+    const shareForm = document.getElementById("drive-share-form");
+    const shareResult = document.getElementById("drive-share-result");
+    const shareCopy = document.getElementById("drive-share-copy");
+    const existingShares = document.getElementById("drive-existing-shares");
+    const shareEscape = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    })[char]);
+    fetch("/api/drive/users").then((response) => response.ok ? response.json() : { users: [] }).then((data) => {
+      const userSelect = shareForm?.elements.user_id;
+      if (userSelect) userSelect.innerHTML = (data.users || []).map((user) =>
+        `<option value="${shareEscape(user.id)}">${shareEscape(user.display_name)} · ${shareEscape(user.email)}</option>`
+      ).join("");
+    }).catch(() => {});
+    const setShareVisibility = () => {
+      const visibility = shareForm?.elements.visibility.value;
+      shareDialog?.querySelectorAll("[data-share-workspace], [data-share-permission]").forEach((el) => { el.hidden = visibility !== "workspace"; });
+      shareDialog?.querySelectorAll("[data-share-public]").forEach((el) => { el.hidden = visibility !== "public"; });
+    };
+    shareForm?.elements.visibility.addEventListener("change", setShareVisibility);
+    document.getElementById("drive-share-close")?.addEventListener("click", () => { shareDialog.hidden = true; });
+    shareCopy?.addEventListener("click", async () => {
+      if (!shareCopy.dataset.url) return;
+      try {
+        await navigator.clipboard.writeText(shareCopy.dataset.url);
+        toast("Public link copied");
+      } catch { shareResult.textContent = "Select and copy the link above."; }
+    });
+    async function loadShares(fileId) {
+      const response = await fetch(`/api/drive/files/${encodeURIComponent(fileId)}/shares`);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) { existingShares.textContent = "Could not load shares."; return; }
+      const workspaceItems = (data.workspace || []).map((share) =>
+        `<div class="drive-share-item"><span>${shareEscape(share.display_name)} · ${shareEscape(share.permission)}</span><button type="button" class="ico-btn sm danger" data-revoke-share="${shareEscape(share.id)}" title="Revoke access" aria-label="Revoke access">×</button></div>`
+      ).join("");
+      const publicItems = (data.public || []).map((share) => {
+        const expiry = share.expires_at ? ` · expires ${new Date(Number(share.expires_at) * 1000).toLocaleString()}` : "";
+        return `<div class="drive-share-item"><span>Public link · ${Number(share.download_count)} downloads${share.password_protected ? " · password" : ""}${shareEscape(expiry)}</span><button type="button" class="ico-btn sm danger" data-revoke-share="${shareEscape(share.id)}" title="Revoke link" aria-label="Revoke public link">×</button></div>`;
+      }).join("");
+      existingShares.innerHTML = workspaceItems + publicItems;
+      existingShares.querySelectorAll("[data-revoke-share]").forEach((button) => button.addEventListener("click", async () => {
+        const removed = await fetch(`/api/drive/shares/${encodeURIComponent(button.dataset.revokeShare)}`, { method: "DELETE" });
+        if (removed.ok) loadShares(fileId);
+      }));
+    }
+    drop.querySelectorAll("[data-share-drive]").forEach((button) => button.addEventListener("click", async () => {
+      shareForm.dataset.fileId = button.dataset.shareDrive;
+      shareForm.reset();
+      shareResult.textContent = "";
+      shareCopy.hidden = true;
+      shareCopy.dataset.url = "";
+      setShareVisibility();
+      existingShares.textContent = "Loading shares…";
+      shareDialog.hidden = false;
+      loadShares(button.dataset.shareDrive);
+    }));
+    shareForm?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const visibility = shareForm.elements.visibility.value;
+      const expiresValue = shareForm.elements.expires_at.value;
+      const payload = {
+        visibility,
+        user_id: visibility === "workspace" ? shareForm.elements.user_id.value : null,
+        permission: shareForm.elements.permission.value,
+        expires_at: visibility === "public" && expiresValue ? Math.floor(new Date(expiresValue).getTime() / 1000) : null,
+        password: visibility === "public" ? shareForm.elements.password.value || null : null,
+      };
+      const response = await sendJson(`/api/drive/files/${encodeURIComponent(shareForm.dataset.fileId)}/shares`, "POST", payload);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) { shareResult.textContent = data.error || "Could not create share."; return; }
+      if (data.url) {
+        const link = location.origin + data.url;
+        shareResult.innerHTML = `<a href="${shareEscape(link)}" target="_blank" rel="noreferrer">${shareEscape(link)}</a>`;
+        shareCopy.dataset.url = link;
+        shareCopy.hidden = false;
+      } else {
+        shareResult.textContent = "Workspace access granted.";
+        shareCopy.hidden = true;
+      }
+      loadShares(shareForm.dataset.fileId);
+    });
+    const selected = new Set();
+    const bulkBar = document.getElementById("drive-bulk-bar");
+    const bulkMoveButton = document.getElementById("drive-bulk-move");
+    const bulkDeleteButton = document.getElementById("drive-bulk-delete");
+    const syncSelection = () => {
+      document.getElementById("drive-selection-count").textContent = `${selected.size} selected`;
+      bulkBar.hidden = selected.size === 0;
+      const canManage = [...selected].every((id) =>
+        drop.querySelector(`[data-select-drive="${CSS.escape(id)}"]`)?.dataset.canManage === "true"
+      );
+      if (bulkMoveButton) bulkMoveButton.disabled = !canManage;
+      if (bulkDeleteButton) bulkDeleteButton.disabled = !canManage;
+    };
+    drop.querySelectorAll("[data-select-drive]").forEach((checkbox) => {
+      checkbox.addEventListener("change", () => {
+        const id = checkbox.dataset.selectDrive;
+        if (checkbox.checked) selected.add(id);
+        else selected.delete(id);
+        drop.querySelectorAll(`[data-select-drive="${CSS.escape(id)}"]`).forEach((item) => { item.checked = checkbox.checked; });
+        syncSelection();
+      });
+    });
+    const bulkDestination = document.getElementById("drive-bulk-destination");
+    fetch("/api/drive/folders?all=true").then((response) => response.ok ? response.json() : { folders: [] }).then((data) => {
+      if (!bulkDestination) return;
+      const folders = data.folders || [];
+      const byId = new Map(folders.map((folder) => [folder.id, folder]));
+      const label = (folder) => {
+        const parts = [folder.name];
+        let parent = folder.parent_id;
+        for (let depth = 0; parent && depth < 64; depth++) {
+          const ancestor = byId.get(parent);
+          if (!ancestor) break;
+          parts.unshift(ancestor.name);
+          parent = ancestor.parent_id;
+        }
+        return parts.join(" / ");
+      };
+      bulkDestination.innerHTML = '<option value="">Drive root</option>' + folders.map((folder) =>
+        `<option value="${shareEscape(folder.id)}">${shareEscape(label(folder))}</option>`
+      ).join("");
+    }).catch(() => {});
+    document.getElementById("drive-bulk-delete")?.addEventListener("click", async () => {
+      if (!selected.size || !window.confirm(`Delete ${selected.size} selected files?`)) return;
+      const response = await sendJson("/api/drive/bulk", "POST", { action: "delete", file_ids: [...selected] });
+      if (response.ok) pjaxNavigate(location.pathname + location.search);
+      else toast("Could not delete selected files");
+    });
+    document.getElementById("drive-bulk-move")?.addEventListener("click", async () => {
+      if (!selected.size) return;
+      const response = await sendJson("/api/drive/bulk", "POST", {
+        action: "move", file_ids: [...selected], parent_id: bulkDestination?.value || null,
+      });
+      if (response.ok) pjaxNavigate(location.pathname + location.search);
+      else toast("Could not move selected files");
+    });
+    document.getElementById("drive-bulk-download")?.addEventListener("click", async () => {
+      if (!selected.size) return;
+      const response = await sendJson("/api/drive/bulk.zip", "POST", { file_ids: [...selected] });
+      if (!response.ok) { toast("Could not create ZIP"); return; }
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "drive-files.zip";
+      link.click();
+      URL.revokeObjectURL(url);
+    });
+    drop.addEventListener("dragstart", (event) => {
+      const file = event.target.closest("[data-drive-item]");
+      const folder = event.target.closest("[data-drive-folder]");
+      if (file) event.dataTransfer.setData("text/drive-file", file.dataset.driveItem);
+      else if (folder) event.dataTransfer.setData("text/drive-folder", folder.dataset.driveFolder);
+    });
+    drop.querySelectorAll("[data-folder-drop]").forEach((folder) => {
+      folder.addEventListener("dragover", (event) => {
+        event.preventDefault();
+        folder.classList.add("folder-drop-active");
+      });
+      folder.addEventListener("dragleave", () => folder.classList.remove("folder-drop-active"));
+      folder.addEventListener("drop", async (event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        folder.classList.remove("folder-drop-active");
+        if (event.dataTransfer.files.length) {
+          Array.from(event.dataTransfer.files).forEach((file) => uploadFile(file, folder.dataset.folderDrop));
+          return;
+        }
+        const fileId = event.dataTransfer.getData("text/drive-file");
+        const folderId = event.dataTransfer.getData("text/drive-folder");
+        if (fileId) {
+          const response = await sendJson(`/api/drive/files/${encodeURIComponent(fileId)}/move`, "PUT", { parent_id: folder.dataset.folderDrop });
+          if (response.ok) pjaxNavigate(location.pathname + location.search);
+        } else if (folderId && folderId !== folder.dataset.folderDrop) {
+          const source = drop.querySelector(`[data-drive-folder="${CSS.escape(folderId)}"]`);
+          const response = await sendJson(`/api/drive/folders/${encodeURIComponent(folderId)}`, "PUT", {
+            name: source?.dataset.name || "Folder", parent_id: folder.dataset.folderDrop,
+          });
+          if (response.ok) pjaxNavigate(location.pathname + location.search);
+        }
+      });
     });
   }
 
@@ -2523,17 +2908,23 @@
       }
       const newArea = doc.querySelector(".workspace-area");
       const curArea = document.querySelector(".workspace-area");
+      const newContent = doc.querySelector("[data-pjax-content]");
+      const curContent = document.querySelector("[data-pjax-content]");
       const newSidebar = doc.querySelector(".sidebar");
       const curSidebar = document.querySelector(".sidebar");
-      if (!newArea || !curArea) { window.location.href = href; return; }
+      if (!newArea || !curArea || !newContent || !curContent) { window.location.href = href; return; }
 
-      // Preserve existing AI sidebar DOM if open
-      const curAi = document.getElementById("ai-sidebar");
-      curArea.innerHTML = newArea.innerHTML;
-      const replacedAi = document.getElementById("ai-sidebar");
-      if (curAi && replacedAi) replacedAi.replaceWith(curAi);
-
-      if (newSidebar && curSidebar) curSidebar.innerHTML = newSidebar.innerHTML;
+      curContent.innerHTML = newContent.innerHTML;
+      if (newSidebar && curSidebar) {
+        if (newSidebar.dataset.sidebarMode !== curSidebar.dataset.sidebarMode) {
+          curSidebar.replaceWith(newSidebar);
+        } else {
+          const activeHref = newSidebar.querySelector(".nav-link.active")?.getAttribute("href");
+          curSidebar.querySelectorAll(".nav-link").forEach((link) => {
+            link.classList.toggle("active", activeHref != null && link.getAttribute("href") === activeHref);
+          });
+        }
+      }
       document.title = doc.title;
       document.body.dataset.mailboxId = doc.body.dataset.mailboxId || "";
       document.body.dataset.mailboxAddress = doc.body.dataset.mailboxAddress || "";
@@ -3231,11 +3622,13 @@
     if (desktopNotificationTimer !== null || desktopNotificationSocket !== null) return;
     const showEvent = (event) => {
       desktopNotificationCursor = Math.max(desktopNotificationCursor, Number(event.timestamp) || 0);
+      if (event.event_type === "message.counts") updateMailBadges();
       const id = event.payload?.id || "";
       const key = `${event.topic}:${id}:${event.timestamp}`;
       if (seenDesktopEvents.has(key)) return;
       seenDesktopEvents.add(key);
       if (seenDesktopEvents.size > 256) seenDesktopEvents.delete(seenDesktopEvents.values().next().value);
+      if (event.event_type === "message.received") updateMailBadges();
       if (event.event_type === "calendar.reminder") {
         toast("Reminder: " + (event.payload?.title || "Upcoming event"));
         return;
@@ -3868,28 +4261,63 @@
     draggedRuleId = null;
   });
 
+  let mailCountsStore = null;
+  let mailCountsRequest = 0;
+
+  function renderMailBadges() {
+    if (!mailCountsStore) return;
+    document.querySelectorAll("[data-view-count]").forEach((badge) => {
+      const value = mailCountsStore[badge.dataset.viewCount];
+      badge.textContent = value > 0 ? String(value) : "";
+    });
+    document.querySelectorAll("[data-folder-count]").forEach((badge) => {
+      const value = mailCountsStore.folders?.[badge.dataset.folderCount] || 0;
+      badge.textContent = value > 0 ? String(value) : "";
+    });
+  }
+
   async function updateMailBadges() {
+    const requestId = ++mailCountsRequest;
     const mailboxId = document.body.dataset.mailboxId;
     const query = mailboxId ? "?mailbox_id=" + encodeURIComponent(mailboxId) : "";
     try {
       const response = await fetch("/api/messages/counts" + query);
       if (!response.ok) return;
       const counts = await response.json();
-      document.querySelectorAll("[data-view-count]").forEach((badge) => {
-        const value = counts[badge.dataset.viewCount];
-        badge.textContent = value > 0 ? String(value) : "";
-      });
-      document.querySelectorAll("[data-folder-count]").forEach((badge) => {
-        const value = counts.folders?.[badge.dataset.folderCount] || 0;
-        badge.textContent = value > 0 ? String(value) : "";
-      });
+      if (requestId !== mailCountsRequest) return;
+      mailCountsStore = counts;
+      renderMailBadges();
+      window.dispatchEvent(new CustomEvent("mail:counts-updated", { detail: mailCountsStore }));
     } catch {
       return;
     }
   }
 
+  const countsAwareFetch = window.fetch.bind(window);
+  window.fetch = async (input, init) => {
+    const url = typeof input === "string" ? input : input.url || input.href;
+    const method = (init?.method || (typeof Request !== "undefined" && input instanceof Request ? input.method : "GET")).toUpperCase();
+    const response = await countsAwareFetch(input, init);
+    if (response.ok && method !== "GET") {
+      try {
+        const path = new URL(url, location.href).pathname;
+        if (path === "/api/messages" || path.startsWith("/api/messages/")) void updateMailBadges();
+      } catch {}
+    }
+    return response;
+  };
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible") void updateMailBadges();
+  });
+
   /* Global Delegated Event Listeners */
   document.addEventListener("click", async (e) => {
+    if (e.target.closest("[data-close-crm-inspector]")) {
+      document.body.classList.remove("crm-inspector-open");
+      return;
+    }
+
     // Theme chips
     const themeBtn = e.target.closest("[data-set-theme]");
     if (themeBtn) {

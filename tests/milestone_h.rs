@@ -75,10 +75,10 @@ async fn login(app: &TestApp, email: &str) -> String {
     reason = "migration definitions are required for schema assertions"
 )]
 fn all_migrations_ship_sqlite_postgres_and_mysql_dialects() {
-    assert_eq!(MIGRATIONS.len(), 29);
+    assert_eq!(MIGRATIONS.len(), 31);
     assert_eq!(
         MIGRATIONS.last().map(|migration| migration.version),
-        Some("0029")
+        Some("0031")
     );
     for m in MIGRATIONS {
         assert!(
@@ -133,6 +133,37 @@ fn all_migrations_ship_sqlite_postgres_and_mysql_dialects() {
         assert!(sql.contains("availability"));
         assert!(sql.contains("duration_minutes"));
         assert!(sql.contains("buffer_minutes"));
+    }
+    let booking_slug_migration = MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == "0030")
+        .expect("booking slug migration");
+    for sql in [
+        booking_slug_migration.sqlite_sql,
+        booking_slug_migration.postgres_sql.expect("postgres"),
+        booking_slug_migration.mysql_sql.expect("mysql"),
+    ] {
+        assert!(sql.contains("booking_slug"));
+        assert!(sql.contains("idx_users_booking_slug_unique"));
+    }
+    let drive_migration = MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == "0031")
+        .expect("drive migration");
+    for sql in [
+        drive_migration.sqlite_sql,
+        drive_migration.postgres_sql.expect("postgres"),
+        drive_migration.mysql_sql.expect("mysql"),
+    ] {
+        for table in [
+            "drive_folders",
+            "drive_permissions",
+            "drive_public_shares",
+            "drive_uploads",
+            "drive_upload_parts",
+        ] {
+            assert!(sql.contains(table));
+        }
     }
     let templates_migration = MIGRATIONS
         .iter()
@@ -205,6 +236,60 @@ async fn drive_file_vault_crud_and_user_isolation() {
         )
         .await;
     assert_eq!(alice_del.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn drive_folders_support_crud_and_reject_cross_user_and_cycle_moves() {
+    let app = setup_app().await;
+    let alice = login(&app, DEMO_ALICE_EMAIL).await;
+    let bob = login(&app, DEMO_BOB_EMAIL).await;
+    let origin = "http://localhost:8787";
+    let root = app
+        .post_json(
+            "/api/drive/folders",
+            &serde_json::json!({"name":"Projects"}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(root.status(), StatusCode::CREATED);
+    let root_id: Value = serde_json::from_slice(root.body())
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+    let root_id = root_id["id"].as_str().unwrap_or_else(|| unreachable!());
+    let child = app
+        .post_json(
+            "/api/drive/folders",
+            &serde_json::json!({"name":"Notes","parent_id":root_id}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(child.status(), StatusCode::CREATED);
+    let child: Value = serde_json::from_slice(child.body())
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+    let child_id = child["id"].as_str().unwrap_or_else(|| unreachable!());
+    let cycle = app
+        .put_json(
+            &format!("/api/drive/folders/{root_id}"),
+            &serde_json::json!({"name":"Projects","parent_id":child_id}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(cycle.status(), StatusCode::BAD_REQUEST);
+    let foreign = app
+        .get(
+            &format!("/api/drive/folders?parent_id={root_id}"),
+            &[("cookie", &bob)],
+        )
+        .await;
+    assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
+    let deleted = app
+        .delete(
+            &format!("/api/drive/folders/{child_id}"),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(deleted.status(), StatusCode::OK);
 }
 
 #[tokio::test]
