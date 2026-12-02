@@ -144,6 +144,39 @@ struct DomainProvidersInput {
     credentials: Option<serde_json::Value>,
 }
 
+#[derive(Debug, Deserialize)]
+struct CreateDomainInput {
+    name: String,
+    #[serde(default)]
+    dns_mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdateDomainInput {
+    name: String,
+    dns_mode: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DomainTestEmailInput {
+    to: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct DohResponse {
+    #[serde(rename = "Status")]
+    status: u16,
+    #[serde(rename = "Answer", default)]
+    answers: Vec<DohAnswer>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DohAnswer {
+    #[serde(rename = "type")]
+    record_type: u16,
+    data: String,
+}
+
 fn mask_provider_secrets(value: &serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::String(secret) => {
@@ -203,6 +236,77 @@ async fn domain_provider_settings(state: &AppState, domain_id: &str) -> Result<s
     }))
 }
 
+fn validate_domain_name(value: &str) -> Result<String> {
+    let name = value.trim().trim_end_matches('.').to_ascii_lowercase();
+    if name.len() > 253
+        || name.is_empty()
+        || name.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    {
+        return Err(GolError::BadRequest("invalid domain name".to_owned()));
+    }
+    Ok(name)
+}
+
+async fn load_provider_credentials(
+    state: &AppState,
+    domain_id: &str,
+    provider: &str,
+) -> Result<serde_json::Value> {
+    let Some(row) = state
+        .db
+        .query_one(
+            "SELECT state_box FROM domain_provider_state WHERE domain_id = ? AND provider = ?",
+            &[
+                gol::db::SqlValue::from(domain_id),
+                gol::db::SqlValue::from(provider),
+            ],
+        )
+        .await?
+    else {
+        return Ok(serde_json::json!({}));
+    };
+    let clear = crate::secret_box::decrypt(&state.secret_key, &row.text("state_box")?)?;
+    serde_json::from_str(&clear)
+        .map_err(|_| GolError::Internal("stored provider configuration is invalid".to_owned()))
+}
+
+fn merge_masked_credentials(
+    existing: &serde_json::Value,
+    incoming: Option<&serde_json::Value>,
+) -> serde_json::Value {
+    let Some(serde_json::Value::Object(incoming)) = incoming else {
+        return existing.clone();
+    };
+    let mut merged = existing.as_object().cloned().unwrap_or_default();
+    for (key, value) in incoming {
+        let keep_existing = value
+            .as_str()
+            .is_some_and(|value| value.is_empty() || value.starts_with("••••"));
+        if keep_existing && merged.contains_key(key) {
+            continue;
+        }
+        let next = match (merged.get(key), value) {
+            (Some(serde_json::Value::Object(old)), serde_json::Value::Object(new)) => {
+                merge_masked_credentials(
+                    &serde_json::Value::Object(old.clone()),
+                    Some(&serde_json::Value::Object(new.clone())),
+                )
+            }
+            _ => value.clone(),
+        };
+        merged.insert(key.clone(), next);
+    }
+    serde_json::Value::Object(merged)
+}
+
 async fn update_domain_provider_settings(
     state: &AppState,
     domain_id: &str,
@@ -218,7 +322,7 @@ async fn update_domain_provider_settings(
     };
     if !valid_provider(&sending_provider) || !valid_provider(&receiving_provider) {
         return Err(GolError::BadRequest(
-            "provider must be one of none, memory, resend, ses, or smtp".to_owned(),
+            "provider must be one of none, memory, resend, ses, smtp, or cloudflare".to_owned(),
         ));
     }
     if state
@@ -246,15 +350,31 @@ async fn update_domain_provider_settings(
         if *provider == "cloudflare" {
             continue;
         }
-        let all_credentials = input
+        let incoming = input
             .credentials
             .as_ref()
             .filter(|value| value.is_object())
-            .ok_or_else(|| GolError::BadRequest(format!("{provider} credentials are required")))?;
-        let credentials = all_credentials
-            .get(*provider)
-            .filter(|value| value.is_object())
-            .unwrap_or(all_credentials);
+            .and_then(|all| {
+                all.get(*provider)
+                    .filter(|value| value.is_object())
+                    .or(Some(all))
+            });
+        let previous = load_provider_credentials(state, domain_id, provider).await?;
+        let credentials = merge_masked_credentials(&previous, incoming);
+        if !credentials.is_object()
+            || credentials
+                .as_object()
+                .is_some_and(serde_json::Map::is_empty)
+        {
+            return Err(GolError::BadRequest(format!(
+                "{provider} credentials are required"
+            )));
+        }
+        if !credentials.is_object() {
+            return Err(GolError::BadRequest(format!(
+                "{provider} credentials are required"
+            )));
+        }
         match *provider {
             "resend" => {
                 if credentials
@@ -278,7 +398,7 @@ async fn update_domain_provider_settings(
                 }
             }
             "ses" => {
-                let aws_credentials = crate::aws::AwsCredentials::from_value(credentials)?;
+                let aws_credentials = crate::aws::AwsCredentials::from_value(&credentials)?;
                 crate::aws::validate_credentials(
                     state.provider_http.as_ref(),
                     &aws_credentials,
@@ -346,7 +466,7 @@ async fn update_domain_provider_settings(
             }
             _ => {}
         }
-        let clear = serde_json::to_string(credentials).map_err(|error| {
+        let clear = serde_json::to_string(&credentials).map_err(|error| {
             GolError::Internal(format!("serialize provider credentials: {error}"))
         })?;
         let state_box = crate::secret_box::encrypt(&state.secret_key, &clear)?;
@@ -414,6 +534,218 @@ async fn update_domain_provider_settings(
         )
         .await?;
     domain_provider_settings(state, domain_id).await
+}
+
+fn encode_dns_query(value: &str) -> String {
+    value
+        .bytes()
+        .map(|byte| {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_') {
+                char::from(byte).to_string()
+            } else {
+                format!("%{byte:02X}")
+            }
+        })
+        .collect()
+}
+
+async fn dns_values(state: &AppState, name: &str, record_type: u16) -> Result<Vec<String>> {
+    let type_name = match record_type {
+        5 => "CNAME",
+        15 => "MX",
+        16 => "TXT",
+        _ => return Err(GolError::Internal("unsupported DNS record type".to_owned())),
+    };
+    let response = state
+        .provider_http
+        .send(gol::http_client::HttpRequest {
+            method: "GET".to_owned(),
+            url: format!(
+                "https://cloudflare-dns.com/dns-query?name={}&type={type_name}",
+                encode_dns_query(name)
+            ),
+            headers: vec![("accept".to_owned(), "application/dns-json".to_owned())],
+            body: Bytes::new(),
+        })
+        .await?;
+    if !(200..300).contains(&response.status) {
+        return Err(GolError::Internal(format!(
+            "DNS-over-HTTPS lookup failed with HTTP {}",
+            response.status
+        )));
+    }
+    let result: DohResponse = serde_json::from_slice(&response.body)
+        .map_err(|_| GolError::Internal("invalid DNS-over-HTTPS response".to_owned()))?;
+    if result.status != 0 && result.status != 3 {
+        return Err(GolError::Internal(format!(
+            "DNS-over-HTTPS returned DNS status {}",
+            result.status
+        )));
+    }
+    Ok(result
+        .answers
+        .into_iter()
+        .filter(|answer| answer.record_type == record_type)
+        .map(|answer| answer.data)
+        .collect())
+}
+
+fn dns_status(expected: &str, live: &[String]) -> &'static str {
+    if live.is_empty() {
+        return "missing";
+    }
+    let expected = expected.to_ascii_lowercase();
+    if expected.starts_with("provider-managed")
+        || expected.starts_with("configure in")
+        || live
+            .iter()
+            .any(|value| value.to_ascii_lowercase().contains(&expected))
+    {
+        "pass"
+    } else {
+        "fail"
+    }
+}
+
+fn mx_owner(values: &[String]) -> &'static str {
+    let joined = values.join(" ").to_ascii_lowercase();
+    if joined.contains("resend") {
+        "resend"
+    } else if joined.contains("amazonaws.com") {
+        "ses"
+    } else if joined.contains("cloudflare.net") {
+        "cloudflare"
+    } else if values.is_empty() {
+        "none"
+    } else {
+        "external"
+    }
+}
+
+async fn domain_dns_status(state: &AppState, domain_id: &str) -> Result<serde_json::Value> {
+    let domain = state
+        .db
+        .query_one(
+            "SELECT name, sending_provider, receiving_provider FROM domains WHERE id = ?",
+            &[gol::db::SqlValue::from(domain_id)],
+        )
+        .await?
+        .ok_or_else(|| GolError::NotFound("domain not found".to_owned()))?;
+    let name = domain.text("name")?;
+    let sending = domain.text("sending_provider")?;
+    let receiving = domain.text("receiving_provider")?;
+    let mx = dns_values(state, &name, 15).await?;
+    let root_txt = dns_values(state, &name, 16).await?;
+    let dmarc_txt = dns_values(state, &format!("_dmarc.{name}"), 16).await?;
+    let (dkim_name, dkim_expected) = if sending == "resend" {
+        (
+            format!("resend._domainkey.{name}"),
+            "Configure in Resend".to_owned(),
+        )
+    } else if sending == "ses" {
+        let credentials = load_provider_credentials(state, domain_id, "ses").await?;
+        let selector = credentials
+            .get("dkim_selector")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("selector");
+        let expected = credentials
+            .get("dkim_target")
+            .and_then(serde_json::Value::as_str)
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| "Configure in SES".to_owned());
+        (format!("{selector}._domainkey.{name}"), expected)
+    } else if sending == "cloudflare" {
+        (
+            format!("cf1._domainkey.{name}"),
+            "Configure in Cloudflare".to_owned(),
+        )
+    } else {
+        (
+            format!("default._domainkey.{name}"),
+            "Configure in your sending provider".to_owned(),
+        )
+    };
+    let mut dkim_live = dns_values(state, &dkim_name, 5).await?;
+    dkim_live.extend(dns_values(state, &dkim_name, 16).await?);
+    let (return_name, return_type, return_expected) = if sending == "ses" {
+        let credentials = load_provider_credentials(state, domain_id, "ses").await?;
+        let region = credentials
+            .get("region")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("us-east-1");
+        (
+            format!("mail.{name}"),
+            15,
+            format!("feedback-smtp.{region}.amazonses.com"),
+        )
+    } else if sending == "resend" {
+        (format!("send.{name}"), 5, "send.resend.com".to_owned())
+    } else {
+        (
+            format!("return.{name}"),
+            5,
+            "Provider-managed return-path".to_owned(),
+        )
+    };
+    let return_live = dns_values(state, &return_name, return_type).await?;
+    let mx_expected = match receiving.as_str() {
+        "ses" => {
+            let credentials = load_provider_credentials(state, domain_id, "ses").await?;
+            let region = credentials
+                .get("region")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("us-east-1");
+            format!("inbound-smtp.{region}.amazonaws.com")
+        }
+        "resend" => "mx1.resend.com".to_owned(),
+        "cloudflare" => "route1.mx.cloudflare.net".to_owned(),
+        _ => "Provider-managed MX target".to_owned(),
+    };
+    let spf_expected = match sending.as_str() {
+        "resend" | "ses" => "v=spf1 include:amazonses.com ~all".to_owned(),
+        "cloudflare" => "v=spf1 include:_spf.mx.cloudflare.net ~all".to_owned(),
+        _ => "Provider-managed SPF record".to_owned(),
+    };
+    let spf_live = root_txt
+        .into_iter()
+        .filter(|value| value.to_ascii_lowercase().contains("v=spf1"))
+        .collect::<Vec<_>>();
+    let records = [
+        ("MX", name.clone(), mx_expected.clone(), mx.clone()),
+        ("SPF", name.clone(), spf_expected.clone(), spf_live),
+        ("DKIM", dkim_name, dkim_expected.clone(), dkim_live),
+        (
+            "DMARC",
+            format!("_dmarc.{name}"),
+            "v=DMARC1; p=none".to_owned(),
+            dmarc_txt,
+        ),
+        (
+            "Return-path",
+            return_name,
+            return_expected.clone(),
+            return_live,
+        ),
+    ];
+    let records = records
+        .into_iter()
+        .map(|(kind, record_name, expected, live)| {
+            serde_json::json!({
+                "kind":kind,
+                "name":record_name,
+                "expected":expected,
+                "live":if live.is_empty() { "Missing".to_owned() } else { live.join(", ") },
+                "status":dns_status(&expected,&live),
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(serde_json::json!({
+        "domain_id":domain_id,
+        "domain":name,
+        "source":"Cloudflare DNS-over-HTTPS",
+        "mx_owner":mx_owner(&mx),
+        "records":records,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -6660,6 +6992,301 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(branding) => Json(branding).into_response(),
                 Err(e) => e.into_response(),
             }
+        }
+    })?;
+
+    // Domain CRUD and provider diagnostics.
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/domains", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            match s.db.query(
+                "SELECT id, name, sending_provider, receiving_provider, dns_mode, status, created_at FROM domains ORDER BY name",
+                &[],
+            ).await {
+                Ok(rows) => Json(serde_json::json!({ "domains": rows.into_iter().map(|row| serde_json::json!({
+                    "id":row.text("id").unwrap_or_default(),
+                    "name":row.text("name").unwrap_or_default(),
+                    "sending_provider":row.text("sending_provider").unwrap_or_default(),
+                    "receiving_provider":row.text("receiving_provider").unwrap_or_default(),
+                    "dns_mode":row.text("dns_mode").unwrap_or_default(),
+                    "status":row.text("status").unwrap_or_default(),
+                    "created_at":row.i64("created_at").unwrap_or_default(),
+                })).collect::<Vec<_>>() })).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/domains", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let input: CreateDomainInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            let name = match validate_domain_name(&input.name) {
+                Ok(name) => name,
+                Err(error) => return error.into_response(),
+            };
+            let dns_mode = input.dns_mode.unwrap_or_else(|| "manual".to_owned());
+            if !matches!(dns_mode.as_str(), "manual" | "cloudflare") {
+                return GolError::BadRequest("dns_mode must be manual or cloudflare".to_owned())
+                    .into_response();
+            }
+            let exists = s.db.query_one(
+                "SELECT id FROM domains WHERE lower(name) = lower(?)",
+                &[gol::db::SqlValue::from(name.as_str())],
+            ).await;
+            if matches!(exists, Ok(Some(_))) {
+                return GolError::Conflict("domain already exists".to_owned()).into_response();
+            }
+            if let Err(error) = exists {
+                return error.into_response();
+            }
+            let id = match password::generate_opaque_token("dom") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            if let Err(error) = s.db.execute(
+                "INSERT INTO domains (id, name, sending_provider, receiving_provider, dns_mode, status, created_at) VALUES (?, ?, 'none', 'none', ?, 'pending', ?)",
+                &[
+                    gol::db::SqlValue::from(id.as_str()),
+                    gol::db::SqlValue::from(name.as_str()),
+                    gol::db::SqlValue::from(dns_mode.as_str()),
+                    gol::db::SqlValue::from(s.clock.now_unix()),
+                ],
+            ).await {
+                return error.into_response();
+            }
+            audit_request(&s, &req, Some(&actor.id), "admin.domain.create", Some(("domain", &id)), serde_json::json!({"name":name})).await;
+            Json(serde_json::json!({"id":id,"name":name,"sending_provider":"none","receiving_provider":"none","dns_mode":dns_mode,"status":"pending"})).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/domains/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match s.db.query_one(
+                "SELECT id, name, sending_provider, receiving_provider, dns_mode, status, created_at FROM domains WHERE id = ?",
+                &[gol::db::SqlValue::from(id.as_str())],
+            ).await {
+                Ok(Some(row)) => match domain_provider_settings(&s, &id).await {
+                    Ok(providers) => Json(serde_json::json!({"domain":{
+                        "id":row.text("id").unwrap_or_default(),"name":row.text("name").unwrap_or_default(),
+                        "sending_provider":row.text("sending_provider").unwrap_or_default(),
+                        "receiving_provider":row.text("receiving_provider").unwrap_or_default(),
+                        "dns_mode":row.text("dns_mode").unwrap_or_default(),"status":row.text("status").unwrap_or_default()
+                    },"providers":providers})).into_response(),
+                    Err(error) => error.into_response(),
+                },
+                Ok(None) => GolError::NotFound("domain not found".to_owned()).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.put("/api/admin/domains/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: UpdateDomainInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            let name = match validate_domain_name(&input.name) {
+                Ok(name) => name,
+                Err(error) => return error.into_response(),
+            };
+            if !matches!(input.dns_mode.as_str(), "manual" | "cloudflare") {
+                return GolError::BadRequest("dns_mode must be manual or cloudflare".to_owned())
+                    .into_response();
+            }
+            let exists =
+                s.db.query_one(
+                    "SELECT id FROM domains WHERE id = ?",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                )
+                .await;
+            if matches!(exists, Ok(None)) {
+                return GolError::NotFound("domain not found".to_owned()).into_response();
+            }
+            if let Err(error) = exists {
+                return error.into_response();
+            }
+            if let Err(error) =
+                s.db.execute(
+                    "UPDATE domains SET name = ?, dns_mode = ? WHERE id = ?",
+                    &[
+                        gol::db::SqlValue::from(name.as_str()),
+                        gol::db::SqlValue::from(input.dns_mode.as_str()),
+                        gol::db::SqlValue::from(id.as_str()),
+                    ],
+                )
+                .await
+            {
+                return error.into_response();
+            }
+            audit_request(
+                &s,
+                &req,
+                Some(&actor.id),
+                "admin.domain.update",
+                Some(("domain", &id)),
+                serde_json::json!({"name":name,"dns_mode":input.dns_mode}),
+            )
+            .await;
+            Json(serde_json::json!({"id":id,"name":name,"dns_mode":input.dns_mode})).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/admin/domains/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let Some(domain) = (match s
+                .db
+                .query_one(
+                    "SELECT name FROM domains WHERE id = ?",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                )
+                .await
+            {
+                Ok(domain) => domain,
+                Err(error) => return error.into_response(),
+            }) else {
+                return GolError::NotFound("domain not found".to_owned()).into_response();
+            };
+            let mailboxes = match s
+                .db
+                .query_one(
+                    "SELECT COUNT(*) AS count FROM mailboxes WHERE domain_id = ?",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                )
+                .await
+            {
+                Ok(row) => row
+                    .and_then(|row| row.i64("count").ok())
+                    .unwrap_or_default(),
+                Err(error) => return error.into_response(),
+            };
+            if mailboxes > 0 {
+                return GolError::Conflict(
+                    "remove domain mailboxes before deleting this domain".to_owned(),
+                )
+                .into_response();
+            }
+            if let Err(error) =
+                s.db.execute(
+                    "DELETE FROM domains WHERE id = ?",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                )
+                .await
+            {
+                return error.into_response();
+            }
+            audit_request(
+                &s,
+                &req,
+                Some(&actor.id),
+                "admin.domain.delete",
+                Some(("domain", &id)),
+                serde_json::json!({"name":domain.text("name").unwrap_or_default()}),
+            )
+            .await;
+            Json(serde_json::json!({"deleted":true})).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/domains/:id/dns", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match domain_dns_status(&s, &id).await {
+                Ok(status) => Json(status).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/domains/:id/test-email", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: DomainTestEmailInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            let to = input.to.trim().to_ascii_lowercase();
+            if !gol::validation::is_valid_email(&to) {
+                return GolError::BadRequest("invalid test recipient email".to_owned()).into_response();
+            }
+            let domain = match s.db.query_one("SELECT name FROM domains WHERE id = ?", &[gol::db::SqlValue::from(id.as_str())]).await {
+                Ok(Some(row)) => row.text("name").unwrap_or_default(),
+                Ok(None) => return GolError::NotFound("domain not found".to_owned()).into_response(),
+                Err(error) => return error.into_response(),
+            };
+            let from = format!("mail-gol-test@{domain}");
+            let message_id = match password::generate_opaque_token("testmail") {
+                Ok(value) => format!("<{value}@{domain}>"),
+                Err(error) => return error.into_response(),
+            };
+            let raw_mime = Bytes::from(format!("From: {from}\r\nTo: {to}\r\nSubject: Mail-gol delivery test\r\nMessage-ID: {message_id}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThis is a test message from mail-gol."));
+            let receipt = match s.transport_resolver.send_for_domain(&domain, gol::mail::OutboundEmail {
+                envelope_from:from, envelope_to:vec![to.clone()], message_id, raw_mime,
+            }).await {
+                Ok(receipt) => receipt,
+                Err(error) => return error.into_response(),
+            };
+            audit_request(&s, &req, Some(&actor.id), "admin.domain.test_email", Some(("domain", &id)), serde_json::json!({"recipient":to})).await;
+            Json(serde_json::json!({"sent":true,"provider_message_id":receipt.provider_message_id})).into_response()
         }
     })?;
 
