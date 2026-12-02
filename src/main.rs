@@ -87,6 +87,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             .await;
         }
     });
+    if let Ok(address) = std::env::var("MAIL_GOL_SMTP_LISTEN") {
+        let smtp_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            if let Err(error) = mail_gol::smtp::listen(smtp_state, &address).await {
+                eprintln!("SMTP listener stopped: {error}");
+            }
+        });
+    }
     let router = Arc::new(build_router(state)?);
     eprintln!(
         "mail-gol listening on http://{addr} (demo login: alice@example.test / demo-password-123)"

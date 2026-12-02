@@ -27,6 +27,8 @@ pub mod schema;
 pub mod search;
 pub mod secret_box;
 pub mod seed;
+#[cfg(all(not(target_arch = "wasm32"), feature = "serve"))]
+pub mod smtp;
 pub mod spam;
 pub mod threading;
 pub mod trash;

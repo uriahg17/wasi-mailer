@@ -193,6 +193,41 @@ impl DomainTransportResolver {
                 credentials,
             )));
         }
+        if provider == "smtp" {
+            #[cfg(target_arch = "wasm32")]
+            {
+                return Err(GolError::BadRequest(
+                    "SMTP unsupported on this runtime".to_owned(),
+                ));
+            }
+            #[cfg(all(not(target_arch = "wasm32"), feature = "serve"))]
+            {
+                let db = self.db.as_deref().ok_or_else(|| {
+                    GolError::Internal("SMTP provider database is not configured".to_owned())
+                })?;
+                let state = db
+                    .query_one(
+                        "SELECT state_box FROM domain_provider_state WHERE domain_id = ? AND provider = 'smtp'",
+                        &[SqlValue::from(row.text("id")?.as_str())],
+                    )
+                    .await?
+                    .ok_or_else(|| {
+                        GolError::BadRequest("SMTP settings are not configured".to_owned())
+                    })?;
+                let clear =
+                    crate::secret_box::decrypt(&self.secret_key, &state.text("state_box")?)?;
+                let value: serde_json::Value = serde_json::from_str(&clear)
+                    .map_err(|_| GolError::BadRequest("invalid SMTP provider state".to_owned()))?;
+                let settings = crate::smtp::SmtpSettings::from_value(&value)?;
+                return Ok(Arc::new(crate::smtp::SmtpMailTransport::new(settings)?));
+            }
+            #[cfg(all(not(target_arch = "wasm32"), not(feature = "serve")))]
+            {
+                return Err(GolError::BadRequest(
+                    "SMTP unsupported on this runtime".to_owned(),
+                ));
+            }
+        }
         self.providers
             .read()
             .map_err(|_| GolError::Internal("provider registry lock poisoned".to_owned()))?
