@@ -609,6 +609,8 @@ body.sidebar-mini .shortcuts-trigger .kbd { display: none; }
   .settings-scopes { grid-template-columns: 1fr; }
   .settings-list-row { align-items: flex-start; }
   .settings-dialog { margin: 0 14px; }
+  .settings-totp-actions { align-items: stretch; flex-direction: column; }
+  .settings-totp-actions .pill-btn { justify-content: center; }
 }
 
 .sidebar-foot {

@@ -97,7 +97,7 @@ pub fn render_settings_page(
   </form>
 </section>
 <section class="card settings-section"><header><h2>Authenticator</h2><p>Use a time-based code and single-use recovery codes.</p></header>
-  <div class="settings-actions"><span id="settings-totp-status">Not enabled</span><button class="pill-btn" id="settings-totp-enroll" type="button">Set up authenticator</button><button class="pill-btn" id="settings-totp-recovery" type="button">Regenerate recovery codes</button><button class="pill-btn danger" id="settings-totp-disable" type="button">Disable</button></div>
+  <div class="settings-actions settings-totp-actions"><span id="settings-totp-status">Not enabled</span><button class="pill-btn" id="settings-totp-enroll" type="button">Set up authenticator</button><button class="pill-btn" id="settings-totp-recovery" type="button">Regenerate recovery codes</button><button class="pill-btn danger" id="settings-totp-disable" type="button">Disable</button></div>
 </section>
 <section class="card settings-section"><header><h2>Passkeys</h2><p>Sign in securely without a password.</p></header>{pk_html}<div class="settings-actions"><button class="pill-btn" id="settings-passkey-add" type="button">Add passkey</button></div></section>
 <section class="card settings-section"><header><h2>Sessions and devices</h2><p>Review recent sign-ins and revoke sessions you no longer use.</p></header>
