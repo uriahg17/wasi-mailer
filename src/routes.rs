@@ -18,7 +18,10 @@ use gol::db::{Database, SqlDialect};
 use gol::error::{GolError, Result, ValidationErrors};
 use gol::http_client::HttpRequest;
 use gol::mail::OutboundEmail;
-use gol::middleware::{OriginCsrfMiddleware, RequestIdMiddleware, SecurityHeadersMiddleware};
+use gol::middleware::{
+    BoxFuture, Middleware, Next, OriginCsrfMiddleware, RequestIdMiddleware,
+    SecurityHeadersMiddleware,
+};
 use gol::queue::QueueProducer;
 use gol::rate_limit::{RateLimiter, enforce_rate_limit};
 use gol::realtime::{EventPublisher, RealtimeEvent};
@@ -77,7 +80,7 @@ use crate::repo::{
     MailView, MessageSummary, User, ensure_system_folders, find_user_by_id, find_user_for_login,
     get_attachment, get_message_detail, get_message_detail_with_options, is_safe_inline_mime,
     list_accessible_mailboxes, list_folders, list_messages, message_counts, move_message_to_folder,
-    set_message_read, set_message_starred,
+    set_message_read, set_message_starred, set_thread_read,
 };
 use crate::rules::{
     InboxRule, MessageFacts, RuleAction, RuleActionKind, RuleCondition, RuleMatchMode,
@@ -1599,6 +1602,8 @@ struct BulkMessagesPayload {
     action: String,
     folder_slug: Option<String>,
     until: Option<i64>,
+    #[serde(default)]
+    thread: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2995,6 +3000,7 @@ async fn render_mail_view(
         &page.items,
         page.total,
         page_num,
+        preferences.conversation_view,
     ))
     .into_response()
 }
@@ -3569,9 +3575,26 @@ async fn send_password_reset(state: &AppState, req: &Request, email: &str) -> Re
     Ok(())
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct ApiNoStoreMiddleware;
+
+impl Middleware for ApiNoStoreMiddleware {
+    fn handle<'a>(&'a self, req: Request, next: Next<'a>) -> BoxFuture<'a, Response> {
+        Box::pin(async move {
+            let is_api = req.path().starts_with("/api/");
+            let mut response = next.run(req).await;
+            if is_api && !response.headers().contains_key(header::CACHE_CONTROL) {
+                append_header(&mut response, header::CACHE_CONTROL, "no-store");
+            }
+            response
+        })
+    }
+}
+
 /// Builds the complete Milestone A [`Router`] for `mail-gol`.
 pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     let router = Router::new()
+        .layer(ApiNoStoreMiddleware)
         .layer(RequestIdMiddleware)
         .layer(SecurityHeadersMiddleware::default())
         .layer(OriginCsrfMiddleware::new(state.allowed_origins.clone()));
@@ -6606,7 +6629,16 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Err(error) => return error.into_response(),
                 };
             for id in &input.ids {
-                if let Err(error) = apply_message_action(
+                if input.thread && matches!(input.action.as_str(), "read" | "unread") {
+                    match set_thread_read(s.db.as_ref(), &scope, id, input.action == "read").await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            return GolError::NotFound("message not found".to_owned())
+                                .into_response();
+                        }
+                        Err(error) => return error.into_response(),
+                    }
+                } else if let Err(error) = apply_message_action(
                     &s,
                     &scope,
                     id,
@@ -7508,6 +7540,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             #[derive(Deserialize)]
             struct ReadPayload {
                 is_read: bool,
+                #[serde(default)]
+                thread: bool,
             }
             let user = match authenticate(&s, &req).await {
                 Ok(u) => u,
@@ -7528,7 +7562,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Ok(sc) => sc,
                     Err(e) => return e.into_response(),
                 };
-            match set_message_read(s.db.as_ref(), &scope, &msg_id, payload.is_read).await {
+            let result = if payload.thread {
+                set_thread_read(s.db.as_ref(), &scope, &msg_id, payload.is_read).await
+            } else {
+                set_message_read(s.db.as_ref(), &scope, &msg_id, payload.is_read).await
+            };
+            match result {
                 Ok(true) => {
                     for mailbox_id in scope.mailbox_ids() {
                         publish_message_counts_changed(&s, mailbox_id.as_str()).await;

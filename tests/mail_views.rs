@@ -138,6 +138,165 @@ async fn message_mutations_publish_realtime_count_events() {
     }));
 }
 
+async fn add_unread_thread(db: &dyn Database, mailbox_id: &str, thread_id: &str, ids: &[&str]) {
+    for id in ids {
+        let _ = add_message(db, id, mailbox_id, "inbox", 1_764_671_000).await;
+        let _ = db
+            .execute(
+                "UPDATE messages SET thread_id = ? WHERE id = ?",
+                &[thread_id.into(), (*id).into()],
+            )
+            .await;
+    }
+}
+
+async fn inbox_unread_count(app: &TestApp, cookie: &str) -> u64 {
+    let response = app
+        .get(
+            "/api/messages/counts?mailbox_id=mb_alice",
+            &[("cookie", cookie)],
+        )
+        .await;
+    serde_json::from_slice::<Value>(response.body())
+        .ok()
+        .and_then(|value| value["inbox_unread"].as_u64())
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn read_thread_updates_all_messages_but_single_read_updates_one() {
+    let (app, db, _) = seeded_app().await;
+    let cookie = login(&app, DEMO_ALICE_EMAIL).await;
+    add_unread_thread(
+        db.as_ref(),
+        "mb_alice",
+        "thread_read_all",
+        &["thread_read_all_1", "thread_read_all_2"],
+    )
+    .await;
+    let before = inbox_unread_count(&app, &cookie).await;
+    let response = app
+        .post_json(
+            "/api/messages/thread_read_all_1/read",
+            &serde_json::json!({"is_read":true,"thread":true}),
+            &[("cookie", &cookie), ("origin", "http://localhost:8787")],
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(before - inbox_unread_count(&app, &cookie).await, 2);
+
+    add_unread_thread(
+        db.as_ref(),
+        "mb_alice",
+        "thread_read_one",
+        &["thread_read_one_1", "thread_read_one_2"],
+    )
+    .await;
+    let before = inbox_unread_count(&app, &cookie).await;
+    let response = app
+        .post_json(
+            "/api/messages/thread_read_one_1/read",
+            &serde_json::json!({"is_read":true}),
+            &[("cookie", &cookie), ("origin", "http://localhost:8787")],
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(before - inbox_unread_count(&app, &cookie).await, 1);
+}
+
+#[tokio::test]
+async fn thread_read_is_mailbox_scoped_and_bulk_read_can_cover_thread() {
+    let (app, db, _) = seeded_app().await;
+    let alice_cookie = login(&app, DEMO_ALICE_EMAIL).await;
+    add_unread_thread(
+        db.as_ref(),
+        "mb_alice",
+        "thread_scoped_read",
+        &["thread_scoped_read_1", "thread_scoped_read_2"],
+    )
+    .await;
+    add_unread_thread(
+        db.as_ref(),
+        "mb_bob",
+        "thread_scoped_read",
+        &["thread_scoped_read_bob"],
+    )
+    .await;
+    let response = app
+        .post_json(
+            "/api/messages/thread_scoped_read_1/read",
+            &serde_json::json!({"is_read":true,"thread":true}),
+            &[
+                ("cookie", &alice_cookie),
+                ("origin", "http://localhost:8787"),
+            ],
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let bob = db
+        .query_one(
+            "SELECT is_read FROM messages WHERE id = ? AND mailbox_id = ?",
+            &["thread_scoped_read_bob".into(), "mb_bob".into()],
+        )
+        .await
+        .ok()
+        .flatten();
+    assert_eq!(bob.and_then(|row| row.bool("is_read").ok()), Some(false));
+
+    add_unread_thread(
+        db.as_ref(),
+        "mb_alice",
+        "thread_bulk_read",
+        &["thread_bulk_read_1", "thread_bulk_read_2"],
+    )
+    .await;
+    let response = app
+        .post_json(
+            "/api/messages/bulk",
+            &serde_json::json!({"ids":["thread_bulk_read_1"],"action":"read","thread":true}),
+            &[
+                ("cookie", &alice_cookie),
+                ("origin", "http://localhost:8787"),
+            ],
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let unread = db
+        .query_one(
+            "SELECT COUNT(*) AS count FROM messages WHERE mailbox_id = ? AND thread_id = ? AND is_read = 0",
+            &["mb_alice".into(), "thread_bulk_read".into()],
+        )
+        .await
+        .ok()
+        .flatten()
+        .and_then(|row| row.i64("count").ok())
+        .unwrap_or(-1);
+    assert_eq!(unread, 0);
+}
+
+#[tokio::test]
+async fn api_responses_are_not_cached_and_static_policy_is_preserved() {
+    let (app, _, _) = seeded_app().await;
+    let cookie = login(&app, DEMO_ALICE_EMAIL).await;
+    let counts = app
+        .get("/api/messages/counts", &[("cookie", &cookie)])
+        .await;
+    assert_eq!(
+        counts
+            .headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-store")
+    );
+    let css = app.get("/static/app.css", &[]).await;
+    assert_eq!(
+        css.headers()
+            .get("cache-control")
+            .and_then(|value| value.to_str().ok()),
+        Some("no-cache")
+    );
+}
+
 #[tokio::test]
 async fn mail_views_apply_folder_snooze_and_star_filters() -> gol::error::Result<()> {
     let db = seeded_db().await?;

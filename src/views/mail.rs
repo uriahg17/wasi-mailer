@@ -176,6 +176,7 @@ pub fn render_inbox_page(
     messages: &[MessageSummary],
     total: u64,
     page: u32,
+    conversation_view: bool,
 ) -> String {
     let show_mb_pill = ctx.active_mailbox_id.is_none() && ctx.mailboxes.len() > 1;
     let rows = render_message_rows(
@@ -221,6 +222,11 @@ pub fn render_inbox_page(
         (u64::from(page.saturating_sub(1))) * per_page + 1
     };
     let end = (start + messages.len() as u64).saturating_sub(1).min(total);
+    let conversation_view_attr = if conversation_view {
+        " data-conversation-view=\"1\""
+    } else {
+        ""
+    };
     let range_text = if total == 0 {
         "0 of 0".to_owned()
     } else {
@@ -288,7 +294,7 @@ pub fn render_inbox_page(
         <button type="button" class="filter-opt" data-inbox-filter="attachments"><span>Has attachments</span></button>
       </div>
     </div>
-    <div class="msg-list" id="inbox-msg-list">{rows}</div>
+    <div class="msg-list" id="inbox-msg-list"{conversation_view_attr}>{rows}</div>
   </section>
 
   <section class="pane reader-pane" id="live-reader" aria-label="Message preview">

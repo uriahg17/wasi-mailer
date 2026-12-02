@@ -487,11 +487,13 @@
       if (!res.ok) throw new Error("fetch failed");
       const d = await res.json();
       const s = d.summary;
-      if (!s.is_read) {
+      if (!s.is_read || isConversationThreadList()) {
+        const readPayload = { is_read: true };
+        if (isConversationThreadList()) readPayload.thread = true;
         const response = await fetch("/api/messages/" + encodeURIComponent(id) + "/read", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ is_read: true }),
+          body: JSON.stringify(readPayload),
         });
         if (response.ok) {
           s.is_read = true;
@@ -4646,12 +4648,16 @@
     });
   }
 
+  function isConversationThreadList() {
+    return Boolean(document.querySelector('.msg-list[data-conversation-view="1"]'));
+  }
+
   async function updateMailBadges() {
     const requestId = ++mailCountsRequest;
     const mailboxId = document.body.dataset.mailboxId;
     const query = mailboxId ? "?mailbox_id=" + encodeURIComponent(mailboxId) : "";
     try {
-      const response = await fetch("/api/messages/counts" + query);
+      const response = await fetch("/api/messages/counts" + query, { cache: "no-store" });
       if (!response.ok) return;
       const counts = await response.json();
       if (requestId !== mailCountsRequest) return;
@@ -5098,10 +5104,12 @@
         rowAct.closest(".msg-row")?.remove();
         toast(act === "archive" ? "Archived" : act === "spam" ? "Moved to Spam" : "Updated message");
       } else {
+        const readPayload = { is_read: act === "read" };
+        if (isConversationThreadList()) readPayload.thread = true;
         await fetch("/api/messages/" + encodeURIComponent(id) + "/read", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ is_read: act === "read" }),
+          body: JSON.stringify(readPayload),
         });
         pjaxNavigate(window.location.pathname + window.location.search, false);
       }
@@ -5163,10 +5171,12 @@
       const act = bulkBtn.dataset.bulkAct;
       const ids = Array.from(document.querySelectorAll(".row-check:checked")).map((c) => c.dataset.msgCheck);
       if (act === "snooze") { openSnoozeMenu(bulkBtn, ids); return; }
+      const payload = { ids, action: act };
+      if (isConversationThreadList() && ["read", "unread"].includes(act)) payload.thread = true;
       const response = await fetch("/api/messages/bulk", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ids, action: act }),
+        body: JSON.stringify(payload),
       });
       if (!response.ok) { toast("Unable to update selected messages"); return; }
       toast("Updated " + ids.length + " message(s)");
@@ -5415,15 +5425,23 @@
       const id = selected?.dataset.msgRow || document.querySelector("[data-msg-id]")?.dataset.msgId;
       if (id) pjaxNavigate("/compose?reply_to=" + encodeURIComponent(id) + (action === "forward" ? "&forward=1" : ""));
     } else if (action === "unread") {
-      if (selected?.dataset.msgRow) fetch("/api/messages/bulk", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ids: [selected.dataset.msgRow], action: "unread" }),
-      });
+      if (selected?.dataset.msgRow) {
+        const payload = { ids: [selected.dataset.msgRow], action: "unread" };
+        if (isConversationThreadList()) payload.thread = true;
+        fetch("/api/messages/bulk", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+      }
     } else if (action === "read") {
-      if (selected?.dataset.msgRow) fetch("/api/messages/bulk", {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ids: [selected.dataset.msgRow], action: "read" }),
-      });
+      if (selected?.dataset.msgRow) {
+        const payload = { ids: [selected.dataset.msgRow], action: "read" };
+        if (isConversationThreadList()) payload.thread = true;
+        fetch("/api/messages/bulk", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+      }
     } else if (action === "back") {
       if (document.body.classList.contains("reader-open")) {
         document.body.classList.remove("reader-open");

@@ -818,6 +818,43 @@ pub async fn set_message_read(
     Ok(db.execute(&sql, &params).await? > 0)
 }
 
+/// Marks every message in the target message's thread read or unread within `scope`.
+pub async fn set_thread_read(
+    db: &dyn Database,
+    scope: &MailboxScope,
+    message_id: &str,
+    is_read: bool,
+) -> Result<bool> {
+    if scope.mailbox_ids().is_empty() {
+        return Ok(false);
+    }
+    let placeholders = in_placeholders(scope.mailbox_ids().len());
+    let find_sql = format!(
+        "SELECT mailbox_id, thread_id FROM messages
+         WHERE id = ? AND mailbox_id IN ({placeholders})"
+    );
+    let mut params = Vec::with_capacity(scope.mailbox_ids().len() + 1);
+    params.push(SqlValue::from(message_id));
+    for mailbox_id in scope.mailbox_ids() {
+        params.push(SqlValue::from(mailbox_id.as_str()));
+    }
+    let Some(row) = db.query_one(&find_sql, &params).await? else {
+        return Ok(false);
+    };
+    let mailbox_id = row.text("mailbox_id")?;
+    let thread_id = row.text("thread_id")?;
+    db.execute(
+        "UPDATE messages SET is_read = ? WHERE mailbox_id = ? AND thread_id = ?",
+        &[
+            SqlValue::from(is_read),
+            SqlValue::from(mailbox_id),
+            SqlValue::from(thread_id),
+        ],
+    )
+    .await?;
+    Ok(true)
+}
+
 /// Stars or unstars a message within `scope`.
 pub async fn set_message_starred(
     db: &dyn Database,
