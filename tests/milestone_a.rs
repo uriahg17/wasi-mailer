@@ -7,6 +7,7 @@ use std::sync::Arc;
 use gol::auth::DEFAULT_SESSION_COOKIE;
 use gol::db::run_migrations;
 use gol::db::sqlite::SqliteDatabase;
+use gol::mail::MemoryMailTransport;
 use gol::storage::MemoryObjectStore;
 use gol::testing::TestApp;
 use http::StatusCode;
@@ -38,6 +39,7 @@ async fn setup_app() -> TestApp {
     let state = Arc::new(AppState {
         db,
         store,
+        mail_transport: Arc::new(MemoryMailTransport::new()),
         clock: Arc::new(FixedClock(1_764_671_000)),
         secure_cookies: false,
         allowed_origins: vec!["http://localhost:8787".to_owned()],

@@ -147,6 +147,7 @@ fn render_sidebar(user: &User, folders: &[FolderSummary], active_folder: &str) -
   <div>
     <div class="brand">mail-gol</div>
     <div class="muted">{email}</div>
+    <p style="margin:12px 0 0"><a href="/compose" style="display:block;text-align:center;background:var(--accent);color:#fff;padding:8px 12px;border-radius:6px;font-weight:600">Compose</a></p>
   </div>
   <nav><ul class="folder-list">{items}</ul></nav>
   <form method="post" action="/logout" style="margin-top:auto">
@@ -277,5 +278,56 @@ pub fn render_message_page(
         sender_name = encode_text(&detail.summary.sender_name),
         sender_addr = encode_text(&detail.summary.sender_address),
         to = encode_text(&detail.recipient_addresses),
+    )
+}
+
+/// Renders the server-rendered compose form.
+#[must_use]
+pub fn render_compose_page(
+    user: &User,
+    folders: &[FolderSummary],
+    default_mailbox_id: &str,
+    error: Option<&str>,
+) -> String {
+    let sidebar = render_sidebar(user, folders, "");
+    let err_html = match error {
+        Some(msg) => format!(
+            r#"<p style="color:#b91c1c;margin:0 0 12px">{}</p>"#,
+            encode_text(msg)
+        ),
+        None => String::new(),
+    };
+    format!(
+        r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>Compose — mail-gol</title>
+  <style>{BASE_CSS}</style>
+</head>
+<body>
+  <div class="shell">
+    {sidebar}
+    <main class="main">
+      <h1 style="margin-top:0">Compose</h1>
+      <div class="card" style="padding:24px">
+        {err_html}
+        <form method="post" action="/compose">
+          <input type="hidden" name="mailbox_id" value="{mb}">
+          <label for="to">To</label>
+          <input id="to" name="to" type="text" required placeholder="bob@example.test" style="width:100%;padding:10px 12px;margin:6px 0 14px;border:1px solid var(--border);border-radius:6px">
+          <label for="subject">Subject</label>
+          <input id="subject" name="subject" type="text" required style="width:100%;padding:10px 12px;margin:6px 0 14px;border:1px solid var(--border);border-radius:6px">
+          <label for="body_text">Message</label>
+          <textarea id="body_text" name="body_text" rows="10" style="width:100%;padding:10px 12px;margin:6px 0 14px;border:1px solid var(--border);border-radius:6px;font-family:inherit"></textarea>
+          <button type="submit">Send</button>
+        </form>
+      </div>
+    </main>
+  </div>
+</body>
+</html>"#,
+        mb = encode_text(default_mailbox_id),
     )
 }

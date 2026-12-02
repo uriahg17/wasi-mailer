@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use gol::db::d1::D1Adapter;
+use gol::mail::MemoryMailTransport;
 use gol::runtime::workers::handle_worker_request;
 use gol::storage::r2::R2Store;
 
@@ -28,6 +29,7 @@ pub async fn fetch(
     let state = Arc::new(AppState {
         db: Arc::new(D1Adapter::new(d1)),
         store: Arc::new(R2Store::new(bucket)),
+        mail_transport: Arc::new(MemoryMailTransport::new()),
         clock: Arc::new(WorkersClock),
         secure_cookies: true,
         allowed_origins: Vec::new(),

@@ -8,6 +8,7 @@ use gol::auth::{
 };
 use gol::db::Database;
 use gol::error::{GolError, Result};
+use gol::mail::MailTransport;
 use gol::middleware::{OriginCsrfMiddleware, RequestIdMiddleware, SecurityHeadersMiddleware};
 use gol::response::{Binary, Html, IntoResponse, Json, Redirect, Response, append_header};
 use gol::storage::ObjectStore;
@@ -16,11 +17,16 @@ use http::{StatusCode, header};
 use serde::Deserialize;
 
 use crate::access::{MailboxPermission, resolve_mailbox_scope};
+use crate::outbound::{
+    DraftInput, SendInput, delete_draft, save_draft, send_message, update_draft,
+};
 use crate::repo::{
     User, find_user_by_id, find_user_for_login, get_attachment, get_message_detail, list_folders,
     list_messages,
 };
-use crate::views::{render_inbox_page, render_login_page, render_message_page};
+use crate::views::{
+    render_compose_page, render_inbox_page, render_login_page, render_message_page,
+};
 
 /// Clock provider for deterministic testing and portable timestamps.
 pub trait Clock: Send + Sync {
@@ -55,6 +61,8 @@ pub struct AppState {
     pub db: Arc<dyn Database>,
     /// Object storage backend (R2, local FS, or memory).
     pub store: Arc<dyn ObjectStore>,
+    /// Outbound mail transport (fake/memory in Milestone B; real providers later).
+    pub mail_transport: Arc<dyn MailTransport>,
     /// Clock for session expiry checks.
     pub clock: Arc<dyn Clock>,
     /// Whether to emit `Secure` on session cookies.
@@ -447,6 +455,268 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 }
                 Ok(None) => GolError::NotFound("message not found".to_owned()).into_response(),
                 Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // POST /api/drafts
+    let s = Arc::clone(&state);
+    let router = router.post("/api/drafts", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let input: DraftInput = match req.json() {
+                Ok(p) => p,
+                Err(e) => return e.into_response(),
+            };
+            let send_scope = match resolve_mailbox_scope(
+                s.db.as_ref(),
+                &user.id,
+                MailboxPermission::SendOnBehalf,
+            )
+            .await
+            {
+                Ok(sc) => sc,
+                Err(e) => return e.into_response(),
+            };
+            match save_draft(s.db.as_ref(), &send_scope, &input, s.clock.now_unix()).await {
+                Ok(res) => {
+                    let mut resp = Json(res).into_response();
+                    *resp.status_mut() = StatusCode::CREATED;
+                    resp
+                }
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // PUT /api/drafts/:id
+    let s = Arc::clone(&state);
+    let router = router.put("/api/drafts/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let draft_id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            let input: DraftInput = match req.json() {
+                Ok(p) => p,
+                Err(e) => return e.into_response(),
+            };
+            let send_scope = match resolve_mailbox_scope(
+                s.db.as_ref(),
+                &user.id,
+                MailboxPermission::SendOnBehalf,
+            )
+            .await
+            {
+                Ok(sc) => sc,
+                Err(e) => return e.into_response(),
+            };
+            match update_draft(
+                s.db.as_ref(),
+                &send_scope,
+                &draft_id,
+                &input,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(res) => Json(res).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // DELETE /api/drafts/:id
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/drafts/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let draft_id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            let send_scope = match resolve_mailbox_scope(
+                s.db.as_ref(),
+                &user.id,
+                MailboxPermission::SendOnBehalf,
+            )
+            .await
+            {
+                Ok(sc) => sc,
+                Err(e) => return e.into_response(),
+            };
+            match delete_draft(s.db.as_ref(), &send_scope, &draft_id).await {
+                Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),
+                Ok(false) => GolError::NotFound("draft not found".to_owned()).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // POST /api/messages/send
+    let s = Arc::clone(&state);
+    let router = router.post("/api/messages/send", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let input: SendInput = match req.json() {
+                Ok(p) => p,
+                Err(e) => return e.into_response(),
+            };
+            let send_scope = match resolve_mailbox_scope(
+                s.db.as_ref(),
+                &user.id,
+                MailboxPermission::SendOnBehalf,
+            )
+            .await
+            {
+                Ok(sc) => sc,
+                Err(e) => return e.into_response(),
+            };
+            match send_message(
+                s.db.as_ref(),
+                s.store.as_ref(),
+                s.mail_transport.as_ref(),
+                &send_scope,
+                &input,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(res) => {
+                    let mut resp = Json(res).into_response();
+                    *resp.status_mut() = StatusCode::CREATED;
+                    resp
+                }
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // HTML Shell: GET /compose
+    let s = Arc::clone(&state);
+    let router = router.get("/compose", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let Ok(user) = authenticate(&s, &req).await else {
+                return Redirect::found("/").into_response();
+            };
+            let scope = match resolve_mailbox_scope(
+                s.db.as_ref(),
+                &user.id,
+                MailboxPermission::SendOnBehalf,
+            )
+            .await
+            {
+                Ok(sc) => sc,
+                Err(e) => return e.into_response(),
+            };
+            let folders = match list_folders(s.db.as_ref(), &scope).await {
+                Ok(f) => f,
+                Err(e) => return e.into_response(),
+            };
+            let default_mailbox = scope
+                .mailbox_ids()
+                .first()
+                .map(String::as_str)
+                .unwrap_or("");
+            Html(render_compose_page(&user, &folders, default_mailbox, None)).into_response()
+        }
+    })?;
+
+    // HTML Shell: POST /compose
+    let s = Arc::clone(&state);
+    let router = router.post("/compose", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct ComposeForm {
+                mailbox_id: String,
+                to: String,
+                subject: String,
+                body_text: String,
+                #[serde(default)]
+                in_reply_to: Option<String>,
+            }
+            let Ok(user) = authenticate(&s, &req).await else {
+                return Redirect::found("/").into_response();
+            };
+            let form: ComposeForm = match req.form() {
+                Ok(f) => f,
+                Err(_) => {
+                    return GolError::BadRequest("invalid compose form".to_owned()).into_response();
+                }
+            };
+            let send_scope = match resolve_mailbox_scope(
+                s.db.as_ref(),
+                &user.id,
+                MailboxPermission::SendOnBehalf,
+            )
+            .await
+            {
+                Ok(sc) => sc,
+                Err(e) => return e.into_response(),
+            };
+            let to: Vec<String> = form
+                .to
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .collect();
+            let input = SendInput {
+                mailbox_id: form.mailbox_id.clone(),
+                to,
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: form.subject,
+                body_text: form.body_text,
+                body_html: None,
+                in_reply_to: form.in_reply_to.filter(|s| !s.trim().is_empty()),
+                references: None,
+                draft_id: None,
+            };
+            match send_message(
+                s.db.as_ref(),
+                s.store.as_ref(),
+                s.mail_transport.as_ref(),
+                &send_scope,
+                &input,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(_) => Redirect::see_other("/inbox?folder=sent").into_response(),
+                Err(e) => {
+                    let folders = list_folders(s.db.as_ref(), &send_scope)
+                        .await
+                        .unwrap_or_default();
+                    let mut resp = Html(render_compose_page(
+                        &user,
+                        &folders,
+                        &form.mailbox_id,
+                        Some(&e.public_message()),
+                    ))
+                    .into_response();
+                    *resp.status_mut() = e.status_code();
+                    resp
+                }
             }
         }
     })?;

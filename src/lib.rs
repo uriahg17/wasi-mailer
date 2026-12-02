@@ -1,11 +1,13 @@
 //! `mail-gol` — Clean-room pure-Rust WebAssembly webmail server built on `gol`.
 
 pub mod access;
+pub mod outbound;
 pub mod repo;
 pub mod routes;
 pub mod sanitize;
 pub mod schema;
 pub mod seed;
+pub mod threading;
 pub mod views;
 
 #[cfg(feature = "workers")]
@@ -17,6 +19,7 @@ mod tests {
 
     use crate::access::MailboxPermission;
     use crate::sanitize::sanitize_email_html;
+    use crate::threading::{build_references, normalize_subject};
 
     fn arb_permission() -> impl Strategy<Value = MailboxPermission> {
         prop_oneof![
@@ -51,6 +54,20 @@ mod tests {
             prop_assert!(!lower.contains("<script"));
             prop_assert!(!lower.contains("javascript:"));
             prop_assert!(!lower.contains("<img"));
+        }
+
+        #[test]
+        fn normalize_subject_is_idempotent(subj in "[A-Za-z0-9 :\\-_]{0,64}") {
+            let once = normalize_subject(&subj);
+            let twice = normalize_subject(&once);
+            prop_assert_eq!(once, twice);
+        }
+
+        #[test]
+        fn build_references_deduplicates(id in "[a-z0-9]{1,12}") {
+            let tok = format!("<{id}@example.test>");
+            let built = build_references(Some(&tok), Some(&tok));
+            prop_assert_eq!(built.as_deref(), Some(tok.as_str()));
         }
     }
 }

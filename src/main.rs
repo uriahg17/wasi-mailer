@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use gol::db::run_migrations;
 use gol::db::sqlite::SqliteDatabase;
+use gol::mail::MemoryMailTransport;
 use gol::storage::fs::FsObjectStore;
 use mail_gol::routes::{AppState, SystemClock, build_router};
 use mail_gol::schema::MIGRATIONS;
@@ -31,6 +32,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(AppState {
         db,
         store,
+        mail_transport: Arc::new(MemoryMailTransport::new()),
         clock: Arc::new(SystemClock),
         secure_cookies: false,
         allowed_origins: vec![format!("http://{addr}")],

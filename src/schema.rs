@@ -3,10 +3,11 @@
 use gol::db::Migration;
 
 /// Embedded forward-only migrations for `mail-gol` Milestone A.
-pub const MIGRATIONS: &[Migration] = &[Migration {
-    version: "0001",
-    name: "initial_mail_core",
-    sqlite_sql: r"
+pub const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: "0001",
+        name: "initial_mail_core",
+        sqlite_sql: r"
 CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY NOT NULL,
     email TEXT UNIQUE NOT NULL,
@@ -92,6 +93,22 @@ CREATE TABLE IF NOT EXISTS attachments (
 );
 CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id);
 ",
-    postgres_sql: None,
-    mysql_sql: None,
-}];
+        postgres_sql: None,
+        mysql_sql: None,
+    },
+    Migration {
+        version: "0002",
+        name: "outbound_drafts_threading",
+        sqlite_sql: r"
+ALTER TABLE messages ADD COLUMN cc_addresses TEXT NOT NULL DEFAULT '';
+ALTER TABLE messages ADD COLUMN bcc_addresses TEXT NOT NULL DEFAULT '';
+ALTER TABLE messages ADD COLUMN in_reply_to TEXT;
+ALTER TABLE messages ADD COLUMN references_header TEXT;
+ALTER TABLE messages ADD COLUMN raw_storage_key TEXT;
+CREATE INDEX IF NOT EXISTS idx_messages_rfc_id ON messages(mailbox_id, rfc_message_id);
+CREATE INDEX IF NOT EXISTS idx_messages_thread ON messages(mailbox_id, thread_id, received_at ASC);
+",
+        postgres_sql: None,
+        mysql_sql: None,
+    },
+];

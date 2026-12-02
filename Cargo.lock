@@ -295,6 +295,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "email_address"
+version = "0.2.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5ab6bbd053d3cdc62ba3de82aae11530a97bbd5b3a572fbdbcd0f0e545e3ff21"
+
+[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -502,6 +508,7 @@ dependencies = [
  "bcrypt",
  "bytes",
  "cookie",
+ "email_address",
  "futures",
  "getrandom 0.2.17",
  "getrandom 0.3.4",
@@ -880,6 +887,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "mail-builder"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "900998f307338c4013a28ab14d760b784067324b164448c6d98a89e44810473b"
+
+[[package]]
 name = "mail-gol"
 version = "0.1.0"
 dependencies = [
@@ -888,6 +901,7 @@ dependencies = [
  "gol",
  "html-escape",
  "http",
+ "mail-builder",
  "proptest",
  "serde",
  "serde_json",
