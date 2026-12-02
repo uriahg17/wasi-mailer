@@ -8,6 +8,35 @@ use crate::general::GeneralSettings;
 use crate::repo::User;
 use html_escape::encode_text;
 
+/// Counts and health summaries rendered on the administrator overview.
+#[derive(Debug, Clone, Default)]
+pub struct AdminOverviewData {
+    /// Number of accounts.
+    pub users: usize,
+    /// Number of mailboxes.
+    pub mailboxes: usize,
+    /// Number of domains.
+    pub domains: usize,
+    /// Number of messages.
+    pub messages: usize,
+    /// Approximate stored bytes from drive objects.
+    pub storage_bytes: i64,
+    /// Database dialect label.
+    pub database: String,
+    /// Object-store health summary.
+    pub storage_health: String,
+    /// Queue health summary.
+    pub queue_health: String,
+    /// Domain name and mail transport status.
+    pub domain_transports: Vec<(String, String)>,
+    /// Pending migration version and name.
+    pub pending_migrations: Vec<(String, String)>,
+    /// Whether applying pending migrations is supported by this runtime.
+    pub migration_apply_available: bool,
+    /// Recent audit action, target, and timestamp.
+    pub recent_audit: Vec<(String, String, i64)>,
+}
+
 /// Renders the Admin Console overview (`/admin`).
 #[must_use]
 pub fn render_admin_page(
@@ -15,7 +44,7 @@ pub fn render_admin_page(
     users: &[User],
     branding: Option<&DomainBranding>,
 ) -> String {
-    render_admin_section_page(ctx, "admin", users, branding, None)
+    render_admin_section_page(ctx, "admin", users, branding, None, None)
 }
 
 /// Renders any of the Mailflare-style Admin & Workspace management sections.
@@ -27,6 +56,7 @@ pub fn render_admin_section_page(
     users: &[User],
     branding: Option<&DomainBranding>,
     general: Option<&GeneralSettings>,
+    overview: Option<&AdminOverviewData>,
 ) -> String {
     let current_app = branding
         .map(|b| b.app_name.as_str())
@@ -246,19 +276,26 @@ pub fn render_admin_section_page(
         ),
         "activity" => (
             "Activity",
-            r#"<div class="card">
-  <h2>Recent Audit &amp; Activity Log</h2>
-  <div class="drive-list" style="display:flex">
-    <div class="drive-list-row" style="grid-template-columns:minmax(0,1fr) 120px">
-      <div><div class="crm-row-name">Admin session authenticated</div><div class="crm-row-sub">alice@example.test · Cookie session (HttpOnly, SameSite=Lax)</div></div>
-      <span class="status-pill ok" style="justify-self:end">Verified</span>
-    </div>
-    <div class="drive-list-row" style="grid-template-columns:minmax(0,1fr) 120px">
-      <div><div class="crm-row-name">Database migrations 0001–0008 applied</div><div class="crm-row-sub">SQLite / PostgreSQL / MySQL 3-dialect parity</div></div>
-      <span class="status-pill accent" style="justify-self:end">Healthy</span>
-    </div>
-  </div>
-</div>"#
+            r#"<section class="card settings-section"><header><h2>Workspace activity</h2><p>Audit events, inbound mail, webhook deliveries and sent messages in one timeline.</p></header>
+  <form id="admin-activity-filter" class="settings-inline"><select class="input" name="kind"><option value="">All activity</option><option value="audit">Security / audit</option><option value="inbound">Inbound</option><option value="webhook">Webhooks</option><option value="send">Sent messages</option></select><input class="input" name="from" type="date" aria-label="From date"><input class="input" name="to" type="date" aria-label="To date"><button class="pill-btn" type="submit">Filter</button></form>
+  <div id="admin-activity-list" class="settings-list"><p class="settings-empty">Loading activity…</p></div><div class="settings-actions"><button class="pill-btn" id="admin-activity-prev" type="button">Previous</button><span id="admin-activity-page">Page 1</span><button class="pill-btn" id="admin-activity-next" type="button">Next</button></div>
+</section>"#
+                .to_owned(),
+        ),
+        "audit-logs" => (
+            "Audit Logs",
+            r#"<section class="card settings-section"><header><h2>Security audit events</h2><p>Actor, source IP, target and timestamp for administrative and account-security changes.</p></header>
+  <form id="admin-audit-filter" class="settings-inline"><input class="input" name="action" placeholder="Filter by action"><input class="input" name="from" type="date" aria-label="From date"><input class="input" name="to" type="date" aria-label="To date"><button class="pill-btn" type="submit">Filter</button></form>
+  <div id="admin-audit-list" class="settings-list"><p class="settings-empty">Loading audit log…</p></div><div class="settings-actions"><button class="pill-btn" id="admin-audit-prev" type="button">Previous</button><span id="admin-audit-page">Page 1</span><button class="pill-btn" id="admin-audit-next" type="button">Next</button></div>
+</section>"#
+                .to_owned(),
+        ),
+        "ai-usage" => (
+            "AI Usage",
+            r#"<section class="card settings-section"><header><h2>AI usage</h2><p>Totals are grouped by user and model. Usage will appear when Phase 8 AI features are enabled.</p></header>
+  <div id="admin-ai-usage-total" class="stat-grid"><div class="stat-card"><div class="stat-label">Requests</div><div class="stat-value">—</div></div><div class="stat-card"><div class="stat-label">Tokens</div><div class="stat-value">—</div></div><div class="stat-card"><div class="stat-label">Cost</div><div class="stat-value">—</div></div></div>
+  <div id="admin-ai-usage-list" class="settings-list"><p class="settings-empty">Loading usage…</p></div>
+</section>"#
                 .to_owned(),
         ),
         "general" => (
@@ -335,23 +372,77 @@ pub fn render_admin_section_page(
 </div>"#
                 .to_owned(),
         ),
-        _ => (
-            "Admin Overview",
-            format!(
-                r#"<div class="stat-grid">
-  <div class="stat-card"><div class="stat-label">Users</div><div class="stat-value">{u_cnt}</div></div>
-  <div class="stat-card"><div class="stat-label">Mailboxes</div><div class="stat-value">{m_cnt}</div></div>
-  <div class="stat-card"><div class="stat-label">Domains</div><div class="stat-value">1</div></div>
-  <div class="stat-card"><div class="stat-label">License</div><div class="stat-value" style="font-size:16px;color:var(--ok)">MIT Free</div></div>
+        _ => {
+            let overview = overview.cloned().unwrap_or_else(|| AdminOverviewData {
+                users: users.len(),
+                mailboxes: ctx.mailboxes.len(),
+                ..AdminOverviewData::default()
+            });
+            let domain_transports = overview
+                .domain_transports
+                .iter()
+                .map(|(domain, status)| format!(
+                    r#"<div class="settings-list-row"><strong>{}</strong><span class="status-pill">{}</span></div>"#,
+                    encode_text(domain),
+                    encode_text(status),
+                ))
+                .collect::<String>();
+            let migrations = overview
+                .pending_migrations
+                .iter()
+                .map(|(version, name)| format!(
+                    r#"<div class="settings-list-row"><strong>{}</strong><span>{}</span></div>"#,
+                    encode_text(version),
+                    encode_text(name),
+                ))
+                .collect::<String>();
+            let recent_audit = overview
+                .recent_audit
+                .iter()
+                .map(|(action, target, timestamp)| format!(
+                    r#"<div class="settings-list-row"><span><strong>{}</strong><small>{}</small></span><time>{}</time></div>"#,
+                    encode_text(action),
+                    encode_text(target),
+                    timestamp,
+                ))
+                .collect::<String>();
+            (
+                "Admin Overview",
+                format!(
+                    r#"<div class="stat-grid">
+  <div class="stat-card"><div class="stat-label">Users</div><div class="stat-value">{}</div></div>
+  <div class="stat-card"><div class="stat-label">Mailboxes</div><div class="stat-value">{}</div></div>
+  <div class="stat-card"><div class="stat-label">Domains</div><div class="stat-value">{}</div></div>
+  <div class="stat-card"><div class="stat-label">Messages</div><div class="stat-value">{}</div></div>
+  <div class="stat-card"><div class="stat-label">Storage</div><div class="stat-value">{}</div><small>bytes · drive files</small></div>
 </div>
-<div class="card">
-  <h2>Users</h2>
-  <div class="drive-list" style="display:flex">{user_rows}</div>
-</div>"#,
-                u_cnt = users.len(),
-                m_cnt = ctx.mailboxes.len(),
-            ),
-        ),
+<section class="card settings-section"><header><h2>System health</h2></header><div class="settings-list">
+  <div class="settings-list-row"><strong>Database</strong><span class="status-pill ok">{}</span></div>
+  <div class="settings-list-row"><strong>Object storage</strong><span class="status-pill ok">{}</span></div>
+  <div class="settings-list-row"><strong>Queue</strong><span class="status-pill ok">{}</span></div>
+</div></section>
+<section class="card settings-section"><header><h2>Mail transport by domain</h2><p>Transport adapter availability for each configured domain.</p></header><div class="settings-list">{}</div></section>
+<section class="card settings-section"><header><h2>Pending migrations</h2><p>Database changes are applied only by the native administrator endpoint.</p><button class="pill-btn" type="button" id="admin-apply-migrations" {}>Apply pending migrations</button></header><div class="settings-list">{}</div><p id="admin-migration-status" role="status"></p></section>
+<section class="card settings-section"><header><h2>Recent audit events</h2><a href="/audit-logs">View audit log</a></header><div class="settings-list">{}</div></section>"#,
+                    overview.users,
+                    overview.mailboxes,
+                    overview.domains,
+                    overview.messages,
+                    overview.storage_bytes,
+                    encode_text(&overview.database),
+                    encode_text(&overview.storage_health),
+                    encode_text(&overview.queue_health),
+                    if domain_transports.is_empty() { "<p class=\"settings-empty\">No domains configured.</p>" } else { &domain_transports },
+                    if overview.pending_migrations.is_empty() || !overview.migration_apply_available {
+                        "disabled"
+                    } else {
+                        ""
+                    },
+                    if migrations.is_empty() { "<p class=\"settings-empty\">No pending migrations.</p>" } else { &migrations },
+                    if recent_audit.is_empty() { "<p class=\"settings-empty\">No audit events yet.</p>" } else { &recent_audit },
+                ),
+            )
+        }
     };
 
     let content = format!(

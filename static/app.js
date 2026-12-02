@@ -1126,6 +1126,104 @@
       };
       refreshBackups();
     }
+    const activityList = document.getElementById("admin-activity-list");
+    if (activityList) {
+      let page = 1;
+      let filters = {};
+      const loadActivity = async () => {
+        const params = new URLSearchParams({ ...filters, page: String(page), limit: "50" });
+        const response = await fetch("/api/admin/activity?" + params.toString());
+        if (!response.ok) {
+          activityList.innerHTML = '<p class="settings-empty">Could not load activity.</p>';
+          return;
+        }
+        const data = await response.json();
+        activityList.innerHTML = (data.items || []).map((item) =>
+          '<div class="settings-list-row"><span><strong>' + esc(item.summary) + '</strong><small>' +
+          esc(item.kind) + ' · ' + esc(item.detail || "") + (item.actor ? ' · ' + esc(item.actor) : "") +
+          (item.ip ? ' · ' + esc(item.ip) : "") + '</small></span><time>' +
+          esc(new Date(item.timestamp * 1000).toLocaleString()) + '</time></div>'
+        ).join("") || '<p class="settings-empty">No activity matches these filters.</p>';
+        document.getElementById("admin-activity-page").textContent = "Page " + page;
+        document.getElementById("admin-activity-prev").disabled = page <= 1;
+        document.getElementById("admin-activity-next").disabled = !data.has_more;
+      };
+      const filter = document.getElementById("admin-activity-filter");
+      if (filter) filter.onsubmit = (event) => {
+        event.preventDefault();
+        filters = Object.fromEntries(new FormData(filter));
+        page = 1;
+        loadActivity();
+      };
+      document.getElementById("admin-activity-prev").onclick = () => { page = Math.max(1, page - 1); loadActivity(); };
+      document.getElementById("admin-activity-next").onclick = () => { page += 1; loadActivity(); };
+      loadActivity();
+    }
+    const auditList = document.getElementById("admin-audit-list");
+    if (auditList) {
+      let page = 1;
+      let filters = {};
+      const loadAudit = async () => {
+        const params = new URLSearchParams({ ...filters, page: String(page), limit: "50" });
+        const response = await fetch("/api/admin/audit-logs?" + params.toString());
+        if (!response.ok) {
+          auditList.innerHTML = '<p class="settings-empty">Could not load audit events.</p>';
+          return;
+        }
+        const data = await response.json();
+        auditList.innerHTML = (data.items || []).map((item) =>
+          '<div class="settings-list-row"><span><strong>' + esc(item.action) + '</strong><small>' +
+          esc(item.actor || "System") + ' · IP ' + esc(item.ip || "—") + ' · ' +
+          esc(item.target_type || "—") + ': ' + esc(item.target_id || "—") + '</small></span><time>' +
+          esc(new Date(item.created_at * 1000).toLocaleString()) + '</time></div>'
+        ).join("") || '<p class="settings-empty">No audit events match these filters.</p>';
+        document.getElementById("admin-audit-page").textContent = "Page " + page;
+        document.getElementById("admin-audit-prev").disabled = page <= 1;
+        document.getElementById("admin-audit-next").disabled = !data.has_more;
+      };
+      const filter = document.getElementById("admin-audit-filter");
+      if (filter) filter.onsubmit = (event) => {
+        event.preventDefault();
+        filters = Object.fromEntries(new FormData(filter));
+        page = 1;
+        loadAudit();
+      };
+      document.getElementById("admin-audit-prev").onclick = () => { page = Math.max(1, page - 1); loadAudit(); };
+      document.getElementById("admin-audit-next").onclick = () => { page += 1; loadAudit(); };
+      loadAudit();
+    }
+    const aiUsageList = document.getElementById("admin-ai-usage-list");
+    if (aiUsageList) {
+      fetch("/api/admin/ai-usage").then((response) => response.ok ? response.json() : null).then((data) => {
+        if (!data) {
+          aiUsageList.innerHTML = '<p class="settings-empty">Could not load AI usage.</p>';
+          return;
+        }
+        const total = data.totals || {};
+        document.getElementById("admin-ai-usage-total").innerHTML =
+          '<div class="stat-card"><div class="stat-label">Requests</div><div class="stat-value">' + esc(total.requests || 0) +
+          '</div></div><div class="stat-card"><div class="stat-label">Tokens</div><div class="stat-value">' +
+          esc((total.input_tokens || 0) + (total.output_tokens || 0)) + '</div></div><div class="stat-card"><div class="stat-label">Cost</div><div class="stat-value">$' +
+          ((Number(total.cost_micros || 0) / 1000000).toFixed(4)) + '</div></div>';
+        aiUsageList.innerHTML = (data.groups || []).map((group) =>
+          '<div class="settings-list-row"><span><strong>' + esc(group.user || "Unknown user") + ' · ' + esc(group.model) +
+          '</strong><small>' + esc(group.requests) + ' requests · ' + esc(group.input_tokens) + ' input / ' +
+          esc(group.output_tokens) + ' output tokens</small></span><strong>$' +
+          (Number(group.cost_micros || 0) / 1000000).toFixed(4) + '</strong></div>'
+        ).join("") || '<p class="settings-empty">No AI usage recorded yet.</p>';
+      }).catch(() => { aiUsageList.innerHTML = '<p class="settings-empty">Could not load AI usage.</p>'; });
+    }
+    const applyMigrations = document.getElementById("admin-apply-migrations");
+    if (applyMigrations && !applyMigrations.disabled) applyMigrations.onclick = async () => {
+      applyMigrations.disabled = true;
+      const response = await fetch("/api/admin/migrations/apply", { method: "POST" });
+      const result = await response.json().catch(() => ({}));
+      document.getElementById("admin-migration-status").textContent = response.ok
+        ? result.applied + " migration(s) applied."
+        : (result.error || "Could not apply migrations.");
+      if (response.ok) window.location.reload();
+      else applyMigrations.disabled = false;
+    };
     const createUserForm = document.getElementById("admin-create-user-form");
     if (createUserForm) {
       createUserForm.onsubmit = async (e) => {

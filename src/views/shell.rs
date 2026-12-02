@@ -341,6 +341,8 @@ pub(super) fn render_shell_page(
                     ("api-keys", "/api-keys", "API Keys", ICO_KB),
                     ("backups", "/backups", "Backups", ICO_ARCHIVE),
                     ("activity", "/activity", "Activity", ICO_LIST),
+                    ("audit-logs", "/audit-logs", "Audit Logs", ICO_SHIELD),
+                    ("ai-usage", "/ai-usage", "AI Usage", ICO_SPARKLE),
                     ("licenses", "/licenses", "Licenses", ICO_CHECKLIST),
                 ],
             ),

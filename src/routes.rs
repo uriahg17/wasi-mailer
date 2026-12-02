@@ -841,6 +841,69 @@ async fn publish_webhook_event(state: &AppState, event: &str, payload: serde_jso
     }
 }
 
+fn parse_date_bound(value: Option<&str>, end_of_day: bool) -> Option<i64> {
+    let mut parts = value?.split('-');
+    let year = parts.next()?.parse::<i64>().ok()?;
+    let month = parts.next()?.parse::<i64>().ok()?;
+    let day = parts.next()?.parse::<i64>().ok()?;
+    if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let adjusted_year = year - if month <= 2 { 1 } else { 0 };
+    let era = if adjusted_year >= 0 {
+        adjusted_year
+    } else {
+        adjusted_year - 399
+    } / 400;
+    let year_of_era = adjusted_year - era * 400;
+    let adjusted_month = month + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * adjusted_month + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let unix_days = era * 146_097 + day_of_era - 719_468;
+    Some(unix_days * 86_400 + if end_of_day { 86_399 } else { 0 })
+}
+
+fn date_range_clause(
+    column: &str,
+    from: Option<i64>,
+    to: Option<i64>,
+) -> (String, Vec<gol::db::SqlValue>) {
+    let mut clauses = Vec::new();
+    let mut values = Vec::new();
+    if let Some(from) = from {
+        clauses.push(format!("{column} >= ?"));
+        values.push(gol::db::SqlValue::from(from));
+    }
+    if let Some(to) = to {
+        clauses.push(format!("{column} <= ?"));
+        values.push(gol::db::SqlValue::from(to));
+    }
+    if clauses.is_empty() {
+        clauses.push("1 = 1".to_owned());
+    }
+    (clauses.join(" AND "), values)
+}
+
+async fn scalar_count(db: &dyn Database, sql: &str) -> Result<usize> {
+    let row = db.query_one(sql, &[]).await?;
+    let value = row.map_or(Ok(0), |row| row.i64("count"))?;
+    Ok(usize::try_from(value).unwrap_or(0))
+}
+
+async fn pending_migrations(db: &dyn Database) -> Result<Vec<(String, String)>> {
+    let applied = db
+        .query("SELECT version FROM gol_migrations", &[])
+        .await?
+        .iter()
+        .filter_map(|row| row.text("version").ok())
+        .collect::<BTreeSet<_>>();
+    Ok(crate::schema::MIGRATIONS
+        .iter()
+        .filter(|migration| !applied.contains(migration.version))
+        .map(|migration| (migration.version.to_owned(), migration.name.to_owned()))
+        .collect())
+}
+
 async fn apply_message_action(
     state: &AppState,
     scope: &crate::access::MailboxScope,
@@ -8640,6 +8703,293 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         })?;
     }
 
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/activity", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Default, Deserialize)]
+            struct ActivityQuery {
+                kind: Option<String>,
+                from: Option<String>,
+                to: Option<String>,
+                page: Option<usize>,
+                limit: Option<usize>,
+            }
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            let query = req.query::<ActivityQuery>().unwrap_or_default();
+            let from = parse_date_bound(query.from.as_deref(), false);
+            let to = parse_date_bound(query.to.as_deref(), true);
+            let page = query.page.unwrap_or(1).max(1);
+            let limit = query.limit.unwrap_or(50).clamp(1, 100);
+            let offset = page.saturating_sub(1).saturating_mul(limit);
+            let include = |kind: &str| {
+                query
+                    .kind
+                    .as_deref()
+                    .is_none_or(|selected| selected.is_empty() || selected == kind)
+            };
+            let mut items = Vec::new();
+            if include("audit") {
+                let (range, params) = date_range_clause("l.created_at", from, to);
+                let sql = format!(
+                    "SELECT l.action, l.target_type, l.target_id, l.ip, l.created_at, u.email AS actor
+                     FROM audit_logs l LEFT JOIN users u ON u.id = l.actor_user_id
+                     WHERE {range} ORDER BY l.created_at DESC LIMIT 500"
+                );
+                let rows = match s.db.query(&sql, &params).await {
+                    Ok(rows) => rows,
+                    Err(error) => return error.into_response(),
+                };
+                items.extend(rows.into_iter().map(|row| {
+                    let action = row.text("action").unwrap_or_default();
+                    let target_type = row.opt_text("target_type").ok().flatten();
+                    let target_id = row.opt_text("target_id").ok().flatten();
+                    serde_json::json!({
+                        "timestamp": row.i64("created_at").unwrap_or(0),
+                        "kind": "audit",
+                        "summary": action,
+                        "detail": match (target_type, target_id) {
+                            (Some(kind), Some(id)) => format!("{kind}: {id}"),
+                            _ => "Security and administration event".to_owned(),
+                        },
+                        "actor": row.opt_text("actor").ok().flatten(),
+                        "ip": row.opt_text("ip").ok().flatten(),
+                    })
+                }));
+            }
+            if include("inbound") {
+                let (range, params) = date_range_clause("created_at", from, to);
+                let sql = format!(
+                    "SELECT idempotency_key, status, attempts, last_error, created_at
+                     FROM inbound_events WHERE {range} ORDER BY created_at DESC LIMIT 500"
+                );
+                let rows = match s.db.query(&sql, &params).await {
+                    Ok(rows) => rows,
+                    Err(error) => return error.into_response(),
+                };
+                items.extend(rows.into_iter().map(|row| serde_json::json!({
+                    "timestamp": row.i64("created_at").unwrap_or(0),
+                    "kind": "inbound",
+                    "summary": format!("Inbound {}", row.text("idempotency_key").unwrap_or_default()),
+                    "detail": row.opt_text("last_error").ok().flatten().unwrap_or_else(|| row.text("status").unwrap_or_default()),
+                    "actor": serde_json::Value::Null,
+                    "ip": serde_json::Value::Null,
+                })));
+            }
+            if include("webhook") {
+                let (range, params) = date_range_clause("created_at", from, to);
+                let sql = format!(
+                    "SELECT event_type, status, attempts, response_code, created_at
+                     FROM webhook_deliveries WHERE {range} ORDER BY created_at DESC LIMIT 500"
+                );
+                let rows = match s.db.query(&sql, &params).await {
+                    Ok(rows) => rows,
+                    Err(error) => return error.into_response(),
+                };
+                items.extend(rows.into_iter().map(|row| serde_json::json!({
+                    "timestamp": row.i64("created_at").unwrap_or(0),
+                    "kind": "webhook",
+                    "summary": row.text("event_type").unwrap_or_default(),
+                    "detail": format!("{} · attempt {}", row.text("status").unwrap_or_default(), row.i64("attempts").unwrap_or(0)),
+                    "actor": serde_json::Value::Null,
+                    "ip": serde_json::Value::Null,
+                })));
+            }
+            if include("send") {
+                let (range, params) = date_range_clause("m.received_at", from, to);
+                let sql = format!(
+                    "SELECT m.id, m.subject, m.sender_address, m.mailbox_id, m.received_at AS created_at
+                     FROM messages m JOIN folders f ON f.id = m.folder_id
+                     WHERE f.slug = 'sent' AND {range} ORDER BY m.received_at DESC LIMIT 500"
+                );
+                let rows = match s.db.query(&sql, &params).await {
+                    Ok(rows) => rows,
+                    Err(error) => return error.into_response(),
+                };
+                items.extend(rows.into_iter().map(|row| serde_json::json!({
+                    "timestamp": row.i64("created_at").unwrap_or(0),
+                    "kind": "send",
+                    "summary": format!("Sent: {}", row.text("subject").unwrap_or_default()),
+                    "detail": format!("{} · {}", row.text("sender_address").unwrap_or_default(), row.text("mailbox_id").unwrap_or_default()),
+                    "actor": serde_json::Value::Null,
+                    "ip": serde_json::Value::Null,
+                })));
+            }
+            items.sort_by_key(|item| std::cmp::Reverse(item["timestamp"].as_i64().unwrap_or(0)));
+            let has_more = items.len() > offset.saturating_add(limit);
+            let items = items.into_iter().skip(offset).take(limit).collect::<Vec<_>>();
+            Json(serde_json::json!({ "items": items, "page": page, "limit": limit, "has_more": has_more })).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/audit-logs", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Default, Deserialize)]
+            struct AuditQuery {
+                action: Option<String>,
+                from: Option<String>,
+                to: Option<String>,
+                page: Option<usize>,
+                limit: Option<usize>,
+            }
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            let query = req.query::<AuditQuery>().unwrap_or_default();
+            let action = query.action.map(|value| format!("%{value}%"));
+            let from = parse_date_bound(query.from.as_deref(), false);
+            let to = parse_date_bound(query.to.as_deref(), true);
+            let page = query.page.unwrap_or(1).max(1);
+            let limit = query.limit.unwrap_or(50).clamp(1, 100);
+            let offset = page.saturating_sub(1).saturating_mul(limit);
+            let (range, mut params) = date_range_clause("l.created_at", from, to);
+            let mut clauses = vec![range];
+            if let Some(action) = action.as_deref() {
+                clauses.push("l.action LIKE ?".to_owned());
+                params.push(gol::db::SqlValue::from(action));
+            }
+            let sql = format!(
+                "SELECT l.id, l.actor_user_id, u.email AS actor, l.action, l.target_type, l.target_id, l.ip, l.created_at
+                 FROM audit_logs l LEFT JOIN users u ON u.id = l.actor_user_id
+                 WHERE {} ORDER BY l.created_at DESC LIMIT ? OFFSET ?",
+                clauses.join(" AND ")
+            );
+            params.push(gol::db::SqlValue::from(
+                i64::try_from(limit.saturating_add(1)).unwrap_or(101),
+            ));
+            params.push(gol::db::SqlValue::from(
+                i64::try_from(offset).unwrap_or(i64::MAX),
+            ));
+            let rows = match s.db.query(&sql, &params).await {
+                Ok(rows) => rows,
+                Err(error) => return error.into_response(),
+            };
+            let has_more = rows.len() > limit;
+            let items = rows.into_iter().take(limit).map(|row| serde_json::json!({
+                "id": row.text("id").unwrap_or_default(),
+                "actor": row.opt_text("actor").ok().flatten(),
+                "action": row.text("action").unwrap_or_default(),
+                "target_type": row.opt_text("target_type").ok().flatten(),
+                "target_id": row.opt_text("target_id").ok().flatten(),
+                "ip": row.opt_text("ip").ok().flatten(),
+                "created_at": row.i64("created_at").unwrap_or(0),
+            })).collect::<Vec<_>>();
+            Json(serde_json::json!({ "items": items, "page": page, "has_more": has_more })).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/ai-usage", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            let totals = match s.db.query_one(
+                "SELECT COUNT(*) AS requests, COALESCE(SUM(input_tokens), 0) AS input_tokens,
+                        COALESCE(SUM(output_tokens), 0) AS output_tokens, COALESCE(SUM(cost_micros), 0) AS cost_micros
+                 FROM ai_usage",
+                &[],
+            ).await {
+                Ok(Some(row)) => serde_json::json!({
+                    "requests": row.i64("requests").unwrap_or(0),
+                    "input_tokens": row.i64("input_tokens").unwrap_or(0),
+                    "output_tokens": row.i64("output_tokens").unwrap_or(0),
+                    "cost_micros": row.i64("cost_micros").unwrap_or(0),
+                }),
+                Ok(None) => serde_json::json!({ "requests": 0, "input_tokens": 0, "output_tokens": 0, "cost_micros": 0 }),
+                Err(error) => return error.into_response(),
+            };
+            let groups = match s.db.query(
+                "SELECT u.email AS user, a.model, COUNT(*) AS requests,
+                        COALESCE(SUM(a.input_tokens), 0) AS input_tokens,
+                        COALESCE(SUM(a.output_tokens), 0) AS output_tokens,
+                        COALESCE(SUM(a.cost_micros), 0) AS cost_micros
+                 FROM ai_usage a LEFT JOIN users u ON u.id = a.user_id
+                 GROUP BY a.user_id, u.email, a.model ORDER BY requests DESC LIMIT 200",
+                &[],
+            ).await {
+                Ok(rows) => rows.into_iter().map(|row| serde_json::json!({
+                    "user": row.opt_text("user").ok().flatten(),
+                    "model": row.text("model").unwrap_or_default(),
+                    "requests": row.i64("requests").unwrap_or(0),
+                    "input_tokens": row.i64("input_tokens").unwrap_or(0),
+                    "output_tokens": row.i64("output_tokens").unwrap_or(0),
+                    "cost_micros": row.i64("cost_micros").unwrap_or(0),
+                })).collect::<Vec<_>>(),
+                Err(error) => return error.into_response(),
+            };
+            Json(serde_json::json!({ "totals": totals, "groups": groups })).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/migrations/pending", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            match pending_migrations(s.db.as_ref()).await {
+                Ok(pending) => {
+                    let count = pending.len();
+                    Json(serde_json::json!({ "pending": pending, "count": count })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    #[cfg(all(not(target_arch = "wasm32"), feature = "serve"))]
+    let mut router = {
+        let s = Arc::clone(&state);
+        router.post("/api/admin/migrations/apply", move |req| {
+            let s = Arc::clone(&s);
+            async move {
+                let actor = match authenticate_admin(&s, &req).await {
+                    Ok(actor) => actor,
+                    Err(error) => return error.into_response(),
+                };
+                match gol::db::run_migrations(s.db.as_ref(), crate::schema::MIGRATIONS).await {
+                    Ok(applied) => {
+                        audit_request(
+                            &s,
+                            &req,
+                            Some(&actor.id),
+                            "admin.migrations.apply",
+                            None,
+                            serde_json::json!({ "applied": applied }),
+                        )
+                        .await;
+                        Json(serde_json::json!({ "applied": applied })).into_response()
+                    }
+                    Err(error) => error.into_response(),
+                }
+            }
+        })?
+    };
+    #[cfg(not(all(not(target_arch = "wasm32"), feature = "serve")))]
+    let mut router = {
+        let s = Arc::clone(&state);
+        router.post("/api/admin/migrations/apply", move |req| {
+            let s = Arc::clone(&s);
+            async move {
+                if let Err(error) = authenticate_admin(&s, &req).await {
+                    return error.into_response();
+                }
+                Response::builder()
+                    .status(StatusCode::NOT_IMPLEMENTED)
+                    .body(Bytes::from_static(
+                        b"{\"error\":\"migration apply is native-only\"}",
+                    ))
+                    .unwrap_or_else(|_| Response::new(Bytes::new()))
+            }
+        })?
+    };
+
     // GET /admin and all Mailflare-style Admin & Workspace sub-pages
     for &(route_path, section_slug) in &[
         ("/admin", "admin"),
@@ -8652,6 +9002,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         ("/backups", "backups"),
         ("/branding", "branding"),
         ("/activity", "activity"),
+        ("/audit-logs", "audit-logs"),
+        ("/ai-usage", "ai-usage"),
         ("/general", "general"),
         ("/api-keys", "api-keys"),
         ("/agent", "agent"),
@@ -8693,6 +9045,129 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 } else {
                     None
                 };
+                let overview = if section_slug == "admin" {
+                    let users_count = match scalar_count(
+                        s.db.as_ref(),
+                        "SELECT COUNT(*) AS count FROM users",
+                    )
+                    .await
+                    {
+                        Ok(value) => value,
+                        Err(error) => return error.into_response(),
+                    };
+                    let mailbox_count = match scalar_count(
+                        s.db.as_ref(),
+                        "SELECT COUNT(*) AS count FROM mailboxes",
+                    )
+                    .await
+                    {
+                        Ok(value) => value,
+                        Err(error) => return error.into_response(),
+                    };
+                    let domain_count = match scalar_count(
+                        s.db.as_ref(),
+                        "SELECT COUNT(*) AS count FROM domains",
+                    )
+                    .await
+                    {
+                        Ok(value) => value,
+                        Err(error) => return error.into_response(),
+                    };
+                    let message_count = match scalar_count(
+                        s.db.as_ref(),
+                        "SELECT COUNT(*) AS count FROM messages",
+                    )
+                    .await
+                    {
+                        Ok(value) => value,
+                        Err(error) => return error.into_response(),
+                    };
+                    let drive_bytes = match s
+                        .db
+                        .query_one(
+                            "SELECT COALESCE(SUM(size_bytes), 0) AS bytes FROM drive_files",
+                            &[],
+                        )
+                        .await
+                    {
+                        Ok(row) => row.and_then(|row| row.i64("bytes").ok()).unwrap_or(0),
+                        Err(error) => return error.into_response(),
+                    };
+                    let attachment_bytes = match s
+                        .db
+                        .query_one(
+                            "SELECT COALESCE(SUM(size_bytes), 0) AS bytes FROM attachments",
+                            &[],
+                        )
+                        .await
+                    {
+                        Ok(row) => row.and_then(|row| row.i64("bytes").ok()).unwrap_or(0),
+                        Err(error) => return error.into_response(),
+                    };
+                    let domain_rows = match s.db.query("SELECT name FROM domains ORDER BY name", &[]).await {
+                        Ok(rows) => rows,
+                        Err(error) => return error.into_response(),
+                    };
+                    let recent_audit_rows = match s.db.query(
+                        "SELECT action, target_type, target_id, created_at FROM audit_logs ORDER BY created_at DESC LIMIT 5",
+                        &[],
+                    ).await {
+                        Ok(rows) => rows,
+                        Err(error) => return error.into_response(),
+                    };
+                    let pending = match pending_migrations(s.db.as_ref()).await {
+                        Ok(pending) => pending,
+                        Err(error) => return error.into_response(),
+                    };
+                    let storage_health = if s.store.list("backups", 1).await.is_ok() {
+                        "Connected"
+                    } else {
+                        "Unavailable"
+                    };
+                    Some(crate::views::admin::AdminOverviewData {
+                        users: users_count,
+                        mailboxes: mailbox_count,
+                        domains: domain_count,
+                        messages: message_count,
+                        storage_bytes: drive_bytes.saturating_add(attachment_bytes),
+                        database: format!("{:?}", s.db.dialect()),
+                        storage_health: storage_health.to_owned(),
+                        queue_health: "Configured".to_owned(),
+                        migration_apply_available: cfg!(all(
+                            not(target_arch = "wasm32"),
+                            feature = "serve"
+                        )),
+                        domain_transports: domain_rows
+                            .into_iter()
+                            .map(|row| {
+                                (
+                                    row.text("name").unwrap_or_default(),
+                                    "Shared application transport".to_owned(),
+                                )
+                            })
+                            .collect(),
+                        pending_migrations: pending,
+                        recent_audit: recent_audit_rows
+                            .into_iter()
+                            .map(|row| {
+                                let target = match (
+                                    row.opt_text("target_type").ok().flatten(),
+                                    row.opt_text("target_id").ok().flatten(),
+                                ) {
+                                    (Some(kind), Some(id)) => format!("{kind}: {id}"),
+                                    _ => "—".to_owned(),
+                                };
+                                (
+                                    row.text("action").unwrap_or_default(),
+                                    target,
+                                    row.i64("created_at").unwrap_or(0),
+                                )
+                            })
+                            .collect(),
+                    })
+                } else {
+                    None
+                };
                 let ctx = ShellContext {
                     user: &user,
                     mailboxes: &mailboxes,
@@ -8711,6 +9186,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     &users,
                     branding.as_ref(),
                     general.as_ref(),
+                    overview.as_ref(),
                 ))
                 .into_response()
             }

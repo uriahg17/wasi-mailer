@@ -584,6 +584,123 @@ async fn backup_settings_lifecycle_dry_run_restore_and_schedule() {
     clippy::expect_used,
     reason = "test fixture failures need contextual diagnostics"
 )]
+async fn activity_audit_ai_usage_overview_and_migrations_are_admin_only() {
+    let (app, db, _) = setup().await;
+    let admin = login(&app, DEMO_ALICE_EMAIL).await;
+    let member = login(&app, DEMO_BOB_EMAIL).await;
+    for path in [
+        "/api/admin/activity",
+        "/api/admin/audit-logs",
+        "/api/admin/ai-usage",
+        "/api/admin/migrations/pending",
+    ] {
+        assert_eq!(
+            app.get(path, &[("cookie", &member)]).await.status(),
+            StatusCode::FORBIDDEN,
+            "{path} should be admin-only"
+        );
+    }
+    assert_eq!(
+        app.request(
+            Method::POST,
+            "/api/admin/migrations/apply",
+            &[("cookie", &member), ("origin", "http://localhost:8787")],
+            Bytes::new(),
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let settings = app
+        .put_json(
+            "/api/admin/general",
+            &serde_json::json!({
+                "workspace_name":"Activity test",
+                "app_url":"http://localhost:8787",
+                "signup_mode":"invite",
+                "trash_retention_days":30,
+                "max_message_size_mb":25,
+                "blocked_attachment_extensions":[],
+                "default_timezone":"UTC"
+            }),
+            &[
+                ("cookie", &admin),
+                ("origin", "http://localhost:8787"),
+                ("cf-connecting-ip", "192.0.2.44"),
+            ],
+        )
+        .await;
+    assert_eq!(settings.status(), StatusCode::OK);
+    let activity = app
+        .get(
+            "/api/admin/activity?kind=audit&from=2025-01-01&to=2025-12-31",
+            &[("cookie", &admin)],
+        )
+        .await;
+    assert_eq!(activity.status(), StatusCode::OK);
+    let activity: serde_json::Value =
+        serde_json::from_slice(activity.body()).expect("activity response");
+    assert!(
+        activity["items"]
+            .as_array()
+            .expect("activity items")
+            .iter()
+            .any(|item| item["summary"] == "admin.general.update")
+    );
+    let audit = app
+        .get(
+            "/api/admin/audit-logs?action=admin.general.update&from=2025-01-01",
+            &[("cookie", &admin)],
+        )
+        .await;
+    assert_eq!(audit.status(), StatusCode::OK);
+    let audit: serde_json::Value =
+        serde_json::from_slice(audit.body()).expect("audit log response");
+    assert_eq!(audit["items"][0]["actor"], DEMO_ALICE_EMAIL);
+    assert_eq!(audit["items"][0]["ip"], "192.0.2.44");
+    let usage = app.get("/api/admin/ai-usage", &[("cookie", &admin)]).await;
+    let usage: serde_json::Value = serde_json::from_slice(usage.body()).expect("AI usage response");
+    assert_eq!(usage["totals"]["requests"], 0);
+    assert_eq!(usage["groups"].as_array().map(Vec::len), Some(0));
+    let overview = app.get("/admin", &[("cookie", &admin)]).await;
+    let overview = String::from_utf8_lossy(overview.body());
+    assert!(overview.contains("System health"));
+    assert!(overview.contains("Mail transport by domain"));
+    assert!(overview.contains("Pending migrations"));
+    let pending = app
+        .get("/api/admin/migrations/pending", &[("cookie", &admin)])
+        .await;
+    let pending: serde_json::Value =
+        serde_json::from_slice(pending.body()).expect("pending migration response");
+    assert_eq!(pending["count"], 0);
+    let apply = app
+        .request(
+            Method::POST,
+            "/api/admin/migrations/apply",
+            &[("cookie", &admin), ("origin", "http://localhost:8787")],
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(apply.status(), StatusCode::OK);
+    let migration_audit = db
+        .query_one(
+            "SELECT action FROM audit_logs WHERE action = 'admin.migrations.apply'",
+            &[],
+        )
+        .await
+        .expect("migration audit query")
+        .expect("migration audit event");
+    assert_eq!(
+        migration_audit.text("action").expect("migration action"),
+        "admin.migrations.apply"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "test fixture failures need contextual diagnostics"
+)]
 async fn account_admin_lifecycle_is_scoped_audited_and_seeds_timezone() {
     let (app, db, _) = setup().await;
     let alice = login(&app, DEMO_ALICE_EMAIL).await;
