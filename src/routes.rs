@@ -251,6 +251,22 @@ struct AgentConfigInput {
 }
 
 #[derive(Debug, Deserialize)]
+struct AgentTestInput {
+    #[serde(default)]
+    provider: Option<crate::agent::Provider>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    account_id: Option<String>,
+    #[serde(default)]
+    temperature: Option<f32>,
+}
+
+#[derive(Debug, Deserialize)]
 struct MailboxAgentSettingsInput {
     mailbox_id: String,
     enabled: bool,
@@ -335,19 +351,24 @@ async fn record_agent_usage(
     Ok(())
 }
 
-async fn complete_agent_provider(
+async fn complete_agent_provider_detailed(
     state: &AppState,
     config: &crate::agent::ProviderConfig,
     messages: &[crate::agent::ChatMessage],
     tools: &[serde_json::Value],
-) -> Result<crate::agent::Completion> {
+) -> std::result::Result<crate::agent::Completion, crate::agent::ProviderFailure> {
     #[cfg(feature = "workers")]
     if config.provider == crate::agent::Provider::WorkersAi
         && let Some(ai) = state.workers_ai.as_ref()
     {
-        return crate::agent::complete_with_binding(ai, config, messages, tools).await;
+        return crate::agent::complete_with_binding(ai, config, messages, tools)
+            .await
+            .map_err(|error| crate::agent::ProviderFailure {
+                status: None,
+                message: format!("Workers AI error: {}", error.public_message()),
+            });
     }
-    crate::agent::complete(state.provider_http.as_ref(), config, messages, tools).await
+    crate::agent::complete_detailed(state.provider_http.as_ref(), config, messages, tools).await
 }
 
 fn agent_provider_config(
@@ -360,14 +381,7 @@ fn agent_provider_config(
         crate::secret_box::decrypt(secret_key, &stored.api_key_encrypted)?
     };
     let model = if stored.model.trim().is_empty() {
-        match &stored.provider {
-            crate::agent::Provider::OpenAi => "gpt-4o-mini",
-            crate::agent::Provider::Anthropic => "claude-3-5-haiku-latest",
-            crate::agent::Provider::WorkersAi => "@cf/meta/llama-3.1-8b-instruct",
-            crate::agent::Provider::OpenAiCompatible => "default",
-            crate::agent::Provider::Local => "local-deterministic",
-        }
-        .to_owned()
+        stored.provider.default_model().to_owned()
     } else {
         stored.model.trim().to_owned()
     };
@@ -381,6 +395,164 @@ fn agent_provider_config(
         max_tokens: stored.max_tokens,
         monthly_token_budget: stored.monthly_token_budget,
     })
+}
+
+async fn run_agent_connection_test(state: &AppState, req: Request) -> Response {
+    let actor = match authenticate_admin(state, &req).await {
+        Ok(actor) => actor,
+        Err(error) => return error.into_response(),
+    };
+    let input: AgentTestInput = match req.json() {
+        Ok(input) => input,
+        Err(error) => return error.into_response(),
+    };
+    if input.model.as_ref().is_some_and(|model| model.len() > 255)
+        || input.api_key.as_ref().is_some_and(|key| key.len() > 16_384)
+        || input.account_id.as_ref().is_some_and(|id| id.len() > 100)
+        || input.base_url.as_ref().is_some_and(|url| url.len() > 500)
+        || input.temperature.is_some_and(|temperature| {
+            !temperature.is_finite() || !(0.0..=2.0).contains(&temperature)
+        })
+    {
+        return GolError::BadRequest("invalid AI agent test configuration".to_owned())
+            .into_response();
+    }
+    let stored = match load_stored_agent_config(state.db.as_ref()).await {
+        Ok(config) => config,
+        Err(error) => return error.into_response(),
+    };
+    let mut config = match agent_provider_config(&stored, &state.secret_key) {
+        Ok(config) => config,
+        Err(error) => return error.into_response(),
+    };
+    if let Some(provider) = input.provider {
+        config.provider = provider;
+    }
+    if let Some(model) = input.model {
+        config.model = model.trim().to_owned();
+    }
+    if let Some(key) = input.api_key
+        && !key.trim().is_empty()
+    {
+        config.api_key = key.trim().to_owned();
+    }
+    if let Some(base_url) = input.base_url {
+        config.base_url = base_url.trim().trim_end_matches('/').to_owned();
+    }
+    if let Some(account_id) = input.account_id {
+        config.account_id = account_id.trim().to_owned();
+    }
+    if let Some(temperature) = input.temperature {
+        config.temperature = temperature;
+    }
+    if config.model.trim().is_empty() {
+        config.model = config.provider.default_model().to_owned();
+    }
+    config.max_tokens = 16;
+    if let Err(error) = crate::agent::validate_base_url(&config.provider, &config.base_url) {
+        return error.into_response();
+    }
+    let provider = serde_json::to_value(&config.provider)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .unwrap_or_else(|| "unknown".to_owned());
+    let messages = [
+        crate::agent::ChatMessage {
+            role: "system".to_owned(),
+            content: "You are a connectivity check.".to_owned(),
+            tool_calls: None,
+            tool_call_id: None,
+        },
+        crate::agent::ChatMessage {
+            role: "user".to_owned(),
+            content: "Reply with the single word OK.".to_owned(),
+            tool_calls: None,
+            tool_call_id: None,
+        },
+    ];
+    let started = Instant::now();
+    let result = complete_agent_provider_detailed(state, &config, &messages, &[]).await;
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    match result {
+        Ok(completion) => {
+            let input_tokens = if completion.input_tokens == 0 {
+                u64::try_from(
+                    messages
+                        .iter()
+                        .map(|message| message.content.len())
+                        .sum::<usize>()
+                        .div_ceil(4),
+                )
+                .unwrap_or(0)
+            } else {
+                completion.input_tokens
+            };
+            let output_tokens = if completion.output_tokens == 0 {
+                u64::try_from(completion.text.len().div_ceil(4)).unwrap_or(0)
+            } else {
+                completion.output_tokens
+            };
+            if let Err(error) = record_agent_usage(
+                state.db.as_ref(),
+                &actor.id,
+                &config.model,
+                "connection-test",
+                input_tokens,
+                output_tokens,
+                state.clock.now_unix(),
+            )
+            .await
+            {
+                return error.into_response();
+            }
+            audit_request(
+                state,
+                &req,
+                Some(&actor.id),
+                "admin.ai.connection_test",
+                Some(("ai_provider", provider.as_str())),
+                serde_json::json!({
+                    "provider":provider,
+                    "model":config.model,
+                    "ok":true,
+                    "latency_ms":latency_ms,
+                }),
+            )
+            .await;
+            Json(serde_json::json!({
+                "ok": true,
+                "provider": provider,
+                "model": config.model,
+                "latency_ms": latency_ms,
+                "reply": completion.text,
+            }))
+            .into_response()
+        }
+        Err(failure) => {
+            let status = failure.status.unwrap_or(StatusCode::BAD_GATEWAY.as_u16());
+            audit_request(
+                state,
+                &req,
+                Some(&actor.id),
+                "admin.ai.connection_test",
+                Some(("ai_provider", provider.as_str())),
+                serde_json::json!({
+                    "provider":provider,
+                    "model":config.model,
+                    "ok":false,
+                    "status":status,
+                    "latency_ms":latency_ms,
+                }),
+            )
+            .await;
+            Json(serde_json::json!({
+                "ok": false,
+                "status": status,
+                "error": failure.message,
+            }))
+            .into_response()
+        }
+    }
 }
 
 pub(crate) async fn load_agent_provider_config(
@@ -11387,14 +11559,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 return GolError::BadRequest("invalid AI agent configuration".to_owned())
                     .into_response();
             }
-            if input.provider == crate::agent::Provider::OpenAiCompatible
-                && !input.base_url.trim().starts_with("https://")
-                && !input.base_url.trim().starts_with("http://localhost")
+            if let Err(error) =
+                crate::agent::validate_base_url(&input.provider, &input.base_url)
             {
-                return GolError::BadRequest(
-                    "OpenAI-compatible base URL must use HTTPS".to_owned(),
-                )
-                .into_response();
+                return error.into_response();
             }
             let mut stored = match load_stored_agent_config(s.db.as_ref()).await {
                 Ok(config) => config,
@@ -11437,68 +11605,15 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     })?;
 
     let s = Arc::clone(&state);
+    let router = router.post("/api/admin/ai/test", move |req| {
+        let s = Arc::clone(&s);
+        async move { run_agent_connection_test(&s, req).await }
+    })?;
+
+    let s = Arc::clone(&state);
     let router = router.post("/api/admin/agent/test", move |req| {
         let s = Arc::clone(&s);
-        async move {
-            let actor = match authenticate_admin(&s, &req).await {
-                Ok(actor) => actor,
-                Err(error) => return error.into_response(),
-            };
-            let stored = match load_stored_agent_config(s.db.as_ref()).await {
-                Ok(config) => config,
-                Err(error) => return error.into_response(),
-            };
-            let config = match agent_provider_config(&stored, &s.secret_key) {
-                Ok(config) => config,
-                Err(error) => return error.into_response(),
-            };
-            let result = complete_agent_provider(
-                &s,
-                &config,
-                &[crate::agent::ChatMessage {
-                    role: "user".to_owned(),
-                    content: "Reply with the word connected.".to_owned(),
-                    tool_calls: None,
-                    tool_call_id: None,
-                }],
-                &[],
-            )
-            .await;
-            match result {
-                Ok(completion) => {
-                    let input_tokens = if completion.input_tokens == 0 {
-                        6
-                    } else {
-                        completion.input_tokens
-                    };
-                    let output_tokens = if completion.output_tokens == 0 {
-                        u64::try_from(completion.text.len().div_ceil(4)).unwrap_or(0)
-                    } else {
-                        completion.output_tokens
-                    };
-                    if let Err(error) = record_agent_usage(
-                        s.db.as_ref(),
-                        &actor.id,
-                        &config.model,
-                        "connection-test",
-                        input_tokens,
-                        output_tokens,
-                        s.clock.now_unix(),
-                    )
-                    .await
-                    {
-                        return error.into_response();
-                    }
-                    Json(serde_json::json!({
-                        "ok": true,
-                        "model": config.model,
-                        "reply": completion.text
-                    }))
-                    .into_response()
-                }
-                Err(error) => error.into_response(),
-            }
-        }
+        async move { run_agent_connection_test(&s, req).await }
     })?;
 
     let s = Arc::clone(&state);
@@ -11885,10 +12000,18 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         return GolError::NotFound("agent job not found".to_owned())
                             .into_response();
                     }
+                    let status = row.text("status").unwrap_or_default();
+                    let result = row.opt_text("result").ok().flatten();
+                    let error = if status == "failed" {
+                        result.clone()
+                    } else {
+                        None
+                    };
                     Json(serde_json::json!({
-                        "status":row.text("status").unwrap_or_default(),
+                        "status":status,
                         "progress":row.text("progress").unwrap_or_default(),
-                        "result":row.opt_text("result").ok().flatten(),
+                        "result":result,
+                        "error":error,
                     }))
                     .into_response()
                 }
@@ -12144,7 +12267,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 None
             };
             let lower = prompt.to_ascii_lowercase();
-            let (mut reply, draft_reply) = if let Some(ref detail) = msg_ctx {
+            let (mut reply, mut draft_reply) = if let Some(ref detail) = msg_ctx {
                 let sender = if detail.summary.sender_name.is_empty() {
                     detail.summary.sender_address.as_str()
                 } else {
@@ -12234,6 +12357,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(config) => config,
                 Err(error) => return error.into_response(),
             };
+            if provider_config.provider != crate::agent::Provider::Local {
+                reply.clear();
+                draft_reply = None;
+            }
             let month_start = agent_month_start(now).await;
             let usage = match s.db.query_one(
                 "SELECT COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens FROM ai_usage WHERE user_id = ? AND created_at >= ?",
@@ -12324,9 +12451,24 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         return GolError::BadRequest("monthly AI token budget reached".to_owned())
                             .into_response();
                     }
-                    let completion = match complete_agent_provider(&s, &provider_config, &messages, &tools).await {
+                    let completion = match complete_agent_provider_detailed(
+                        &s,
+                        &provider_config,
+                        &messages,
+                        &tools,
+                    )
+                    .await
+                    {
                         Ok(completion) => completion,
-                        Err(error) => return error.into_response(),
+                        Err(failure) => {
+                            let mut response = Json(serde_json::json!({
+                                "error":failure.message,
+                                "provider_status":failure.status,
+                            }))
+                            .into_response();
+                            *response.status_mut() = StatusCode::BAD_GATEWAY;
+                            return response;
+                        }
                     };
                     let input_tokens = if completion.input_tokens == 0 {
                         input_reserve
@@ -12455,6 +12597,15 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                             timestamp: now,
                         }).await;
                     }
+                }
+                if reply.trim().is_empty() {
+                    let mut response = Json(serde_json::json!({
+                        "error":"Provider did not return a final response.",
+                        "provider_status":null,
+                    }))
+                    .into_response();
+                    *response.status_mut() = StatusCode::BAD_GATEWAY;
+                    return response;
                 }
             } else {
                 let input_tokens = u64::try_from(prompt.len().div_ceil(4)).unwrap_or(0);

@@ -369,15 +369,15 @@ pub fn render_admin_section_page(
             r#"<section class="card settings-section">
   <header><h2>AI Assistant Configuration</h2><p>Provider keys are encrypted at rest. Local mode stays deterministic and sends no mailbox data to an external service.</p></header>
   <form id="admin-agent-form" class="settings-stack">
-    <div class="settings-form-row"><label for="admin-agent-provider">Provider</label><select class="input" id="admin-agent-provider" name="provider"><option value="local">Local deterministic</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="workers-ai">Workers AI</option><option value="openai-compatible">OpenAI-compatible</option></select></div>
-    <div class="settings-form-row"><label for="admin-agent-model">Model</label><input class="input" id="admin-agent-model" name="model" maxlength="255" placeholder="Provider default"></div>
+    <div class="settings-form-row"><label for="admin-agent-provider">Provider</label><select class="input" id="admin-agent-provider" name="provider"><option value="local">Local deterministic</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="gemini">Gemini</option><option value="anthropic-compatible">Anthropic-compatible</option><option value="workers-ai">Workers AI</option><option value="openai-compatible">OpenAI-compatible</option></select></div>
+    <div class="settings-form-row"><label for="admin-agent-model">Model</label><input class="input" id="admin-agent-model" name="model" list="admin-agent-model-suggestions" maxlength="255" placeholder="Provider default"><datalist id="admin-agent-model-suggestions"></datalist></div>
     <div class="settings-form-row"><label for="admin-agent-key">API key</label><input class="input" id="admin-agent-key" name="api_key" type="password" autocomplete="new-password" placeholder="Enter a key for the selected provider"><small id="admin-agent-key-state"></small></div>
-    <div class="settings-form-row"><label for="admin-agent-base-url">OpenAI-compatible base URL</label><input class="input" id="admin-agent-base-url" name="base_url" type="url" placeholder="https://api.example.com/v1"></div>
+    <div class="settings-form-row"><label for="admin-agent-base-url">Base URL</label><input class="input" id="admin-agent-base-url" name="base_url" type="url" placeholder="https://api.example.com/v1"></div>
     <div class="settings-form-row"><label for="admin-agent-account">Workers AI account ID</label><input class="input" id="admin-agent-account" name="account_id" maxlength="100"></div>
     <div class="settings-form-row"><label for="admin-agent-temperature">Temperature</label><input class="input" id="admin-agent-temperature" name="temperature" type="number" min="0" max="2" step="0.1" value="0.2" required></div>
     <div class="settings-form-row"><label for="admin-agent-max-tokens">Max tokens</label><input class="input" id="admin-agent-max-tokens" name="max_tokens" type="number" min="1" max="65536" value="1024" required></div>
     <div class="settings-form-row"><label for="admin-agent-budget">Monthly token budget</label><input class="input" id="admin-agent-budget" name="monthly_token_budget" type="number" min="0" value="0" required><small>Zero means unlimited.</small></div>
-    <div class="settings-actions"><button class="pill-btn primary" type="submit">Save configuration</button><button class="pill-btn" id="admin-agent-test" type="button">Test connection</button><span id="admin-agent-status" role="status"></span></div>
+    <div class="settings-actions"><button class="pill-btn primary" type="submit">Save configuration</button><button class="pill-btn" id="admin-agent-test" type="button">Test connection</button><span class="agent-test-result" id="admin-agent-status" role="status" aria-live="polite"></span></div>
   </form>
 </section>
 <section class="card settings-section">

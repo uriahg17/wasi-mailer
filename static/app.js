@@ -330,7 +330,10 @@
     const box = document.getElementById("ai-messages");
     if (!box) return;
     const item = document.createElement("div");
-    item.className = "ai-msg " + (message.role === "user" ? "user" : "assistant");
+    const providerError = message.role === "assistant"
+      && typeof message.content === "string"
+      && message.content.startsWith("AI provider error:");
+    item.className = "ai-msg " + (message.role === "user" ? "user" : "assistant") + (providerError ? " error" : "");
     item.textContent = message.content || "";
     const trace = Array.isArray(message.tool_trace) ? message.tool_trace : [];
     if (trace.length) {
@@ -483,8 +486,13 @@
           conversation_id: aiConversationId || undefined,
         }),
       });
-      const data = await res.json();
-      pending.textContent = data.reply || "No response.";
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.error) {
+        pending.classList.add("error");
+        pending.textContent = data.error || "Could not reach assistant.";
+        return;
+      }
+      pending.textContent = data.reply || "Assistant returned an empty response.";
       if (data.conversation_id) aiConversationId = data.conversation_id;
       if (data.draft_reply && aiContext.id) {
         const link = document.createElement("a");
@@ -517,7 +525,12 @@
           const jobResponse = await fetch("/api/agent/jobs/" + encodeURIComponent(data.job_id));
           if (!jobResponse.ok) return;
           const job = await jobResponse.json();
-          progress.textContent = job.progress || job.status || "Working…";
+          if (job.status === "failed") {
+            progress.classList.add("error");
+            progress.textContent = job.error || job.progress || "Provider request failed.";
+          } else {
+            progress.textContent = job.progress || job.status || "Working…";
+          }
           if (job.status === "completed" || job.status === "failed") {
             clearInterval(aiJobPollTimer);
             aiJobPollTimer = null;
@@ -527,6 +540,7 @@
       }
       refreshAiHistory();
     } catch {
+      pending.classList.add("error");
       pending.textContent = "Could not reach assistant.";
     }
     box.parentElement.scrollTop = box.parentElement.scrollHeight;
@@ -2639,14 +2653,52 @@
       const keyState = document.getElementById("admin-agent-key-state");
       const fields = Object.fromEntries(["provider", "model", "base_url", "account_id", "temperature", "max_tokens", "monthly_token_budget"].map((name) => [name, agentForm.elements.namedItem(name)]));
       const apiKeyInput = agentForm.elements.namedItem("api_key");
+      const testButton = document.getElementById("admin-agent-test");
+      const modelSuggestions = document.getElementById("admin-agent-model-suggestions");
+      const suggestionsByProvider = {
+        openai: ["gpt-4o-mini", "gpt-4o", "gpt-4.1-mini"],
+        anthropic: ["claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-1"],
+        "anthropic-compatible": ["claude-haiku-4-5", "claude-sonnet-4-5", "claude-opus-4-1"],
+        gemini: ["gemini-2.5-flash", "gemini-2.5-pro"],
+      };
+      const formatTemperature = (value) => {
+        const temperature = Number(value);
+        return Number.isFinite(temperature)
+          ? temperature.toFixed(2).replace(/\.?0+$/, "")
+          : "";
+      };
+      const updateProviderFields = () => {
+        const provider = fields.provider?.value || "local";
+        if (modelSuggestions) {
+          modelSuggestions.replaceChildren();
+          for (const model of suggestionsByProvider[provider] || []) {
+            const option = document.createElement("option");
+            option.value = model;
+            modelSuggestions.appendChild(option);
+          }
+        }
+        if (fields.base_url) {
+          fields.base_url.required = ["openai-compatible", "anthropic-compatible"].includes(provider);
+          fields.base_url.placeholder = provider === "gemini"
+            ? "Optional · https://generativelanguage.googleapis.com"
+            : "https://api.example.com/v1";
+        }
+      };
       const loadAgent = async () => {
         const response = await fetch("/api/admin/agent");
         if (!response.ok) throw new Error("Could not load AI agent settings.");
         const data = await response.json();
-        for (const [name, field] of Object.entries(fields)) if (field) field.value = data[name] ?? "";
+        for (const [name, field] of Object.entries(fields)) {
+          if (!field) continue;
+          field.value = name === "temperature"
+            ? formatTemperature(data[name])
+            : (data[name] ?? "");
+        }
+        updateProviderFields();
         if (apiKeyInput) apiKeyInput.placeholder = data.key_configured ? "Leave blank to keep the current key" : "Enter a key for the selected provider";
         if (keyState) keyState.textContent = data.key_configured ? "Key configured: " + data.masked_key : "No key configured.";
       };
+      fields.provider?.addEventListener("change", updateProviderFields);
       loadAgent().catch((error) => { if (status) status.textContent = error.message; });
       agentForm.addEventListener("submit", async (event) => {
         event.preventDefault();
@@ -2660,18 +2712,46 @@
           body: JSON.stringify(payload),
         });
         const data = await response.json().catch(() => ({}));
-        if (status) status.textContent = response.ok ? "Configuration saved." : (data.error || "Could not save configuration.");
+        if (status) {
+          status.className = "agent-test-result";
+          status.textContent = response.ok ? "Configuration saved." : (data.error || "Could not save configuration.");
+        }
         if (response.ok) {
           apiKeyInput.value = "";
           apiKeyInput.placeholder = data.key_configured ? "Leave blank to keep the current key" : "Enter a key for the selected provider";
           if (keyState) keyState.textContent = data.key_configured ? "Key configured: " + data.masked_key : "No key configured.";
         }
       });
-      document.getElementById("admin-agent-test")?.addEventListener("click", async () => {
-        if (status) status.textContent = "Testing connection…";
-        const response = await fetch("/api/admin/agent/test", { method: "POST" });
-        const data = await response.json().catch(() => ({}));
-        if (status) status.textContent = response.ok ? "Connection successful." : (data.error || "Connection failed.");
+      testButton?.addEventListener("click", async () => {
+        if (status) {
+          status.className = "agent-test-result";
+          status.textContent = "Testing connection…";
+        }
+        testButton.disabled = true;
+        const payload = Object.fromEntries(new FormData(agentForm));
+        payload.temperature = Number(payload.temperature);
+        try {
+          const response = await fetch("/api/admin/ai/test", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          const data = await response.json().catch(() => ({}));
+          if (status) {
+            const success = response.ok && data.ok === true;
+            status.className = "agent-test-result " + (success ? "success" : "failure");
+            status.textContent = success
+              ? `✓ ${data.model} · ${data.latency_ms} ms${data.reply ? " · " + data.reply : ""}`
+              : (data.error || "Connection failed.");
+          }
+        } catch {
+          if (status) {
+            status.className = "agent-test-result failure";
+            status.textContent = "Could not reach the AI test endpoint.";
+          }
+        } finally {
+          testButton.disabled = false;
+        }
       });
     }
     const mailboxAgentForm = document.getElementById("agent-mailbox-form");

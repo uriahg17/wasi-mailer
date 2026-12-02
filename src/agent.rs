@@ -27,11 +27,43 @@ pub enum Provider {
     OpenAi,
     /// Anthropic Messages API.
     Anthropic,
+    /// Google Gemini generateContent API.
+    Gemini,
+    /// Anthropic Messages API at a compatible endpoint.
+    #[serde(rename = "anthropic-compatible")]
+    AnthropicCompatible,
     /// Cloudflare Workers AI REST API.
     WorkersAi,
     /// Any OpenAI-compatible Chat Completions endpoint.
     #[serde(rename = "openai-compatible")]
     OpenAiCompatible,
+}
+
+impl Provider {
+    /// Default model used when the administrator leaves the model field blank.
+    #[must_use]
+    pub const fn default_model(&self) -> &'static str {
+        match self {
+            Self::Local => "local-deterministic",
+            Self::OpenAi => "gpt-4o-mini",
+            Self::Anthropic | Self::AnthropicCompatible => "claude-haiku-4-5",
+            Self::Gemini => "gemini-2.5-flash",
+            Self::WorkersAi => "@cf/meta/llama-3.1-8b-instruct",
+            Self::OpenAiCompatible => "default",
+        }
+    }
+
+    const fn display_name(&self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::OpenAi => "OpenAI",
+            Self::Anthropic => "Anthropic",
+            Self::Gemini => "Gemini",
+            Self::AnthropicCompatible => "Anthropic-compatible",
+            Self::WorkersAi => "Workers AI",
+            Self::OpenAiCompatible => "OpenAI-compatible",
+        }
+    }
 }
 
 /// Provider settings, including a decrypted key for internal request construction.
@@ -125,6 +157,15 @@ pub struct Completion {
     pub output_tokens: u64,
 }
 
+/// A safe provider failure, retaining an upstream HTTP status when available.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProviderFailure {
+    /// HTTP status returned by the provider, if a response was received.
+    pub status: Option<u16>,
+    /// User-displayable error message with credentials redacted.
+    pub message: String,
+}
+
 /// Builds and sends a provider request; local mode deliberately avoids HTTP.
 pub async fn complete(
     client: &dyn HttpClient,
@@ -132,6 +173,18 @@ pub async fn complete(
     messages: &[ChatMessage],
     tools: &[serde_json::Value],
 ) -> Result<Completion> {
+    complete_detailed(client, config, messages, tools)
+        .await
+        .map_err(|failure| GolError::BadRequest(failure.message))
+}
+
+/// Builds and sends a provider request while preserving an upstream status.
+pub async fn complete_detailed(
+    client: &dyn HttpClient,
+    config: &ProviderConfig,
+    messages: &[ChatMessage],
+    tools: &[serde_json::Value],
+) -> std::result::Result<Completion, ProviderFailure> {
     if config.provider == Provider::Local {
         let prompt = messages
             .iter()
@@ -150,7 +203,11 @@ pub async fn complete(
         });
     }
 
-    let (url, headers, body) = build_request(config, messages, tools)?;
+    let (url, headers, body) =
+        build_request(config, messages, tools).map_err(|error| ProviderFailure {
+            status: None,
+            message: provider_error_message(&error),
+        })?;
     let response = client
         .send(HttpRequest {
             method: "POST".to_owned(),
@@ -158,16 +215,77 @@ pub async fn complete(
             headers,
             body: Bytes::from(body),
         })
-        .await?;
-    let payload: serde_json::Value = serde_json::from_slice(&response.body)
-        .map_err(|_| GolError::BadRequest("provider returned invalid JSON".to_owned()))?;
+        .await
+        .map_err(|error| ProviderFailure {
+            status: None,
+            message: format!(
+                "{} request failed: {}",
+                config.provider.display_name(),
+                provider_error_message(&error)
+            ),
+        })?;
     if !(200..300).contains(&response.status) {
-        return Err(GolError::BadRequest(format!(
-            "AI provider returned status {}",
-            response.status
-        )));
+        let detail = provider_error_detail(&response.body, &config.api_key);
+        return Err(ProviderFailure {
+            status: Some(response.status),
+            message: format!(
+                "{} error {}: {}",
+                config.provider.display_name(),
+                response.status,
+                detail
+            ),
+        });
     }
-    parse_response(&config.provider, &payload)
+    let payload: serde_json::Value =
+        serde_json::from_slice(&response.body).map_err(|_| ProviderFailure {
+            status: Some(response.status),
+            message: format!(
+                "{} error: provider returned invalid JSON",
+                config.provider.display_name()
+            ),
+        })?;
+    parse_response(&config.provider, &payload).map_err(|error| ProviderFailure {
+        status: Some(response.status),
+        message: format!(
+            "{} error: {}",
+            config.provider.display_name(),
+            provider_error_message(&error)
+        ),
+    })
+}
+
+fn provider_error_message(error: &GolError) -> String {
+    match error {
+        GolError::BadRequest(message) => message.clone(),
+        GolError::Internal(_) => "network request failed".to_owned(),
+        error => error.public_message(),
+    }
+}
+
+fn provider_error_detail(body: &[u8], api_key: &str) -> String {
+    let value = serde_json::from_slice::<serde_json::Value>(body).ok();
+    let detail = value
+        .as_ref()
+        .and_then(|value| {
+            value["error"]["message"]
+                .as_str()
+                .or_else(|| value["message"].as_str())
+                .or_else(|| value["error"].as_str())
+        })
+        .map(str::to_owned)
+        .unwrap_or_else(|| String::from_utf8_lossy(body).into_owned());
+    let redacted = if api_key.is_empty() {
+        detail
+    } else {
+        detail.replace(api_key, "[redacted]")
+    };
+    let normalized = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let truncated = normalized.chars().take(300).collect::<String>();
+    if truncated.is_empty() {
+        "provider rejected the request".to_owned()
+    } else {
+        truncated
+    }
 }
 
 /// Uses the Cloudflare AI binding when available for a Workers AI configuration.
@@ -179,7 +297,7 @@ pub async fn complete_with_binding(
     tools: &[serde_json::Value],
 ) -> Result<Completion> {
     let model = if config.model.trim().is_empty() {
-        "@cf/meta/llama-3.1-8b-instruct"
+        config.provider.default_model()
     } else {
         config.model.trim()
     };
@@ -245,29 +363,69 @@ fn anthropic_messages(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
                     "input":call.arguments,
                 })
             }));
-            converted.push(serde_json::json!({"role":"assistant","content":content}));
+            merge_anthropic_message(
+                &mut converted,
+                "assistant",
+                serde_json::Value::Array(content),
+            );
         } else if message.role == "tool" {
             let block = serde_json::json!({
                 "type":"tool_result",
                 "tool_use_id":message.tool_call_id.as_deref().unwrap_or_default(),
                 "content":message.content,
             });
-            if let Some(last) = converted.last_mut()
-                && last["role"] == "user"
-                && let Some(content) = last["content"].as_array_mut()
-            {
-                content.push(block);
-            } else {
-                converted.push(serde_json::json!({"role":"user","content":[block]}));
-            }
+            merge_anthropic_message(
+                &mut converted,
+                "user",
+                serde_json::Value::Array(vec![block]),
+            );
         } else {
-            converted.push(serde_json::json!({
-                "role":if message.role == "assistant" {"assistant"} else {"user"},
-                "content":message.content,
-            }));
+            let role = if message.role == "assistant" {
+                "assistant"
+            } else {
+                "user"
+            };
+            merge_anthropic_message(
+                &mut converted,
+                role,
+                serde_json::Value::String(message.content.clone()),
+            );
         }
     }
     converted
+}
+
+fn merge_anthropic_message(
+    messages: &mut Vec<serde_json::Value>,
+    role: &str,
+    content: serde_json::Value,
+) {
+    if let Some(last) = messages.last_mut()
+        && last["role"] == role
+    {
+        let existing = &mut last["content"];
+        match (existing, content) {
+            (serde_json::Value::String(existing), serde_json::Value::String(next)) => {
+                existing.push_str("\n\n");
+                existing.push_str(&next);
+            }
+            (serde_json::Value::Array(existing), serde_json::Value::Array(next)) => {
+                existing.extend(next);
+            }
+            (serde_json::Value::Array(existing), serde_json::Value::String(next)) => {
+                existing.push(serde_json::json!({"type":"text","text":next}));
+            }
+            (existing @ serde_json::Value::String(_), serde_json::Value::Array(next)) => {
+                let text = existing.as_str().unwrap_or_default().to_owned();
+                let mut merged = vec![serde_json::json!({"type":"text","text":text})];
+                merged.extend(next);
+                *existing = serde_json::Value::Array(merged);
+            }
+            (existing, next) => *existing = next,
+        }
+    } else {
+        messages.push(serde_json::json!({"role":role,"content":content}));
+    }
 }
 
 fn tool_arguments(value: &serde_json::Value) -> Result<serde_json::Value> {
@@ -288,41 +446,87 @@ fn tool_arguments(value: &serde_json::Value) -> Result<serde_json::Value> {
 
 type ProviderRequest = (String, Vec<(String, String)>, String);
 
+fn custom_provider_base_url(base: &str, provider_name: &str, required: bool) -> Result<String> {
+    let base = base.trim().trim_end_matches('/');
+    if base.is_empty() && !required {
+        return Ok(String::new());
+    }
+    let uri = base.parse::<http::Uri>().ok();
+    let valid = uri.as_ref().is_some_and(|uri| {
+        uri.host().is_some()
+            && (uri.scheme_str() == Some("https")
+                || (uri.scheme_str() == Some("http")
+                    && uri
+                        .host()
+                        .is_some_and(|host| host.eq_ignore_ascii_case("localhost"))))
+    });
+    if !valid || base.contains('?') || base.contains('#') {
+        let message = if provider_name == "OpenAI-compatible" {
+            "OpenAI-compatible base URL must use HTTPS".to_owned()
+        } else {
+            format!("{provider_name} base URL must use HTTPS or localhost")
+        };
+        return Err(GolError::BadRequest(message));
+    }
+    Ok(base.to_owned())
+}
+
+/// Validates a provider's configured base URL using the request-time rules.
+pub fn validate_base_url(provider: &Provider, base_url: &str) -> Result<()> {
+    match provider {
+        Provider::OpenAiCompatible => {
+            custom_provider_base_url(base_url, "OpenAI-compatible", true)?;
+        }
+        Provider::AnthropicCompatible => {
+            custom_provider_base_url(base_url, "Anthropic-compatible", true)?;
+        }
+        Provider::Gemini if !base_url.trim().is_empty() => {
+            custom_provider_base_url(base_url, "Gemini", false)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn versioned_endpoint(base: &str, version: &str, path: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let versioned_base = if base.ends_with(version) {
+        base.to_owned()
+    } else {
+        format!("{base}{version}")
+    };
+    format!("{versioned_base}/{path}")
+}
+
+fn require_provider_key(config: &ProviderConfig) -> Result<()> {
+    if config.api_key.trim().is_empty() {
+        return Err(GolError::BadRequest(format!(
+            "{} API key is not configured",
+            config.provider.display_name()
+        )));
+    }
+    Ok(())
+}
+
 fn build_request(
     config: &ProviderConfig,
     messages: &[ChatMessage],
     tools: &[serde_json::Value],
 ) -> Result<ProviderRequest> {
-    if config.api_key.trim().is_empty() {
-        return Err(GolError::BadRequest(
-            "provider API key is not configured".to_owned(),
-        ));
-    }
     let model = if config.model.trim().is_empty() {
-        match &config.provider {
-            Provider::OpenAi => "gpt-4o-mini",
-            Provider::Anthropic => "claude-3-5-haiku-latest",
-            Provider::WorkersAi => "@cf/meta/llama-3.1-8b-instruct",
-            Provider::OpenAiCompatible => "default",
-            Provider::Local => "local",
-        }
-        .to_owned()
+        config.provider.default_model().to_owned()
     } else {
         config.model.trim().to_owned()
     };
     let mut headers = vec![("content-type".to_owned(), "application/json".to_owned())];
     match &config.provider {
         Provider::OpenAi | Provider::OpenAiCompatible => {
+            require_provider_key(config)?;
             let url = if config.provider == Provider::OpenAi {
                 "https://api.openai.com/v1/chat/completions".to_owned()
             } else {
-                let base = config.base_url.trim().trim_end_matches('/');
-                if !(base.starts_with("https://") || base.starts_with("http://localhost")) {
-                    return Err(GolError::BadRequest(
-                        "OpenAI-compatible base URL must use HTTPS".to_owned(),
-                    ));
-                }
-                format!("{base}/chat/completions")
+                let base = custom_provider_base_url(&config.base_url, "OpenAI-compatible", true)?;
+                versioned_endpoint(&base, "/v1", "chat/completions")
             };
             headers.push((
                 "authorization".to_owned(),
@@ -337,9 +541,10 @@ fn build_request(
             if !tools.is_empty() {
                 value["tools"] = serde_json::Value::Array(tools.to_vec());
             }
-            return Ok((url, headers, value.to_string()));
+            Ok((url, headers, value.to_string()))
         }
-        Provider::Anthropic => {
+        Provider::Anthropic | Provider::AnthropicCompatible => {
+            require_provider_key(config)?;
             headers.push(("x-api-key".to_owned(), config.api_key.clone()));
             headers.push(("anthropic-version".to_owned(), "2023-06-01".to_owned()));
             let system = messages
@@ -371,13 +576,90 @@ fn build_request(
                         .collect(),
                 );
             }
-            return Ok((
-                "https://api.anthropic.com/v1/messages".to_owned(),
+            let url = if config.provider == Provider::Anthropic {
+                "https://api.anthropic.com/v1/messages".to_owned()
+            } else {
+                let base =
+                    custom_provider_base_url(&config.base_url, "Anthropic-compatible", true)?;
+                versioned_endpoint(&base, "/v1", "messages")
+            };
+            Ok((url, headers, value.to_string()))
+        }
+        Provider::Gemini => {
+            require_provider_key(config)?;
+            let base = if config.base_url.trim().is_empty() {
+                "https://generativelanguage.googleapis.com".to_owned()
+            } else {
+                custom_provider_base_url(&config.base_url, "Gemini", false)?
+            };
+            headers.push(("x-goog-api-key".to_owned(), config.api_key.clone()));
+            let system = messages
+                .iter()
+                .filter(|message| message.role == "system")
+                .map(|message| message.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let contents = messages
+                .iter()
+                .filter(|message| message.role != "system")
+                .map(|message| {
+                    let role = if message.role == "assistant" {
+                        "model"
+                    } else {
+                        "user"
+                    };
+                    let mut parts = Vec::new();
+                    if !message.content.is_empty() {
+                        parts.push(serde_json::json!({"text":message.content}));
+                    }
+                    if let Some(tool_calls) = message.tool_calls.as_ref() {
+                        parts.extend(tool_calls.iter().map(|call| {
+                            serde_json::json!({
+                                "functionCall":{
+                                    "name":call.name,
+                                    "args":call.arguments
+                                }
+                            })
+                        }));
+                    }
+                    if message.role == "tool" {
+                        let response = serde_json::from_str::<serde_json::Value>(&message.content)
+                            .unwrap_or_else(|_| serde_json::json!({"result":message.content}));
+                        parts = vec![serde_json::json!({
+                            "functionResponse":{
+                                "name":message.tool_call_id.as_deref().unwrap_or("tool"),
+                                "response":response
+                            }
+                        })];
+                    }
+                    serde_json::json!({"role":role,"parts":parts})
+                })
+                .collect::<Vec<_>>();
+            let mut value = serde_json::json!({
+                "systemInstruction":{"parts":[{"text":system}]},
+                "contents":contents,
+                "generationConfig":{
+                    "temperature":config.temperature,
+                    "maxOutputTokens":config.max_tokens
+                }
+            });
+            if !tools.is_empty() {
+                value["tools"] = serde_json::json!([{
+                    "functionDeclarations": tools.iter().map(|tool| serde_json::json!({
+                        "name":tool["function"]["name"],
+                        "description":tool["function"]["description"],
+                        "parameters":tool["function"]["parameters"]
+                    })).collect::<Vec<_>>()
+                }]);
+            }
+            Ok((
+                format!("{base}/v1beta/models/{model}:generateContent"),
                 headers,
                 value.to_string(),
-            ));
+            ))
         }
         Provider::WorkersAi => {
+            require_provider_key(config)?;
             if config.account_id.trim().is_empty() {
                 return Err(GolError::BadRequest(
                     "Workers AI account ID is not configured".to_owned(),
@@ -398,14 +680,15 @@ fn build_request(
                 "max_tokens": config.max_tokens,
                 "tools": tools,
             });
-            return Ok((url, headers, value.to_string()));
+            Ok((url, headers, value.to_string()))
         }
-        Provider::Local => {}
+        Provider::Local => Err(GolError::BadRequest(
+            "Local provider requires no request".to_owned(),
+        )),
     }
-    Err(GolError::BadRequest("unsupported AI provider".to_owned()))
 }
 
-/// Parses OpenAI, Anthropic, and Workers AI responses into one format.
+/// Parses supported provider responses into one format.
 pub fn parse_response(provider: &Provider, payload: &serde_json::Value) -> Result<Completion> {
     let (text, calls, input_tokens, output_tokens) = match provider {
         Provider::OpenAi | Provider::OpenAiCompatible => {
@@ -432,7 +715,7 @@ pub fn parse_response(provider: &Provider, payload: &serde_json::Value) -> Resul
                 payload["usage"]["completion_tokens"].as_u64().unwrap_or(0),
             )
         }
-        Provider::Anthropic => {
+        Provider::Anthropic | Provider::AnthropicCompatible => {
             let content = payload["content"].as_array().cloned().unwrap_or_default();
             let text = content
                 .iter()
@@ -456,6 +739,39 @@ pub fn parse_response(provider: &Provider, payload: &serde_json::Value) -> Resul
                 calls,
                 payload["usage"]["input_tokens"].as_u64().unwrap_or(0),
                 payload["usage"]["output_tokens"].as_u64().unwrap_or(0),
+            )
+        }
+        Provider::Gemini => {
+            let parts = payload["candidates"][0]["content"]["parts"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let text = parts
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let calls = parts
+                .iter()
+                .filter_map(|part| part.get("functionCall"))
+                .map(|call| {
+                    let name = call["name"].as_str().unwrap_or_default().to_owned();
+                    Ok(ToolCall {
+                        id: name.clone(),
+                        name,
+                        arguments: tool_arguments(&call["args"])?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            (
+                text,
+                calls,
+                payload["usageMetadata"]["promptTokenCount"]
+                    .as_u64()
+                    .unwrap_or(0),
+                payload["usageMetadata"]["candidatesTokenCount"]
+                    .as_u64()
+                    .unwrap_or(0),
             )
         }
         Provider::WorkersAi => {
@@ -495,6 +811,11 @@ pub fn parse_response(provider: &Provider, payload: &serde_json::Value) -> Resul
         }
         Provider::Local => (String::new(), Vec::new(), 0, 0),
     };
+    if text.trim().is_empty() && calls.is_empty() {
+        return Err(GolError::BadRequest(
+            "provider response contained no text or tool calls".to_owned(),
+        ));
+    }
     Ok(Completion {
         text,
         tool_calls: calls,
@@ -799,7 +1120,7 @@ async fn process_queued_job_inner(
     else {
         return Ok(false);
     };
-    if job.text("status")? == "completed" {
+    if matches!(job.text("status")?.as_str(), "completed" | "failed") {
         return Ok(true);
     }
     let user_id = job.text("user_id")?;
@@ -904,21 +1225,70 @@ async fn process_queued_job_inner(
             if config.provider == Provider::WorkersAi
                 && let Some(ai) = runtime.workers_ai.as_ref()
             {
-                complete_with_binding(ai, &config, &messages, &[]).await?
+                complete_with_binding(ai, &config, &messages, &[])
+                    .await
+                    .map_err(|error| ProviderFailure {
+                        status: None,
+                        message: format!("Workers AI error: {}", provider_error_message(&error)),
+                    })
             } else {
-                complete(runtime.http, &config, &messages, &[]).await?
+                complete_detailed(runtime.http, &config, &messages, &[]).await
             }
             #[cfg(not(feature = "workers"))]
             {
-                complete(runtime.http, &config, &messages, &[]).await?
+                complete_detailed(runtime.http, &config, &messages, &[]).await
             }
         };
-        let result = if completion.text.trim().is_empty() {
-            local_summary
-        } else {
-            completion.text
+        let completion = match completion {
+            Ok(completion) => completion,
+            Err(failure) => {
+                let error = format!("AI provider error: {}", failure.message)
+                    .chars()
+                    .take(300)
+                    .collect::<String>();
+                let error_id = gol::auth::password::generate_opaque_token("agm")?;
+                db.execute(
+                    "UPDATE agent_jobs SET status = 'failed', progress = ?, result = ?, updated_at = ? WHERE id = ?",
+                    &[
+                        SqlValue::from(error.as_str()),
+                        SqlValue::from(error.as_str()),
+                        SqlValue::from(now_unix),
+                        SqlValue::from(job_id),
+                    ],
+                )
+                .await?;
+                db.execute(
+                    "INSERT INTO agent_chat_messages (id, conversation_id, role, content, tool_trace_json, created_at) VALUES (?, ?, 'assistant', ?, '[]', ?)",
+                    &[
+                        SqlValue::from(error_id.as_str()),
+                        SqlValue::from(conversation_id.as_str()),
+                        SqlValue::from(error.as_str()),
+                        SqlValue::from(now_unix),
+                    ],
+                )
+                .await?;
+                if let Some(events) = events {
+                    events
+                        .publish(RealtimeEvent {
+                            topic: format!("mailbox:{mailbox_id}"),
+                            event_type: "agent.failed".to_owned(),
+                            payload: serde_json::json!({
+                                "job_id":job_id,
+                                "conversation_id":conversation_id,
+                                "error":error,
+                            }),
+                            timestamp: now_unix,
+                        })
+                        .await?;
+                }
+                return Ok(false);
+            }
         };
-        (result, completion.input_tokens, completion.output_tokens)
+        (
+            completion.text,
+            completion.input_tokens,
+            completion.output_tokens,
+        )
     };
     let price_sql = match db.dialect() {
         gol::db::SqlDialect::Mysql => {
@@ -989,7 +1359,9 @@ async fn process_queued_job_inner(
 
 #[cfg(test)]
 mod tests {
-    use super::{ChatMessage, Provider, ProviderConfig, calculate_cost_micros, complete};
+    use super::{
+        ChatMessage, Provider, ProviderConfig, calculate_cost_micros, complete, complete_detailed,
+    };
     use bytes::Bytes;
     use gol::http_client::{HttpResponse, MemoryHttpClient};
 
@@ -1282,5 +1654,217 @@ mod tests {
             }]}}]
         });
         assert!(super::parse_response(&Provider::OpenAi, &payload).is_err());
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "Gemini request test uses expect for fixture diagnostics"
+    )]
+    async fn gemini_builds_generate_content_request_and_parses_usage() {
+        let client = MemoryHttpClient::new();
+        assert!(
+            client
+                .push_response(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: Bytes::from_static(
+                        br#"{"candidates":[{"content":{"parts":[{"text":"Gemini reply"}]}}],"usageMetadata":{"promptTokenCount":13,"candidatesTokenCount":4}}"#,
+                    ),
+                })
+                .is_ok()
+        );
+        let mut provider_config = config(Provider::Gemini);
+        provider_config.model.clear();
+        provider_config.base_url = "http://localhost:9000".to_owned();
+        let messages = [
+            ChatMessage {
+                role: "system".to_owned(),
+                content: "Be concise.".to_owned(),
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "user".to_owned(),
+                content: "Hello".to_owned(),
+                tool_calls: None,
+                tool_call_id: None,
+            },
+        ];
+        let completion = complete(&client, &provider_config, &messages, &[])
+            .await
+            .expect("Gemini completion");
+        assert_eq!(completion.text, "Gemini reply");
+        assert_eq!(completion.input_tokens, 13);
+        assert_eq!(completion.output_tokens, 4);
+        let requests = client.recorded_requests().expect("recorded Gemini request");
+        assert_eq!(
+            requests[0].url,
+            "http://localhost:9000/v1beta/models/gemini-2.5-flash:generateContent"
+        );
+        assert!(
+            requests[0]
+                .headers
+                .iter()
+                .any(|(name, value)| name == "x-goog-api-key" && value == "test-key")
+        );
+        let body: serde_json::Value =
+            serde_json::from_slice(&requests[0].body).expect("Gemini request JSON");
+        assert_eq!(body["systemInstruction"]["parts"][0]["text"], "Be concise.");
+        assert_eq!(body["contents"][0]["role"], "user");
+        assert_eq!(body["contents"][0]["parts"][0]["text"], "Hello");
+        assert_eq!(
+            body["generationConfig"]["temperature"].as_f64(),
+            Some(f64::from(provider_config.temperature))
+        );
+        assert_eq!(body["generationConfig"]["maxOutputTokens"], 1024);
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "Anthropic-compatible request test uses expect for fixture diagnostics"
+    )]
+    async fn anthropic_compatible_normalizes_v1_and_merges_consecutive_roles() {
+        let client = MemoryHttpClient::new();
+        assert!(
+            client
+                .push_response(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: Bytes::from_static(
+                        br#"{"content":[{"type":"text","text":"Compatible reply"}],"usage":{"input_tokens":9,"output_tokens":3}}"#,
+                    ),
+                })
+                .is_ok()
+        );
+        let mut provider_config = config(Provider::AnthropicCompatible);
+        provider_config.base_url = "https://anthropic.example.test/v1/".to_owned();
+        let messages = [
+            ChatMessage {
+                role: "system".to_owned(),
+                content: "System instruction.".to_owned(),
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "user".to_owned(),
+                content: "First user turn.".to_owned(),
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "user".to_owned(),
+                content: "Second user turn.".to_owned(),
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "assistant".to_owned(),
+                content: "First assistant turn.".to_owned(),
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "assistant".to_owned(),
+                content: "Second assistant turn.".to_owned(),
+                tool_calls: None,
+                tool_call_id: None,
+            },
+        ];
+        let completion = complete(&client, &provider_config, &messages, &[])
+            .await
+            .expect("Anthropic-compatible completion");
+        assert_eq!(completion.text, "Compatible reply");
+        assert_eq!(completion.input_tokens, 9);
+        assert_eq!(completion.output_tokens, 3);
+        let requests = client
+            .recorded_requests()
+            .expect("recorded Anthropic-compatible request");
+        assert_eq!(
+            requests[0].url,
+            "https://anthropic.example.test/v1/messages"
+        );
+        assert!(
+            requests[0]
+                .headers
+                .iter()
+                .any(|(name, value)| { name == "x-api-key" && value == "test-key" })
+        );
+        assert!(
+            requests[0]
+                .headers
+                .iter()
+                .any(|(name, value)| { name == "anthropic-version" && value == "2023-06-01" })
+        );
+        let body: serde_json::Value =
+            serde_json::from_slice(&requests[0].body).expect("Anthropic-compatible JSON");
+        assert_eq!(body["system"], "System instruction.");
+        assert_eq!(body["messages"].as_array().map(Vec::len), Some(2));
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(
+            body["messages"][0]["content"],
+            "First user turn.\n\nSecond user turn."
+        );
+        assert_eq!(body["messages"][1]["role"], "assistant");
+        assert_eq!(
+            body["messages"][1]["content"],
+            "First assistant turn.\n\nSecond assistant turn."
+        );
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "provider error test uses expect for fixture diagnostics"
+    )]
+    async fn provider_errors_surface_response_details_without_echoing_the_key() {
+        let client = MemoryHttpClient::new();
+        assert!(
+            client
+                .push_response(HttpResponse {
+                    status: 401,
+                    headers: Vec::new(),
+                    body: Bytes::from_static(
+                        br#"{"type":"error","error":{"message":"invalid x-api-key test-key"}}"#,
+                    ),
+                })
+                .is_ok()
+        );
+        let error = complete_detailed(&client, &config(Provider::Anthropic), &[], &[])
+            .await
+            .expect_err("401 should be a provider failure");
+        assert_eq!(error.status, Some(401));
+        assert_eq!(
+            error.message,
+            "Anthropic error 401: invalid x-api-key [redacted]"
+        );
+        assert!(!error.message.contains("test-key"));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "empty provider response test uses expect for fixture diagnostics"
+    )]
+    async fn empty_real_provider_response_is_an_error() {
+        let client = MemoryHttpClient::new();
+        assert!(
+            client
+                .push_response(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: Bytes::from_static(b"{}"),
+                })
+                .is_ok()
+        );
+        let error = complete_detailed(&client, &config(Provider::OpenAi), &[], &[])
+            .await
+            .expect_err("empty response must not fall back");
+        assert!(
+            error
+                .message
+                .contains("provider response contained no text or tool calls")
+        );
     }
 }

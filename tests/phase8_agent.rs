@@ -1,5 +1,8 @@
 #![allow(missing_docs)]
 
+#[cfg(all(feature = "serve", not(target_arch = "wasm32")))]
+use std::sync::Arc;
+
 use bytes::Bytes;
 use gol::db::{Database, SqlValue};
 use gol::http_client::HttpResponse;
@@ -8,18 +11,22 @@ use gol::testing::TestApp;
 use http::StatusCode;
 use mail_gol::access::{MailboxPermission, resolve_mailbox_scope};
 use mail_gol::agent::{Provider, process_queued_job};
-use mail_gol::seed::DEMO_ALICE_EMAIL;
+#[cfg(all(feature = "serve", not(target_arch = "wasm32")))]
+use mail_gol::routes::{AppState, build_router};
+use mail_gol::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
 use serde_json::Value;
+#[cfg(all(feature = "serve", not(target_arch = "wasm32")))]
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+#[cfg(all(feature = "serve", not(target_arch = "wasm32")))]
+use tokio::net::TcpListener;
+#[cfg(all(feature = "serve", not(target_arch = "wasm32")))]
+use tokio::task::JoinHandle;
 
 #[path = "support/phase5.rs"]
 mod support;
 
 const ORIGIN: &str = "http://localhost:8787";
 
-#[expect(
-    clippy::expect_used,
-    reason = "agent route tests need fixture setup failures"
-)]
 async fn set_provider_config(
     harness: &support::Harness,
     provider: Provider,
@@ -28,12 +35,38 @@ async fn set_provider_config(
     monthly_token_budget: u64,
     max_tokens: u32,
 ) {
+    set_provider_config_with_base(
+        harness,
+        provider,
+        model,
+        api_key,
+        monthly_token_budget,
+        max_tokens,
+        "",
+    )
+    .await;
+}
+
+#[expect(
+    clippy::expect_used,
+    reason = "agent route tests need fixture setup failures"
+)]
+async fn set_provider_config_with_base(
+    harness: &support::Harness,
+    provider: Provider,
+    model: &str,
+    api_key: &str,
+    monthly_token_budget: u64,
+    max_tokens: u32,
+    base_url: &str,
+) {
     let encrypted =
         mail_gol::secret_box::encrypt(&harness.secret_key, api_key).expect("encrypt provider key");
     let value = serde_json::json!({
         "provider":provider,
         "model":model,
         "api_key_encrypted":encrypted,
+        "base_url":base_url,
         "temperature":0.2,
         "max_tokens":max_tokens,
         "monthly_token_budget":monthly_token_budget,
@@ -50,6 +83,97 @@ async fn set_provider_config(
         )
         .await
         .expect("store agent configuration");
+}
+
+#[cfg(all(feature = "serve", not(target_arch = "wasm32")))]
+#[expect(
+    clippy::expect_used,
+    reason = "local mock server setup failures should identify the socket operation"
+)]
+async fn local_provider_mock(
+    status: u16,
+    response_body: &'static str,
+) -> (String, JoinHandle<String>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind local provider mock");
+    let port = listener.local_addr().expect("provider mock address").port();
+    let task = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.expect("accept provider request");
+        let mut request = Vec::new();
+        let mut buffer = [0_u8; 2048];
+        let mut header_end = None;
+        let mut content_length = 0_usize;
+        loop {
+            let read = stream
+                .read(&mut buffer)
+                .await
+                .expect("read provider request");
+            if read == 0 {
+                break;
+            }
+            request.extend_from_slice(&buffer[..read]);
+            if header_end.is_none()
+                && let Some(index) = request.windows(4).position(|window| window == b"\r\n\r\n")
+            {
+                let end = index + 4;
+                let headers = String::from_utf8_lossy(&request[..end]);
+                content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or(0);
+                header_end = Some(end);
+            }
+            if header_end.is_some_and(|end| request.len() >= end + content_length) {
+                break;
+            }
+        }
+        let reason = if status == 200 { "OK" } else { "Unauthorized" };
+        let response = format!(
+            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+            response_body.len(),
+        );
+        stream
+            .write_all(response.as_bytes())
+            .await
+            .expect("write provider mock response");
+        String::from_utf8_lossy(&request).into_owned()
+    });
+    (format!("http://localhost:{port}"), task)
+}
+
+#[cfg(all(feature = "serve", not(target_arch = "wasm32")))]
+#[expect(
+    clippy::expect_used,
+    reason = "route setup failures should identify test fixture problems"
+)]
+fn app_with_provider_http(
+    harness: &support::Harness,
+    provider_http: Arc<dyn gol::http_client::HttpClient>,
+) -> TestApp {
+    let state = Arc::new(AppState {
+        db: Arc::clone(&harness.state.db),
+        store: Arc::clone(&harness.state.store),
+        queue: Arc::clone(&harness.state.queue),
+        transport_resolver: Arc::clone(&harness.state.transport_resolver),
+        provider_http,
+        #[cfg(feature = "workers")]
+        workers_ai: None,
+        vapid_subject: harness.state.vapid_subject.clone(),
+        rate_limiter: Arc::clone(&harness.state.rate_limiter),
+        events: Arc::clone(&harness.state.events),
+        clock: Arc::clone(&harness.state.clock),
+        secure_cookies: harness.state.secure_cookies,
+        secret_key: harness.state.secret_key,
+        relay_secret: harness.state.relay_secret.clone(),
+        allowed_origins: harness.state.allowed_origins.clone(),
+    });
+    TestApp::new(build_router(state).expect("test router"))
 }
 
 fn mock_response(body: &str) -> HttpResponse {
@@ -77,6 +201,131 @@ async fn outbound_job_count(harness: &support::Harness) -> i64 {
 
 async fn login(app: &TestApp) -> String {
     support::login(app, DEMO_ALICE_EMAIL).await
+}
+
+#[cfg(all(feature = "serve", not(target_arch = "wasm32")))]
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "provider integration test requires local server and database assertions"
+)]
+async fn compatible_providers_use_live_mock_http_and_surface_upstream_errors() {
+    let harness = support::setup().await;
+    let provider_http = mail_gol::webhooks::runtime_http_client().expect("native HTTP client");
+    let app = app_with_provider_http(&harness, provider_http);
+    let cookie = support::login(&app, DEMO_ALICE_EMAIL).await;
+    let headers = [("cookie", cookie.as_str()), ("origin", ORIGIN)];
+    let success_cases = [
+        (
+            Provider::OpenAiCompatible,
+            "openai-mock",
+            "/v1",
+            r#"{"choices":[{"message":{"content":"mock OpenAI-compatible reply"}}],"usage":{"prompt_tokens":5,"completion_tokens":2}}"#,
+            "mock OpenAI-compatible reply",
+            "/v1/chat/completions",
+        ),
+        (
+            Provider::AnthropicCompatible,
+            "anthropic-mock",
+            "/v1",
+            r#"{"content":[{"type":"text","text":"mock Anthropic-compatible reply"}],"usage":{"input_tokens":6,"output_tokens":3}}"#,
+            "mock Anthropic-compatible reply",
+            "/v1/messages",
+        ),
+        (
+            Provider::Gemini,
+            "gemini-mock",
+            "",
+            r#"{"candidates":[{"content":{"parts":[{"text":"mock Gemini reply"}]}}],"usageMetadata":{"promptTokenCount":7,"candidatesTokenCount":4}}"#,
+            "mock Gemini reply",
+            "/v1beta/models/gemini-mock:generateContent",
+        ),
+    ];
+    for (provider, model, base_suffix, response_body, expected_reply, expected_path) in
+        success_cases
+    {
+        let (mock_base, server) = local_provider_mock(200, response_body).await;
+        let base_url = format!("{mock_base}{base_suffix}");
+        set_provider_config_with_base(
+            &harness,
+            provider.clone(),
+            model,
+            "test-key",
+            0,
+            128,
+            &base_url,
+        )
+        .await;
+        let response = app
+            .post_json(
+                "/api/ai/chat",
+                &serde_json::json!({"mailbox_id":"mb_alice","prompt":"Mock provider test"}),
+                &headers,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let result: Value = serde_json::from_slice(response.body()).expect("provider reply");
+        assert_eq!(result["reply"], expected_reply);
+        let request = server.await.expect("mock server task");
+        assert!(request.starts_with(&format!("POST {expected_path} HTTP/1.1")));
+        assert!(request.to_ascii_lowercase().contains("test-key"));
+    }
+
+    for (provider, model, base_suffix, expected_path) in [
+        (
+            Provider::OpenAiCompatible,
+            "openai-mock",
+            "/v1",
+            "/v1/chat/completions",
+        ),
+        (
+            Provider::AnthropicCompatible,
+            "anthropic-mock",
+            "/v1",
+            "/v1/messages",
+        ),
+        (
+            Provider::Gemini,
+            "gemini-mock",
+            "",
+            "/v1beta/models/gemini-mock:generateContent",
+        ),
+    ] {
+        let (mock_base, server) =
+            local_provider_mock(401, r#"{"error":{"message":"invalid x-api-key test-key"}}"#).await;
+        let base_url = format!("{mock_base}{base_suffix}");
+        set_provider_config_with_base(&harness, provider, model, "test-key", 0, 128, &base_url)
+            .await;
+        let response = app
+            .post_json(
+                "/api/ai/chat",
+                &serde_json::json!({"mailbox_id":"mb_alice","prompt":"Mock provider error test"}),
+                &headers,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let result: Value = serde_json::from_slice(response.body()).expect("provider error");
+        assert_eq!(result["provider_status"], 401);
+        let error = result["error"].as_str().expect("provider error text");
+        assert!(error.contains("error 401"));
+        assert!(error.contains("invalid x-api-key"));
+        assert!(!error.contains("test-key"));
+        assert!(result.get("reply").is_none());
+        let request = server.await.expect("mock server task");
+        assert!(request.starts_with(&format!("POST {expected_path} HTTP/1.1")));
+    }
+
+    let usage = harness
+        .db
+        .query_one(
+            "SELECT SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens FROM ai_usage WHERE request_type = 'chat'",
+            &[],
+        )
+        .await
+        .expect("provider usage query")
+        .expect("provider usage row");
+    assert_eq!(usage.i64("input_tokens").unwrap_or_default(), 18);
+    assert_eq!(usage.i64("output_tokens").unwrap_or_default(), 9);
 }
 
 #[tokio::test]
@@ -639,12 +888,15 @@ async fn admin_provider_config_encrypts_and_masks_key_and_tests_connection() {
     )).expect("queue provider test response");
     let test = harness
         .app
-        .post_json("/api/admin/agent/test", &serde_json::json!({}), &headers)
+        .post_json("/api/admin/ai/test", &serde_json::json!({}), &headers)
         .await;
     assert_eq!(test.status(), StatusCode::OK);
     let test: Value = serde_json::from_slice(test.body()).expect("connection test response");
     assert_eq!(test["ok"], true);
     assert_eq!(test["model"], "gpt-4o-mini");
+    assert_eq!(test["provider"], "openai");
+    assert_eq!(test["reply"], "connected");
+    assert!(test["latency_ms"].as_u64().is_some());
 
     let config = harness
         .app
@@ -664,4 +916,153 @@ async fn admin_provider_config_encrypts_and_masks_key_and_tests_connection() {
         .text("value")
         .expect("stored value");
     assert!(!stored.contains("secret-test-key"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "AI test endpoint assertions require fixture and audit rows"
+)]
+async fn admin_ai_test_uses_unsaved_form_values_and_rejects_non_admins() {
+    let harness = support::setup().await;
+    let alice_cookie = login(&harness.app).await;
+    let headers = [("cookie", alice_cookie.as_str()), ("origin", ORIGIN)];
+    harness
+        .http
+        .push_response(mock_response(
+            r#"{"choices":[{"message":{"content":"OK"}}],"usage":{"prompt_tokens":4,"completion_tokens":1}}"#,
+        ))
+        .expect("queue unsaved provider response");
+    let tested = harness
+        .app
+        .post_json(
+            "/api/admin/ai/test",
+            &serde_json::json!({
+                "provider":"openai",
+                "model":"unsaved-test-model",
+                "api_key":"one-time-test-key",
+                "base_url":"",
+                "temperature":0.3
+            }),
+            &headers,
+        )
+        .await;
+    assert_eq!(tested.status(), StatusCode::OK);
+    let tested: Value = serde_json::from_slice(tested.body()).expect("test result");
+    assert_eq!(tested["ok"], true);
+    assert_eq!(tested["provider"], "openai");
+    assert_eq!(tested["model"], "unsaved-test-model");
+    assert_eq!(tested["reply"], "OK");
+
+    let config = harness
+        .app
+        .get("/api/admin/agent", &[("cookie", alice_cookie.as_str())])
+        .await;
+    assert_eq!(config.status(), StatusCode::OK);
+    let config: Value = serde_json::from_slice(config.body()).expect("saved config");
+    assert_eq!(config["provider"], "local");
+    assert_eq!(config["key_configured"], false);
+
+    let audit = harness
+        .db
+        .query_one(
+            "SELECT meta_json FROM audit_logs WHERE action = 'admin.ai.connection_test' ORDER BY created_at DESC LIMIT 1",
+            &[],
+        )
+        .await
+        .expect("audit query")
+        .expect("audit row")
+        .text("meta_json")
+        .expect("audit metadata");
+    assert!(audit.contains("unsaved-test-model"));
+    assert!(!audit.contains("one-time-test-key"));
+
+    let bob_cookie = support::login(&harness.app, DEMO_BOB_EMAIL).await;
+    let rejected = harness
+        .app
+        .post_json(
+            "/api/admin/ai/test",
+            &serde_json::json!({"provider":"local"}),
+            &[("cookie", bob_cookie.as_str()), ("origin", ORIGIN)],
+        )
+        .await;
+    assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "provider failure test requires a queued job and persisted error assertions"
+)]
+async fn queued_provider_failure_is_visible_and_never_uses_local_summary() {
+    let harness = support::setup().await;
+    set_provider_config(&harness, Provider::OpenAi, "gpt-4o-mini", "test-key", 0, 64).await;
+    harness
+        .http
+        .push_response(HttpResponse {
+            status: 401,
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: Bytes::from_static(br#"{"error":{"message":"invalid API key test-key"}}"#),
+        })
+        .expect("queue provider error");
+    let cookie = login(&harness.app).await;
+    let response = harness
+        .app
+        .post_json(
+            "/api/ai/chat",
+            &serde_json::json!({"mailbox_id":"mb_alice","prompt":"summarize my unread"}),
+            &[("cookie", cookie.as_str()), ("origin", ORIGIN)],
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(response.body()).expect("queued response");
+    let job_id = body["job_id"].as_str().expect("agent job ID");
+    let processed = process_queued_job(
+        harness.db.as_ref(),
+        job_id,
+        1_764_690_001,
+        None,
+        harness.http.as_ref(),
+        &harness.secret_key,
+    )
+    .await
+    .expect("process failed provider job");
+    assert!(!processed);
+
+    let job = harness
+        .db
+        .query_one(
+            "SELECT status, progress, result FROM agent_jobs WHERE id = ?",
+            &[SqlValue::from(job_id)],
+        )
+        .await
+        .expect("job query")
+        .expect("job row");
+    assert_eq!(job.text("status").unwrap_or_default(), "failed");
+    let error = job.opt_text("result").ok().flatten().unwrap_or_default();
+    assert!(error.contains("OpenAI error 401"));
+    assert!(error.contains("invalid API key"));
+    assert!(!error.contains("test-key"));
+
+    let visible = harness
+        .app
+        .get(
+            &format!("/api/agent/jobs/{job_id}"),
+            &[("cookie", cookie.as_str())],
+        )
+        .await;
+    assert_eq!(visible.status(), StatusCode::OK);
+    let visible: Value = serde_json::from_slice(visible.body()).expect("job status response");
+    assert_eq!(visible["status"], "failed");
+    assert_eq!(visible["error"], error);
+    let usage = harness
+        .db
+        .query_one(
+            "SELECT COUNT(*) AS count FROM ai_usage WHERE request_type = 'agent-job'",
+            &[],
+        )
+        .await
+        .expect("usage query")
+        .expect("usage row");
+    assert_eq!(usage.i64("count").unwrap_or_default(), 0);
 }
