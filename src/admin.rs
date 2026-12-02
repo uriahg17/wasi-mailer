@@ -4,7 +4,7 @@
 
 use gol::auth::password::{PASSKEY_ONLY_SENTINEL, generate_opaque_token, hash_password};
 use gol::authz::{Decision, Policy, require};
-use gol::db::{Database, SqlValue};
+use gol::db::{Database, SqlDialect, SqlValue};
 use gol::error::{GolError, Result, ValidationErrors};
 use gol::validation::{Validate, finish_validation, is_valid_email};
 use serde::{Deserialize, Serialize};
@@ -220,16 +220,59 @@ pub async fn grant_mailbox_access(
         return finish_validation(errors);
     };
 
+    if db
+        .query_one(
+            "SELECT id FROM users WHERE id = ? AND deleted_at IS NULL",
+            &[SqlValue::from(input.user_id.as_str())],
+        )
+        .await?
+        .is_none()
+    {
+        return Err(GolError::NotFound("active account not found".to_owned()));
+    }
+    if db
+        .query_one(
+            "SELECT id FROM mailboxes WHERE id = ?",
+            &[SqlValue::from(mailbox_id)],
+        )
+        .await?
+        .is_none()
+    {
+        return Err(GolError::NotFound("mailbox not found".to_owned()));
+    }
+
+    let sql = match db.dialect() {
+        SqlDialect::Mysql => {
+            "INSERT INTO mailbox_members (mailbox_id, user_id, permission, created_at)
+             VALUES (?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE permission = VALUES(permission)"
+        }
+        SqlDialect::Sqlite | SqlDialect::Postgres => {
+            "INSERT INTO mailbox_members (mailbox_id, user_id, permission, created_at)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(mailbox_id, user_id) DO UPDATE SET permission = excluded.permission"
+        }
+    };
     db.execute(
-        "INSERT INTO mailbox_members (mailbox_id, user_id, permission, created_at)
-         VALUES (?, ?, ?, ?)
-         ON CONFLICT(mailbox_id, user_id) DO UPDATE SET permission = excluded.permission",
+        sql,
         &[
             SqlValue::from(mailbox_id),
             SqlValue::from(input.user_id.as_str()),
             SqlValue::from(perm.as_str()),
             SqlValue::from(now_unix),
         ],
+    )
+    .await?;
+    let shared = db
+        .query_one(
+            "SELECT COUNT(*) AS count FROM mailbox_members WHERE mailbox_id = ?",
+            &[SqlValue::from(mailbox_id)],
+        )
+        .await?
+        .is_some_and(|row| row.i64("count").unwrap_or(0) > 1);
+    db.execute(
+        "UPDATE mailboxes SET is_shared = ? WHERE id = ?",
+        &[SqlValue::from(shared), SqlValue::from(mailbox_id)],
     )
     .await?;
     Ok(())
@@ -249,6 +292,20 @@ pub async fn revoke_mailbox_access(
             &[SqlValue::from(mailbox_id), SqlValue::from(user_id)],
         )
         .await?;
+    if deleted > 0 {
+        let shared = db
+            .query_one(
+                "SELECT COUNT(*) AS count FROM mailbox_members WHERE mailbox_id = ?",
+                &[SqlValue::from(mailbox_id)],
+            )
+            .await?
+            .is_some_and(|row| row.i64("count").unwrap_or(0) > 1);
+        db.execute(
+            "UPDATE mailboxes SET is_shared = ? WHERE id = ?",
+            &[SqlValue::from(shared), SqlValue::from(mailbox_id)],
+        )
+        .await?;
+    }
     Ok(deleted > 0)
 }
 
