@@ -20,7 +20,12 @@ pub fn render_calendar_page(
     for (idx, e) in events.iter().enumerate() {
         let dc = dot_cls[idx % dot_cls.len()];
         let loc = e.location.as_deref().unwrap_or("");
-        let reminder_options = reminder_options(e.reminder_minutes);
+        let reminder_icon = if e.reminder_minutes > 0 {
+            ICO_BELL_FILLED
+        } else {
+            ICO_BELL
+        };
+        let reminder_options = reminder_options();
         agenda.push_str(&format!(
             r#"<div class="agenda-item" data-event-id="{id}" data-start-ts="{start}">
   <span class="agenda-item-dot {dc}"></span>
@@ -29,7 +34,10 @@ pub fn render_calendar_page(
     <div class="agenda-item-title">{title}</div>
     <div class="agenda-item-sub"><span data-ts="{start}"></span>{loc_sep}{loc}</div>
   </div>
-  <select class="agenda-reminder-select" data-reminder-event="{id}" aria-label="Event reminder">{reminder_options}</select>
+  <div class="calendar-reminder-picker" data-reminder-picker data-reminder-event="{id}" data-reminder-value="{minutes}">
+    <button type="button" class="ico-btn sm reminder-trigger" data-reminder-open aria-haspopup="menu" aria-expanded="false" aria-label="Set event reminder" title="Set event reminder">{reminder_icon}</button>
+    <div class="reminder-menu" role="menu" aria-label="Choose reminder" data-reminder-menu hidden>{reminder_options}</div>
+  </div>
   <button type="button" class="ico-btn sm danger" data-delete-event="{id}" title="Delete event" aria-label="Delete event">{ICO_TRASH}</button>
 </div>"#,
             id = encode_text(&e.id),
@@ -37,6 +45,8 @@ pub fn render_calendar_page(
             title = encode_text(&e.title),
             loc_sep = if loc.is_empty() { "" } else { " · " },
             loc = encode_text(loc),
+            minutes = e.reminder_minutes,
+            reminder_icon = reminder_icon,
             reminder_options = reminder_options,
         ));
     }
@@ -68,7 +78,11 @@ pub fn render_calendar_page(
       <div class="fan-nl-input-row">
         {ICO_CALENDAR}
         <input class="fan-nl-input" id="fan-nl-input" type="text" placeholder='Try "Lunch with Dana tomorrow 12pm at Cafe" and press Enter…' autocomplete="off">
-        <select class="agenda-reminder-select" id="cal-reminder-picker" aria-label="New event reminder">{new_reminder_options}</select>
+        <div class="calendar-reminder-picker" data-reminder-picker data-reminder-value="0">
+          <input type="hidden" id="cal-reminder-picker" value="0">
+          <button type="button" class="ico-btn sm reminder-trigger" data-reminder-open aria-haspopup="menu" aria-expanded="false" aria-label="Set event reminder" title="Set event reminder">{ICO_BELL}</button>
+          <div class="reminder-menu" role="menu" aria-label="Choose reminder" data-reminder-menu hidden>{new_reminder_options}</div>
+        </div>
         <button type="submit" class="ico-btn sm accent-pill" title="Add event" aria-label="Add event">{ICO_PLUS}</button>
       </div>
       <div class="fan-tokens" id="fan-tokens">
@@ -139,23 +153,22 @@ pub fn render_calendar_page(
         events_json = encode_text(&events_json),
         booking_user_slug = encode_text(booking_user_slug),
         availability_default = encode_text(&availability_default),
-        new_reminder_options = reminder_options(0),
+        new_reminder_options = reminder_options(),
     );
     render_shell_page(ctx, "Calendar", &content)
 }
 
-fn reminder_options(selected: u8) -> String {
+fn reminder_options() -> String {
     let mut options = String::new();
     for (minutes, label) in [
-        (0_u8, "None"),
-        (5, "5 min"),
-        (10, "10 min"),
-        (30, "30 min"),
-        (60, "60 min"),
+        ("0", "None"),
+        ("5", "5 min"),
+        ("10", "10 min"),
+        ("30", "30 min"),
+        ("60", "60 min"),
     ] {
-        let selected_attr = if minutes == selected { " selected" } else { "" };
         options.push_str(&format!(
-            r#"<option value="{minutes}"{selected_attr}>{label}</option>"#
+            r#"<button type="button" role="menuitemradio" aria-checked="false" data-reminder-choice="{minutes}">{label}</button>"#
         ));
     }
     options

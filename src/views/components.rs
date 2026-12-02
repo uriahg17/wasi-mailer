@@ -22,14 +22,14 @@ pub fn form_row(label: &str, hint: &str, control: &str) -> String {
     )
 }
 
-/// Renders a checkbox toggle control.
+/// Renders a switch control.
 #[must_use]
 pub fn toggle(name: &str, checked: bool, label: &str) -> String {
     format!(
-        r#"<label class="settings-toggle"><input type="checkbox" name="{}"{}><span>{}</span></label>"#,
+        r#"<label class="toggle"><input type="checkbox" role="switch" aria-label="{}" name="{}"{}><span class="toggle-track" aria-hidden="true"></span></label>"#,
+        encode_text(label),
         encode_text(name),
         if checked { " checked" } else { "" },
-        encode_text(label),
     )
 }
 

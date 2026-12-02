@@ -235,11 +235,11 @@ pub fn render_admin_section_page(
     <div class="settings-form-row"><label for="spam-threshold">Spam threshold</label><input class="input" id="spam-threshold" name="threshold" type="number" min="0" max="100" step="0.5" value="5"></div>
     <div class="settings-form-row"><label for="spam-reject">Reject threshold (optional)</label><input class="input" id="spam-reject" name="reject_threshold" type="number" min="0" max="1000" step="0.5" placeholder="Off"></div>
     <fieldset class="settings-stack"><legend>Analyzers</legend>
-      <label><input type="checkbox" name="analyzer_auth_results" checked> SPF / DKIM / DMARC results</label>
-      <label><input type="checkbox" name="analyzer_headers" checked> Header and subject heuristics</label>
-      <label><input type="checkbox" name="analyzer_content" checked> Content and URL signals</label>
-      <label><input type="checkbox" name="analyzer_sender_reputation" checked> Sender reputation</label>
-      <label><input type="checkbox" name="analyzer_bayesian" checked> Bayesian classification</label>
+      <div class="settings-form-row settings-toggle-row"><div><label id="analyzer-auth-label" for="analyzer-auth">SPF / DKIM / DMARC results</label><p>Score messages using authentication results.</p></div><label class="toggle"><input id="analyzer-auth" type="checkbox" name="analyzer_auth_results" checked role="switch" aria-labelledby="analyzer-auth-label"><span class="toggle-track" aria-hidden="true"></span></label></div>
+      <div class="settings-form-row settings-toggle-row"><div><label id="analyzer-headers-label" for="analyzer-headers">Header and subject heuristics</label><p>Check message headers and subject patterns.</p></div><label class="toggle"><input id="analyzer-headers" type="checkbox" name="analyzer_headers" checked role="switch" aria-labelledby="analyzer-headers-label"><span class="toggle-track" aria-hidden="true"></span></label></div>
+      <div class="settings-form-row settings-toggle-row"><div><label id="analyzer-content-label" for="analyzer-content">Content and URL signals</label><p>Inspect message content and linked destinations.</p></div><label class="toggle"><input id="analyzer-content" type="checkbox" name="analyzer_content" checked role="switch" aria-labelledby="analyzer-content-label"><span class="toggle-track" aria-hidden="true"></span></label></div>
+      <div class="settings-form-row settings-toggle-row"><div><label id="analyzer-reputation-label" for="analyzer-reputation">Sender reputation</label><p>Use sender history as a scoring signal.</p></div><label class="toggle"><input id="analyzer-reputation" type="checkbox" name="analyzer_sender_reputation" checked role="switch" aria-labelledby="analyzer-reputation-label"><span class="toggle-track" aria-hidden="true"></span></label></div>
+      <div class="settings-form-row settings-toggle-row"><div><label id="analyzer-bayesian-label" for="analyzer-bayesian">Bayesian classification</label><p>Learn from spam and not-spam feedback.</p></div><label class="toggle"><input id="analyzer-bayesian" type="checkbox" name="analyzer_bayesian" checked role="switch" aria-labelledby="analyzer-bayesian-label"><span class="toggle-track" aria-hidden="true"></span></label></div>
     </fieldset>
     <div class="settings-actions"><span id="admin-spam-status" role="status"></span><button class="pill-btn primary" type="submit">Save policy</button></div>
   </form>
@@ -255,7 +255,7 @@ pub fn render_admin_section_page(
             "Backups",
             r#"<section class="card settings-section"><header><h2>Scheduled backups</h2><p>Daily backups are stored as <code>backups/&lt;id&gt;.json</code> in the configured object store.</p></header>
   <form id="admin-backup-settings-form" class="settings-stack">
-    <label><input type="checkbox" name="enabled"> Enable daily backups</label>
+    <div class="settings-form-row settings-toggle-row"><div><label id="backup-enabled-label" for="backup-enabled">Enable daily backups</label><p>Store a scheduled backup each day.</p></div><label class="toggle"><input id="backup-enabled" type="checkbox" name="enabled" role="switch" aria-labelledby="backup-enabled-label"><span class="toggle-track" aria-hidden="true"></span></label></div>
     <div class="settings-form-row"><label for="backup-retention-days">Retention in days</label><input class="input" id="backup-retention-days" name="retention_days" type="number" min="1" max="3650" value="30"></div>
     <div class="settings-actions"><span id="admin-backup-settings-status" role="status"></span><button class="pill-btn primary" type="submit">Save settings</button><button class="pill-btn" id="admin-backup-create" type="button">Create now</button></div>
   </form>
@@ -384,7 +384,7 @@ pub fn render_admin_section_page(
   <header><h2>Mailbox assistant settings</h2><p>Choose which tools the assistant may use. Sending requires approval by default.</p></header>
   <form id="agent-mailbox-form" class="settings-stack">
     <div class="settings-form-row"><label for="agent-mailbox-select">Mailbox</label><select class="input" id="agent-mailbox-select" name="mailbox_id" required></select></div>
-    <label><input type="checkbox" name="enabled" checked> Enable assistant for this mailbox</label>
+    <div class="settings-form-row settings-toggle-row"><div><label id="agent-mailbox-enabled-label" for="agent-mailbox-enabled">Enable assistant for this mailbox</label><p>Allow the assistant to use this mailbox’s tools.</p></div><label class="toggle"><input id="agent-mailbox-enabled" type="checkbox" name="enabled" checked role="switch" aria-labelledby="agent-mailbox-enabled-label"><span class="toggle-track" aria-hidden="true"></span></label></div>
     <div class="settings-form-row"><label for="agent-mailbox-instructions">Instructions</label><textarea class="input" id="agent-mailbox-instructions" name="instructions" rows="4" maxlength="4000" placeholder="Additional guidance for this mailbox"></textarea></div>
     <fieldset class="settings-stack"><legend>Allowed tools</legend>
       <label><input type="checkbox" name="allowed_tools" value="search_messages" checked> Search messages</label>
@@ -396,7 +396,7 @@ pub fn render_admin_section_page(
       <label><input type="checkbox" name="allowed_tools" value="create_event" checked> Create calendar events</label>
       <label><input type="checkbox" name="allowed_tools" value="search_contacts" checked> Search contacts</label>
     </fieldset>
-    <label><input type="checkbox" name="require_approval_before_send" checked> Require approval before sending</label>
+    <div class="settings-form-row settings-toggle-row"><div><label id="agent-require-approval-label" for="agent-require-approval">Require approval before sending</label><p>Review and approve messages before they are sent.</p></div><label class="toggle"><input id="agent-require-approval" type="checkbox" name="require_approval_before_send" checked role="switch" aria-labelledby="agent-require-approval-label"><span class="toggle-track" aria-hidden="true"></span></label></div>
     <div class="settings-actions"><button class="pill-btn primary" type="submit">Save mailbox settings</button><span id="agent-mailbox-status" role="status"></span></div>
   </form>
 </section>"#
@@ -659,7 +659,7 @@ pub fn render_admin_mailbox_detail_page(
         r#"<main class="pane page-pane"><div class="page-head"><div class="page-head-left"><a class="pill-btn" href="/mailboxes">← Mailboxes</a><h1 class="page-title">{address}</h1></div></div>
 <div class="page-scroll"><section class="card settings-section"><header><h2>{display_name}</h2><p>{address}</p></header>
 <div id="admin-mailbox-detail" data-mailbox-id="{id}">
-<section class="settings-block"><h3>Catch-all</h3><label class="settings-toggle"><input id="admin-mailbox-catchall" type="checkbox" {checked}> Deliver unmatched domain mail to this mailbox</label><button class="pill-btn" id="admin-mailbox-catchall-save" type="button">Save catch-all</button></section>
+<section class="settings-block"><h3>Catch-all</h3><div class="settings-form-row settings-toggle-row"><div><label id="admin-mailbox-catchall-label" for="admin-mailbox-catchall">Deliver unmatched domain mail to this mailbox</label><p>Accept messages that do not match a named mailbox.</p></div><label class="toggle"><input id="admin-mailbox-catchall" type="checkbox" {checked} role="switch" aria-labelledby="admin-mailbox-catchall-label"><span class="toggle-track" aria-hidden="true"></span></label></div><button class="pill-btn" id="admin-mailbox-catchall-save" type="button">Save catch-all</button></section>
 <section class="settings-block"><h3>Aliases</h3><form id="admin-mailbox-alias-form" class="settings-inline"><input class="input" name="address" type="email" placeholder="alias@example.test" required><input class="input" name="display_name" placeholder="Display name"><button class="pill-btn primary" type="submit">Add alias</button></form><div id="admin-mailbox-alias-list" class="settings-list"></div></section>
 <section class="settings-block"><h3>Sharing access</h3><form id="admin-mailbox-acl-form" class="settings-inline"><select class="input" name="user_id" required>{options}</select><select class="input" name="permission"><option value="read_only">Read only</option><option value="send_on_behalf">Send on behalf</option><option value="send_as">Send as</option><option value="full_access">Full access</option></select><button class="pill-btn primary" type="submit">Grant</button></form><div id="admin-mailbox-acl-list" class="settings-list"></div></section>
 <section class="settings-block danger-zone"><h3>Delete mailbox</h3><p>Type <code>{address}</code> to permanently delete this mailbox and its contents.</p><form id="admin-mailbox-delete-form"><input class="input" name="confirm_address" autocomplete="off" placeholder="Type the mailbox address" required><button class="pill-btn danger" type="submit">Delete mailbox</button></form></section>

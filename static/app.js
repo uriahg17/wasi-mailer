@@ -113,6 +113,8 @@
     clip: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>',
     eye: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>',
     download: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+    bell: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9"/><path d="M10 21h4"/></svg>',
+    bellFilled: '<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 7-3 9h18c0-2-3-2-3-9z"/><path d="M10 21h4" fill="none"/></svg>',
   };
 
   function toast(msg) {
@@ -729,16 +731,70 @@
     if (prev) prev.onclick = () => { viewMonth--; if (viewMonth < 0) { viewMonth = 11; viewYear--; } renderGrid(); };
     if (next) next.onclick = () => { viewMonth++; if (viewMonth > 11) { viewMonth = 0; viewYear++; } renderGrid(); };
     if (today) today.onclick = () => { const n = new Date(); viewYear = n.getFullYear(); viewMonth = n.getMonth(); renderGrid(); };
-    document.querySelectorAll("[data-reminder-event]").forEach((select) => {
-      select.addEventListener("change", async () => {
-        const response = await fetch(`/api/calendar/events/${encodeURIComponent(select.dataset.reminderEvent)}/reminder`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ reminder_minutes: Number(select.value) }),
+    const reminderLabel = (minutes) => minutes === 0 ? "None" : `${minutes} min`;
+    const updateReminderPicker = (picker, minutes) => {
+      picker.dataset.reminderValue = String(minutes);
+      const trigger = picker.querySelector("[data-reminder-open]");
+      const value = picker.querySelector("#cal-reminder-picker");
+      if (value) value.value = String(minutes);
+      trigger.innerHTML = minutes ? ICO.bellFilled : ICO.bell;
+      trigger.classList.toggle("has-reminder", minutes > 0);
+      trigger.title = minutes ? `Reminder: ${reminderLabel(minutes)}` : "Set event reminder";
+      trigger.setAttribute("aria-label", trigger.title);
+      picker.querySelectorAll("[data-reminder-choice]").forEach((option) => {
+        option.setAttribute("aria-checked", String(Number(option.dataset.reminderChoice) === minutes));
+        option.classList.toggle("selected", Number(option.dataset.reminderChoice) === minutes);
+      });
+    };
+    document.querySelectorAll("[data-reminder-picker]").forEach((picker) => {
+      const menu = picker.querySelector("[data-reminder-menu]");
+      const trigger = picker.querySelector("[data-reminder-open]");
+      updateReminderPicker(picker, Number(picker.dataset.reminderValue || 0));
+      trigger.addEventListener("click", () => {
+        document.querySelectorAll("[data-reminder-menu]").forEach((other) => {
+          if (other !== menu) {
+            other.hidden = true;
+            other.parentElement.querySelector("[data-reminder-open]")?.setAttribute("aria-expanded", "false");
+          }
         });
-        if (!response.ok) toast("Could not update reminder");
+        menu.hidden = !menu.hidden;
+        trigger.setAttribute("aria-expanded", String(!menu.hidden));
+      });
+      menu.addEventListener("click", async (event) => {
+        const choice = event.target.closest("[data-reminder-choice]");
+        if (!choice) return;
+        const minutes = Number(choice.dataset.reminderChoice);
+        if (picker.dataset.reminderEvent) {
+          const response = await fetch(`/api/calendar/events/${encodeURIComponent(picker.dataset.reminderEvent)}/reminder`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ reminder_minutes: minutes }),
+          });
+          if (!response.ok) {
+            toast("Could not update reminder");
+            return;
+          }
+        }
+        updateReminderPicker(picker, minutes);
+        menu.hidden = true;
+        trigger.setAttribute("aria-expanded", "false");
       });
     });
+    if (!window.__reminderDismissBound) {
+      window.__reminderDismissBound = true;
+      document.addEventListener("click", (event) => {
+        if (event.target.closest(".calendar-reminder-picker")) return;
+        document.querySelectorAll("[data-reminder-menu]").forEach((menu) => {
+          menu.hidden = true;
+          menu.parentElement.querySelector("[data-reminder-open]")?.setAttribute("aria-expanded", "false");
+        });
+      });
+      document.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape") return;
+        document.querySelectorAll("[data-reminder-menu]").forEach((menu) => { menu.hidden = true; });
+        document.querySelectorAll("[data-reminder-open]").forEach((button) => button.setAttribute("aria-expanded", "false"));
+      });
+    }
 
     // Natural Language Quick-Add
     const nlInput = document.getElementById("fan-nl-input");

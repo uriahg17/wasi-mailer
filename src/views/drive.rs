@@ -148,21 +148,24 @@ pub fn render_drive_page(
     } else {
         ""
     };
+    let storage_label = format!("{} of unlimited used", format_storage_size(storage_used));
 
     let content = format!(
         r#"<main class="pane page-pane">
-  <div class="page-head">
-    <div class="page-head-left">
+  <div class="page-head drive-page-head">
+    <div class="drive-title-group">
       <h1 class="page-title">Drive</h1>
       <span class="count-pill">{cnt}</span>
-      <div class="seg-pills" style="margin-left:8px">
+    </div>
+    <div class="drive-filter-scroll">
+      <div class="seg-pills">
         <button type="button" class="seg-btn active" data-drive-filter="all">All</button>
         <button type="button" class="seg-btn" data-drive-filter="images">Images</button>
         <button type="button" class="seg-btn" data-drive-filter="docs">Docs</button>
         <button type="button" class="seg-btn" data-drive-filter="data">Data</button>
       </div>
     </div>
-  <div class="page-head-right">
+  <div class="page-head-right drive-controls">
       <button type="button" class="ico-btn" id="drive-new-folder" title="New folder" aria-label="New folder">{ICO_FOLDER_PLUS}</button>
       <div class="seg-pills" role="group" aria-label="View mode">
         <button type="button" class="seg-btn active" data-drive-view="grid" title="Card gallery" aria-label="Grid view">{ICO_GRID}</button>
@@ -173,8 +176,8 @@ pub fn render_drive_page(
     </div>
   </div>
   <nav class="drive-breadcrumbs" aria-label="Drive breadcrumbs">{breadcrumbs}</nav>
-  <div class="drive-storage-meter" aria-label="Storage usage">
-    <span>{storage_used} used</span><div class="drive-storage-track"><span style="width:{storage_percent}%"></span></div>
+  <div class="drive-storage-meter" aria-label="{storage_label}">
+    <span class="drive-storage-label">{storage_label}</span><div class="drive-storage-track" aria-hidden="true"><span style="width:{storage_percent}%;min-width:{storage_min_width}"></span></div>
   </div>
   <div class="drive-bulk-bar" id="drive-bulk-bar" hidden>
     <span id="drive-selection-count">0 selected</span>
@@ -212,10 +215,31 @@ pub fn render_drive_page(
         breadcrumbs = crumb_html,
         folder_cards = folder_cards,
         folder_rows = folder_rows,
-        storage_used = format_bytes(storage_used),
+        storage_label = storage_label,
         storage_percent =
             (storage_used as f64 / (5.0 * 1024.0 * 1024.0 * 1024.0) * 100.0).min(100.0),
+        storage_min_width = if storage_used > 0 { "2px" } else { "0" },
         current_folder = encode_text(current_folder.unwrap_or("")),
     );
     render_shell_page(ctx, "Drive", &content)
+}
+
+fn format_storage_size(bytes: u64) -> String {
+    let units = ["KB", "MB", "GB", "TB"];
+    let mut value = bytes as f64 / 1024.0;
+    let mut unit = units[0];
+    for next_unit in units.iter().skip(1) {
+        if value < 1024.0 {
+            break;
+        }
+        value /= 1024.0;
+        unit = next_unit;
+    }
+    let rounded = value.round();
+    let display = if (value - rounded).abs() < 0.05 {
+        format!("{rounded:.0}")
+    } else {
+        format!("{value:.1}")
+    };
+    format!("{display} {unit}")
 }

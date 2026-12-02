@@ -581,7 +581,65 @@ body.sidebar-mini .shortcuts-trigger .kbd { display: none; }
 }
 .settings-form-row label { font-size: 13px; font-weight: 550; }
 .settings-form-row p { margin: 4px 0 0; color: var(--muted); font-size: 11px; }
+.settings-section select.input,
+.settings-block select.input {
+  max-width: min(320px, 100%);
+}
+.settings-section .settings-stack select.input,
+.settings-block .settings-stack select.input {
+  width: min(320px, 100%);
+  justify-self: end;
+}
+.settings-form-row > select.input,
+.settings-form-row > div > select.input,
+.settings-form-row > label > select.input {
+  width: min(320px, 100%);
+  justify-self: end;
+}
+.settings-toggle-row { grid-template-columns: minmax(0, 1fr) minmax(150px, 1fr); }
+.settings-toggle-row .toggle { justify-self: end; }
 .settings-toggle { display: inline-flex; align-items: center; gap: 9px; font-size: 13px; }
+.toggle {
+  position: relative;
+  display: inline-flex;
+  width: 38px;
+  height: 22px;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+.toggle input[type="checkbox"] {
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  opacity: 0;
+}
+.toggle-track {
+  position: relative;
+  display: block;
+  width: 38px;
+  height: 22px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--surface-3);
+  transition: background 120ms ease, border-color 120ms ease;
+}
+.toggle-track::after {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--muted);
+  content: "";
+  transition: transform 120ms ease, background 120ms ease;
+}
+.toggle input:checked + .toggle-track { border-color: var(--accent); background: var(--accent); }
+.toggle input:checked + .toggle-track::after { transform: translateX(16px); background: #fff; }
+.toggle input:focus-visible + .toggle-track { outline: 2px solid var(--accent-text); outline-offset: 2px; }
 .settings-segmented { display: inline-flex; gap: 3px; padding: 3px; border: 1px solid var(--border); border-radius: 9px; }
 .settings-segmented button { padding: 5px 10px; border: 0; border-radius: 6px; color: var(--muted); background: transparent; cursor: pointer; }
 .settings-segmented button.selected { color: var(--text); background: var(--surface-raised); }
@@ -589,6 +647,7 @@ body.sidebar-mini .shortcuts-trigger .kbd { display: none; }
 .settings-actions { display: flex; align-items: center; justify-content: flex-end; gap: 10px; margin-top: 8px; color: var(--muted); font-size: 12px; }
 .settings-inline { display: flex; align-items: center; gap: 9px; }
 .settings-inline .input { flex: 1; min-width: 0; }
+.settings-inline select.input { flex: 0 1 auto; max-width: min(320px, 100%); }
 .settings-list { display: grid; gap: 2px; }
 .settings-list-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 11px 0; border-top: 1px solid var(--border); font-size: 13px; }
 .settings-subnav { display: flex; flex-wrap: wrap; gap: 7px; margin: 12px 0 22px; padding-bottom: 12px; border-bottom: 1px solid var(--border); }
@@ -632,6 +691,7 @@ body.sidebar-mini .shortcuts-trigger .kbd { display: none; }
 @media (max-width: 600px) {
   #admin-create-user-form .admin-create-user-row { grid-template-columns: 1fr; }
   .settings-form-row { grid-template-columns: 1fr; gap: 10px; }
+  .settings-form-row.settings-toggle-row { grid-template-columns: minmax(0, 1fr) auto; }
   .settings-inline { align-items: stretch; flex-direction: column; }
   .settings-scopes { grid-template-columns: 1fr; }
   .settings-list-row { align-items: flex-start; }
@@ -1406,6 +1466,18 @@ body.ai-expanded .ai-foot-inner {
 }
 .page-head-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .page-title { margin: 0; font-size: 15px; font-weight: 600; letter-spacing: -0.01em; color: var(--text); }
+.drive-page-head {
+  height: auto;
+  min-height: 52px;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 12px;
+}
+.drive-title-group { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.drive-filter-scroll { min-width: 0; overflow-x: auto; scrollbar-width: none; }
+.drive-filter-scroll::-webkit-scrollbar { display: none; }
+.drive-filter-scroll .seg-pills { width: max-content; white-space: nowrap; }
+.drive-controls { justify-self: end; gap: 4px; }
 .count-pill {
   font-size: 11px;
   font-weight: 600;
@@ -1835,15 +1907,39 @@ body:not(.crm-inspector-open) .crm-layout { grid-template-columns: 204px minmax(
 .agenda-item-body { flex: 1; min-width: 0; }
 .agenda-item-title { font-size: 13px; font-weight: 600; color: var(--text); }
 .agenda-item-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
-.agenda-reminder-select {
-  max-width: 76px;
-  padding: 4px 6px;
+.calendar-reminder-picker { position: relative; display: inline-flex; flex-shrink: 0; }
+.reminder-trigger { color: var(--muted); }
+.reminder-trigger.has-reminder { color: var(--accent-text); background: color-mix(in srgb, var(--accent) 12%, var(--surface)); }
+.reminder-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 30;
+  display: grid;
+  min-width: 116px;
+  padding: 4px;
   border: 1px solid var(--border);
-  border-radius: 7px;
+  border-radius: 9px;
   background: var(--surface);
-  color: var(--muted);
-  font-size: 10px;
+  box-shadow: var(--shadow-md);
 }
+.reminder-menu[hidden] { display: none; }
+.reminder-menu button {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  min-height: 30px;
+  padding: 5px 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+.reminder-menu button:hover, .reminder-menu button.selected { background: var(--hover); color: var(--text); }
 
 /* =========================================================
    DRIVE — D2 + D3 Hybrid Gallery Grid & Dense Linear List
@@ -2712,8 +2808,9 @@ input[type="file"]::file-selector-button:hover { background: var(--hover); color
 }
 .drive-breadcrumbs { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 12px 0; color: var(--muted); font-size: 12px; }
 .drive-breadcrumbs a { color: var(--text-2); text-decoration: none; }
-.drive-storage-meter { display: flex; align-items: center; gap: 12px; width: min(320px, 100%); margin: 12px 0; color: var(--muted); font-size: 11px; }
-.drive-storage-track { flex: 1; height: 5px; overflow: hidden; border-radius: 99px; background: var(--surface-3); }
+.drive-storage-meter { display: grid; gap: 6px; width: min(320px, 100%); margin: 12px 0; color: var(--muted); font-size: 11px; }
+.drive-storage-label { white-space: nowrap; }
+.drive-storage-track { width: 100%; height: 3px; overflow: hidden; border-radius: 99px; background: var(--border); }
 .drive-storage-track span { display: block; height: 100%; border-radius: inherit; background: var(--accent); }
 .drive-folder-card { display: flex; align-items: center; gap: 7px; min-width: 0; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); }
 .drive-folder-open { display: flex; flex: 1; align-items: center; gap: 9px; min-width: 0; color: var(--text); text-decoration: none; font-size: 13px; }
@@ -2747,6 +2844,15 @@ input[type="file"]::file-selector-button:hover { background: var(--hover); color
 .public-share-text-preview { max-height: min(60vh, 520px); overflow: auto; margin: 18px 0; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.5; }
 .public-share-page form { display: grid; gap: 12px; max-width: 360px; margin-top: 20px; }
 @media (max-width: 700px) {
+  .drive-page-head {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-rows: auto auto;
+    gap: 6px;
+    padding: 8px 12px;
+  }
+  .drive-title-group { grid-column: 1; grid-row: 1; }
+  .drive-controls { grid-column: 2; grid-row: 1; }
+  .drive-filter-scroll { grid-column: 1 / -1; grid-row: 2; width: 100%; }
   .drive-bulk-bar { position: fixed; top: auto; right: 12px; bottom: 12px; left: 12px; justify-content: space-between; width: auto; }
   .drive-upload-progress { right: 12px; bottom: 70px; left: 12px; width: auto; }
 }
