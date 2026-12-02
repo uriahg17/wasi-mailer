@@ -45,6 +45,25 @@
   }
   applyTheme();
 
+  /* 1b. Responsive Viewport Sync (Desktop full/mini, Tablet auto-mini, Mobile hamburger drawer) */
+  let userSidebarPref = localStorage.getItem("mg_sidebar_mini");
+  function syncViewportMode() {
+    const w = window.innerWidth;
+    if (w <= 767) {
+      document.body.classList.remove("sidebar-mini");
+    } else if (w <= 1099) {
+      document.body.classList.remove("drawer-open");
+      if (userSidebarPref !== "expanded-tablet") {
+        document.body.classList.add("sidebar-mini");
+      }
+    } else {
+      document.body.classList.remove("drawer-open", "reader-open");
+      document.body.classList.toggle("sidebar-mini", userSidebarPref === "1");
+    }
+  }
+  syncViewportMode();
+  window.addEventListener("resize", syncViewportMode);
+
   /* Format timestamps & time-only labels */
   function formatTimestamps() {
     document.querySelectorAll("[data-ts]").forEach((el) => {
@@ -170,6 +189,7 @@
 
       let html = '<div class="reader-toolbar">';
       html += '<div class="reader-toolbar-left">';
+      html += '<button type="button" class="ico-btn sm reader-back-btn" id="reader-back-btn" title="Back to inbox" aria-label="Back to inbox"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg></button>';
       html += '<button type="button" class="ico-btn sm" data-msg-action="archive" data-msg-id="' + esc(s.id) + '" title="Archive">' + ICO.archive + "</button>";
       html += '<button type="button" class="ico-btn sm danger" data-msg-action="trash" data-msg-id="' + esc(s.id) + '" title="Delete">' + ICO.trash + "</button>";
       html += '<button type="button" class="ico-btn sm" data-msg-action="toggle-read" data-msg-id="' + esc(s.id) + '" data-is-read="' + (s.is_read ? "1" : "0") + '" title="' + (s.is_read ? "Mark unread" : "Mark read") + '">' + (s.is_read ? ICO.mail : ICO.mailOpen) + "</button>";
@@ -712,6 +732,29 @@
         if (r.ok) toast("Branding saved");
       };
     }
+    const createUserForm = document.getElementById("admin-create-user-form");
+    if (createUserForm) {
+      createUserForm.onsubmit = async (e) => {
+        e.preventDefault();
+        const fd = new FormData(createUserForm);
+        const r = await fetch("/api/admin/users", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            display_name: fd.get("display_name"),
+            email: fd.get("email"),
+            role: fd.get("role") || "member",
+            password: fd.get("password") || null,
+          }),
+        });
+        if (r.ok) {
+          toast("Account provisioned");
+          pjaxNavigate("/accounts");
+        } else {
+          toast("Could not create account");
+        }
+      };
+    }
     const logoInput = document.getElementById("logo-file-input");
     if (logoInput) {
       logoInput.onchange = async () => {
@@ -922,10 +965,31 @@
       return;
     }
 
-    // Sidebar toggle
+    // Sidebar toggle (Mobile: drawer; Tablet: toggle mini/expanded; Desktop: toggle mini mode)
     if (e.target.closest("[data-sidebar-toggle]")) {
-      if (window.innerWidth <= 780) document.body.classList.toggle("drawer-open");
-      else document.body.classList.toggle("sidebar-collapsed");
+      const w = window.innerWidth;
+      if (w <= 767) {
+        document.body.classList.toggle("drawer-open");
+      } else if (w <= 1099) {
+        const isNowMini = document.body.classList.toggle("sidebar-mini");
+        userSidebarPref = isNowMini ? "1" : "expanded-tablet";
+      } else {
+        const isNowMini = document.body.classList.toggle("sidebar-mini");
+        userSidebarPref = isNowMini ? "1" : "0";
+        localStorage.setItem("mg_sidebar_mini", userSidebarPref);
+      }
+      return;
+    }
+    if (e.target.id === "drawer-backdrop") {
+      document.body.classList.remove("drawer-open");
+      return;
+    }
+    if (e.target.id === "ai-backdrop") {
+      document.body.classList.remove("ai-open", "ai-expanded");
+      return;
+    }
+    if (e.target.closest("#reader-back-btn")) {
+      document.body.classList.remove("reader-open");
       return;
     }
 
@@ -1045,10 +1109,13 @@
       return;
     }
 
-    // Live reader message open
+    // Live reader message open (Desktop: split pane; Tablet & Mobile: single-pane switch to reader)
     const liveLink = e.target.closest("[data-live-msg]");
-    if (liveLink && document.getElementById("live-reader") && window.innerWidth > 780) {
+    if (liveLink && document.getElementById("live-reader")) {
       e.preventDefault();
+      if (window.innerWidth <= 1099) {
+        document.body.classList.add("reader-open");
+      }
       loadMessageIntoReader(liveLink.dataset.liveMsg, false);
       return;
     }
@@ -1219,7 +1286,17 @@
       e.preventDefault();
       openSearchModal(false);
     } else if (e.key === "Escape") {
+      const hadOverlay = document.querySelector(".modal-backdrop.open, .lightbox-backdrop.open");
       document.querySelectorAll(".modal-backdrop.open, .lightbox-backdrop.open").forEach((m) => m.classList.remove("open"));
+      if (!hadOverlay) {
+        if (document.body.classList.contains("ai-open")) {
+          document.body.classList.remove("ai-open", "ai-expanded");
+        } else if (document.body.classList.contains("drawer-open")) {
+          document.body.classList.remove("drawer-open");
+        } else if (document.body.classList.contains("reader-open")) {
+          document.body.classList.remove("reader-open");
+        }
+      }
     }
   });
 

@@ -46,9 +46,9 @@ use crate::repo::{
 };
 use crate::search::search_messages_scoped;
 use crate::views::{
-    ComposePrefill, ShellContext, render_admin_page, render_calendar_page, render_compose_page,
-    render_contacts_page, render_drive_page, render_inbox_page, render_login_page,
-    render_message_page, render_search_page, render_settings_page,
+    ComposePrefill, ShellContext, render_admin_section_page, render_calendar_page,
+    render_compose_page, render_contacts_page, render_drive_page, render_inbox_page,
+    render_login_page, render_message_page, render_search_page, render_settings_page,
 };
 
 const APP_CSS: &str = include_str!("../static/app.css");
@@ -2423,43 +2423,70 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
-    // GET /admin (SSR admin console)
-    let s = Arc::clone(&state);
-    let router = router.get("/admin", move |req| {
-        let s = Arc::clone(&s);
-        async move {
-            let Ok(user) = authenticate(&s, &req).await else {
-                return Redirect::found("/login").into_response();
-            };
-            let users = match list_users(s.db.as_ref(), &user).await {
-                Ok(u) => u,
-                Err(e) => return e.into_response(),
-            };
-            let scope =
-                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
-                    .await
+    // GET /admin and all Mailflare-style Admin & Workspace sub-pages
+    let mut router = router;
+    for &(route_path, section_slug) in &[
+        ("/admin", "admin"),
+        ("/accounts", "accounts"),
+        ("/domains", "domains"),
+        ("/mailboxes", "mailboxes"),
+        ("/routing", "routing"),
+        ("/webhooks", "webhooks"),
+        ("/spam-filter", "spam-filter"),
+        ("/backups", "backups"),
+        ("/branding", "branding"),
+        ("/activity", "activity"),
+        ("/general", "general"),
+        ("/api-keys", "api-keys"),
+        ("/agent", "agent"),
+        ("/licenses", "licenses"),
+    ] {
+        let s = Arc::clone(&state);
+        router = router.get(route_path, move |req| {
+            let s = Arc::clone(&s);
+            async move {
+                let Ok(user) = authenticate(&s, &req).await else {
+                    return Redirect::found("/login").into_response();
+                };
+                let users = match list_users(s.db.as_ref(), &user).await {
+                    Ok(u) => u,
+                    Err(e) => return e.into_response(),
+                };
+                let scope = match resolve_mailbox_scope(
+                    s.db.as_ref(),
+                    &user.id,
+                    MailboxPermission::ReadOnly,
+                )
+                .await
                 {
                     Ok(sc) => sc,
                     Err(e) => return e.into_response(),
                 };
-            let mailboxes = list_accessible_mailboxes(s.db.as_ref(), &user.id)
-                .await
-                .unwrap_or_default();
-            let folders = list_folders(s.db.as_ref(), &scope)
-                .await
-                .unwrap_or_default();
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
-            let ctx = ShellContext {
-                user: &user,
-                mailboxes: &mailboxes,
-                folders: &folders,
-                active_mailbox_id: None,
-                active_nav: "admin",
-                branding: branding.as_ref(),
-            };
-            Html(render_admin_page(&ctx, &users, branding.as_ref())).into_response()
-        }
-    })?;
+                let mailboxes = list_accessible_mailboxes(s.db.as_ref(), &user.id)
+                    .await
+                    .unwrap_or_default();
+                let folders = list_folders(s.db.as_ref(), &scope)
+                    .await
+                    .unwrap_or_default();
+                let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+                let ctx = ShellContext {
+                    user: &user,
+                    mailboxes: &mailboxes,
+                    folders: &folders,
+                    active_mailbox_id: None,
+                    active_nav: "admin",
+                    branding: branding.as_ref(),
+                };
+                Html(render_admin_section_page(
+                    &ctx,
+                    section_slug,
+                    &users,
+                    branding.as_ref(),
+                ))
+                .into_response()
+            }
+        })?;
+    }
 
     // GET /settings (SSR appearance, privacy, and security settings)
     let s = Arc::clone(&state);
