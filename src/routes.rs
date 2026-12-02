@@ -43,8 +43,8 @@ use crate::mfa::{
     regenerate_recovery_codes, register_passkey, verify_and_enable_totp, verify_mfa_or_recovery,
 };
 use crate::outbound::{
-    DraftInput, SendInput, delete_draft, save_draft, send_message, send_message_from_alias,
-    update_draft,
+    DraftInput, SendInput, delete_draft, retry_outbound_job, save_draft, send_message,
+    send_message_from_alias, update_draft,
 };
 use crate::pim::{
     CalendarEventInput, ContactInput, create_calendar_event, create_contact, delete_calendar_event,
@@ -1369,6 +1369,26 @@ async fn handle_ses_inbound(state: &AppState, req: &Request) -> Result<Response>
             .into_response();
     *response.status_mut() = StatusCode::ACCEPTED;
     Ok(response)
+}
+
+async fn enqueue_outbound_message(state: &AppState, message_id: &str) -> Result<()> {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "kind": "outbound",
+            "message_id": message_id
+        }))
+        .map_err(|error| GolError::Internal(format!("serialize outbound job: {error}")))?;
+        state
+            .queue
+            .enqueue("inbound", Bytes::from(payload), Some(message_id))
+            .await?;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let _ = (state, message_id);
+    }
+    Ok(())
 }
 
 async fn handle_relay_inbound(state: &AppState, req: &Request) -> Result<Response> {
@@ -4919,11 +4939,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             .await
             {
                 Ok(res) => {
+                    if let Err(error) = enqueue_outbound_message(&s, &res.id).await {
+                        return error.into_response();
+                    }
                     let _ = s
                         .events
                         .publish(RealtimeEvent {
                             topic: format!("mailbox:{}", input.mailbox_id),
-                            event_type: "message.sent".to_owned(),
+                            event_type: "message.queued".to_owned(),
                             payload: serde_json::json!({
                                 "id": res.id,
                                 "thread_id": res.thread_id,
@@ -4932,21 +4955,66 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                             timestamp: now,
                         })
                         .await;
-                    publish_webhook_event(
-                        &s,
-                        "message.sent",
-                        serde_json::json!({
-                            "id": res.id,
-                            "thread_id": res.thread_id,
-                            "mailbox_id": input.mailbox_id,
-                        }),
-                    )
-                    .await;
                     let mut resp = Json(res).into_response();
-                    *resp.status_mut() = StatusCode::CREATED;
+                    *resp.status_mut() = StatusCode::ACCEPTED;
                     resp
                 }
                 Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // POST /api/outbound/:id/retry
+    let s = Arc::clone(&state);
+    let router = router.post("/api/outbound/:id/retry", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let scope = match resolve_mailbox_scope(
+                s.db.as_ref(),
+                &user.id,
+                MailboxPermission::SendOnBehalf,
+            )
+            .await
+            {
+                Ok(scope) => scope,
+                Err(error) => return error.into_response(),
+            };
+            match retry_outbound_job(s.db.as_ref(), scope.mailbox_ids(), &id, s.clock.now_unix())
+                .await
+            {
+                Ok(true) => {
+                    if let Err(error) = enqueue_outbound_message(&s, &id).await {
+                        return error.into_response();
+                    }
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&user.id),
+                        "outbound.retry",
+                        Some(("outbound_job", &id)),
+                        serde_json::json!({}),
+                    )
+                    .await;
+                    let mut response = Json(serde_json::json!({
+                        "id": id,
+                        "status": "queued"
+                    }))
+                    .into_response();
+                    *response.status_mut() = StatusCode::ACCEPTED;
+                    response
+                }
+                Ok(false) => {
+                    GolError::NotFound("outbound message not found".to_owned()).into_response()
+                }
+                Err(error) => error.into_response(),
             }
         }
     })?;
@@ -5292,7 +5360,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .await
             };
             match send_result {
-                Ok(_) => Redirect::see_other("/inbox?folder=sent").into_response(),
+                Ok(result) => {
+                    if let Err(error) = enqueue_outbound_message(&s, &result.id).await {
+                        return error.into_response();
+                    }
+                    Redirect::see_other("/inbox?folder=sent").into_response()
+                }
                 Err(e) => {
                     let mailboxes = list_accessible_mailboxes(s.db.as_ref(), &user.id)
                         .await

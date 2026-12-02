@@ -896,6 +896,27 @@ body.ai-open.ai-expanded .page-pane {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+.delivery-status-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 7px;
+  padding: 2px 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+  vertical-align: 1px;
+}
+.delivery-status-chip.sent { color: var(--ok); border-color: var(--ok); }
+.delivery-status-chip.sending { color: var(--accent-text); border-color: var(--accent); }
+.delivery-status-chip.failed { color: var(--danger); border-color: var(--danger); }
+.delivery-status-banner { display: inline-flex; align-items: center; gap: 8px; width: fit-content; margin: 0 0 12px; padding: 5px 9px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-2); font-size: 12px; }
+.delivery-status-banner.sent { color: var(--ok); border-color: var(--ok); }
+.delivery-status-banner.sending { color: var(--accent-text); border-color: var(--accent); }
+.delivery-status-banner.failed { color: var(--danger); border-color: var(--danger); }
+.delivery-retry { border: 0; padding: 0; background: transparent; color: inherit; font-size: 14px; font-weight: 700; cursor: pointer; line-height: 1; }
 .msg-snippet {
   font-size: 12px;
   color: var(--muted);

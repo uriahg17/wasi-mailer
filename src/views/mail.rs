@@ -5,6 +5,36 @@ use super::shell::{ShellContext, avatar_tone, format_bytes, initials, render_she
 use crate::repo::{MailboxSummary, MessageDetail, MessageSummary};
 use html_escape::encode_text;
 
+fn delivery_status_chip(message: &MessageSummary, banner: bool) -> String {
+    let Some(status) = message.delivery_status.as_deref() else {
+        return String::new();
+    };
+    let (label, class) = match status {
+        "queued" | "pending" => ("Queued", "queued"),
+        "sending" => ("Sending", "sending"),
+        "sent" => ("Sent", "sent"),
+        "failed" => ("Failed", "failed"),
+        _ => return String::new(),
+    };
+    let wrapper = if banner {
+        "delivery-status-banner"
+    } else {
+        "delivery-status-chip"
+    };
+    let retry = if status == "failed" {
+        format!(
+            r#"<button type="button" class="delivery-retry" data-outbound-retry="{}" aria-label="Retry delivery" title="Retry delivery">↻</button>"#,
+            encode_text(&message.id)
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        r#"<span class="{wrapper} {class}">{label}{retry}</span>"#,
+        class = class
+    )
+}
+
 fn render_message_rows(
     messages: &[MessageSummary],
     mailboxes: &[MailboxSummary],
@@ -73,13 +103,18 @@ fn render_message_rows(
         } else {
             "Mark as read"
         };
+        let delivery_chip = if m.folder_slug == "sent" {
+            delivery_status_chip(m, false)
+        } else {
+            String::new()
+        };
         rows.push_str(&format!(
             r#"<div class="msg-row{unread_cls}" data-msg-row="{id}" data-unread="{is_unread}" data-starred="{is_starred}" data-has-att="{has_att}">
   <label class="row-check-wrap" title="Select"><input type="checkbox" class="row-check" data-msg-check="{id}" aria-label="Select message"></label>
   <button type="button" class="{star_cls}" data-star-btn="{id}" data-starred="{is_starred}" title="Star" aria-label="Star message">{star_ico}</button>
   <a class="msg-link" href="/messages/{id}" data-live-msg="{id}" data-msg-subject="{subject}">
     <span class="msg-sender-line"><span class="msg-sender">{sender}</span>{acct_pill}{att_ico}</span>
-    <span class="msg-subject">{subject}{thread_count}</span>
+    <span class="msg-subject">{subject}{thread_count}{delivery_chip}</span>
     <span class="msg-snippet">{snippet}</span>
   </a>
   <span class="msg-right">
@@ -100,6 +135,7 @@ fn render_message_rows(
             sender = encode_text(sender),
             subject = encode_text(&m.subject),
             thread_count = thread_count,
+            delivery_chip = delivery_chip,
             snippet = encode_text(&m.snippet),
             ts = m.received_at,
         ));
@@ -360,6 +396,11 @@ pub fn render_message_page(
     }
 
     let read_ico = if s.is_read { ICO_MAIL } else { ICO_MAIL_OPEN };
+    let delivery_status = if s.folder_slug == "sent" {
+        delivery_status_chip(s, true)
+    } else {
+        String::new()
+    };
     let status_banner = if s.folder_slug == "spam" {
         format!(
             r#"<div class="message-status-banner spam-banner">{ICO_SHIELD}<span>This message is in Spam.</span><button type="button" data-spam-why data-msg-id="{id}">Why is this spam?</button><button type="button" data-msg-action="not_spam" data-msg-id="{id}">Not spam</button></div>
@@ -405,6 +446,7 @@ pub fn render_message_page(
   </div>
   <div class="reader-scroll">
     <h1 class="reader-subject">{subject}</h1>
+    {delivery_status}
     {status_banner}
     <div class="reader-sender-row">
       <span class="avatar {tone}">{init}</span>

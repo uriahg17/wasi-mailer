@@ -28,6 +28,7 @@ impl Clock for FixedClock {
 
 pub struct Harness {
     pub app: TestApp,
+    pub state: Arc<AppState>,
     pub db: Arc<SqliteDatabase>,
     pub http: Arc<MemoryHttpClient>,
     pub queue: Arc<MemoryQueue>,
@@ -72,9 +73,10 @@ pub async fn setup() -> Harness {
         relay_secret: Some(relay_secret.clone()),
         allowed_origins: vec!["http://localhost:8787".to_owned()],
     });
-    let app = TestApp::new(build_router(state).expect("router"));
+    let app = TestApp::new(build_router(Arc::clone(&state)).expect("router"));
     Harness {
         app,
+        state,
         db,
         http,
         queue,

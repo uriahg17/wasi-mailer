@@ -135,6 +135,8 @@ pub struct MessageSummary {
     pub snoozed_until: Option<i64>,
     /// Received timestamp (Unix seconds).
     pub received_at: i64,
+    /// Outbound delivery status, if this is a sent message.
+    pub delivery_status: Option<String>,
     /// Number of attachments.
     pub attachment_count: u64,
 }
@@ -385,6 +387,7 @@ pub async fn list_messages(
         "SELECT m.id, m.mailbox_id, m.folder_id, f.slug AS folder_slug, m.thread_id,
                 m.sender_name, m.sender_address, m.subject, m.snippet,
                 m.is_read, m.is_starred, m.snoozed_until, m.received_at,
+                (SELECT status FROM outbound_jobs j WHERE j.message_id = m.id) AS delivery_status,
                 (SELECT COUNT(*) FROM attachments a WHERE a.message_id = m.id) AS attachment_count,
                 (SELECT COUNT(*) FROM messages mt WHERE mt.mailbox_id = m.mailbox_id AND mt.thread_id = m.thread_id) AS thread_count
          FROM messages m
@@ -412,6 +415,7 @@ pub async fn list_messages(
             is_starred: row.bool("is_starred")?,
             snoozed_until: row.opt_i64("snoozed_until")?,
             received_at: row.i64("received_at")?,
+            delivery_status: row.opt_text("delivery_status")?,
             attachment_count: u64::try_from(row.i64("attachment_count")?).unwrap_or(0),
         });
     }
@@ -590,6 +594,7 @@ pub async fn list_messages_by_folder(
         "SELECT m.id, m.mailbox_id, m.folder_id, f.slug AS folder_slug, m.thread_id,
                 m.sender_name, m.sender_address, m.subject, m.snippet,
                 m.is_read, m.is_starred, m.snoozed_until, m.received_at,
+                (SELECT status FROM outbound_jobs j WHERE j.message_id = m.id) AS delivery_status,
                 (SELECT COUNT(*) FROM attachments a WHERE a.message_id = m.id) AS attachment_count,
                 (SELECT COUNT(*) FROM messages mt WHERE mt.mailbox_id = m.mailbox_id AND mt.thread_id = m.thread_id) AS thread_count
          FROM messages m
@@ -620,6 +625,7 @@ pub async fn list_messages_by_folder(
             is_starred: row.bool("is_starred")?,
             snoozed_until: row.opt_i64("snoozed_until")?,
             received_at: row.i64("received_at")?,
+            delivery_status: row.opt_text("delivery_status")?,
             attachment_count: u64::try_from(row.i64("attachment_count")?).unwrap_or(0),
         });
     }
@@ -651,7 +657,8 @@ pub async fn get_message_detail_with_options(
         "SELECT m.id, m.mailbox_id, m.folder_id, f.slug AS folder_slug, m.thread_id,
                 m.sender_name, m.sender_address, m.recipient_addresses, m.subject,
                 m.snippet, m.body_text, m.body_html, m.is_read, m.is_starred,
-                m.snoozed_until, m.received_at
+                m.snoozed_until, m.received_at,
+                (SELECT status FROM outbound_jobs j WHERE j.message_id = m.id) AS delivery_status
          FROM messages m
          JOIN folders f ON f.id = m.folder_id
          WHERE m.id = ? AND m.mailbox_id IN ({placeholders})"
@@ -705,6 +712,7 @@ pub async fn get_message_detail_with_options(
         is_starred: row.bool("is_starred")?,
         snoozed_until: row.opt_i64("snoozed_until")?,
         received_at: row.i64("received_at")?,
+        delivery_status: row.opt_text("delivery_status")?,
         attachment_count: attachments.len() as u64,
     };
 

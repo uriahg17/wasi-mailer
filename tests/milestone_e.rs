@@ -115,7 +115,7 @@ async fn admin_creates_users_manages_shared_acls_and_branding_without_license_ga
             &[("cookie", &bob), ("origin", origin)],
         )
         .await;
-    assert_eq!(bob_send.status(), StatusCode::CREATED);
+    assert_eq!(bob_send.status(), StatusCode::ACCEPTED);
 
     // Admin Alice revokes Bob's access to mb_team -> Bob is blocked again
     let revoke = app

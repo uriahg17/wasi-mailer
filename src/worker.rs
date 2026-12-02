@@ -16,6 +16,7 @@ use worker::MessageExt;
 
 use crate::import::process_import_job_chunk;
 use crate::inbound::{InboundJob, ingest_raw_email, process_inbound_job_with_resolver_and_secret};
+use crate::outbound::process_outbound_job;
 use crate::providers::DomainTransportResolver;
 use crate::routes::{AppState, Clock, build_router};
 
@@ -167,6 +168,45 @@ pub async fn queue(
             .get("payload")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload_str)
+            && value.get("kind").and_then(serde_json::Value::as_str) == Some("outbound")
+        {
+            let Some(message_id) = value.get("message_id").and_then(serde_json::Value::as_str)
+            else {
+                msg.ack();
+                continue;
+            };
+            let now = (worker::Date::now().as_millis() / 1_000) as i64;
+            let Some(row) = db
+                .query_one(
+                    "SELECT status, next_attempt_at FROM outbound_jobs WHERE message_id = ?",
+                    &[gol::db::SqlValue::from(message_id)],
+                )
+                .await
+                .ok()
+                .flatten()
+            else {
+                msg.ack();
+                continue;
+            };
+            if row
+                .opt_i64("next_attempt_at")
+                .ok()
+                .flatten()
+                .is_some_and(|due| due > now)
+            {
+                msg.retry();
+                continue;
+            }
+            match process_outbound_job(db.as_ref(), &store, &transport_resolver, message_id, now)
+                .await
+            {
+                Ok(status) if status == "queued" => msg.retry(),
+                Ok(_) => msg.ack(),
+                Err(_) => msg.retry(),
+            }
+            continue;
+        }
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload_str)
             && value.get("kind").and_then(serde_json::Value::as_str) == Some("webhook_retry")
         {

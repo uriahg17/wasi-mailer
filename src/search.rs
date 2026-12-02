@@ -120,6 +120,7 @@ pub async fn search_messages_scoped(
             is_starred: row.bool("is_starred")?,
             snoozed_until: row.opt_i64("snoozed_until")?,
             received_at: row.i64("received_at")?,
+            delivery_status: None,
             attachment_count: u64::try_from(row.i64("attachment_count")?.max(0)).unwrap_or(0),
         });
     }

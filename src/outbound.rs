@@ -130,6 +130,8 @@ pub struct SendResult {
     pub rfc_message_id: String,
     /// Provider receipt ID.
     pub provider_message_id: String,
+    /// Delivery state after the message has been queued.
+    pub status: String,
     /// Object storage key of the archived raw `.eml`.
     pub raw_storage_key: String,
 }
@@ -459,7 +461,7 @@ pub async fn send_message_from_alias(
 async fn send_message_inner(
     db: &dyn Database,
     store: &dyn ObjectStore,
-    resolver: &dyn MailTransportResolver,
+    _resolver: &dyn MailTransportResolver,
     send_scope: &MailboxScope,
     input: &SendInput,
     identity_override: Option<MailboxIdentity>,
@@ -476,6 +478,21 @@ async fn send_message_inner(
         Some(identity) => identity,
         None => load_mailbox_identity(db, &input.mailbox_id).await?,
     };
+    let provider = db
+        .query_one(
+            "SELECT sending_provider FROM domains WHERE lower(name) = lower(?)",
+            &[SqlValue::from(identity.domain.as_str())],
+        )
+        .await?
+        .map(|row| row.text("sending_provider"))
+        .transpose()?
+        .unwrap_or_else(|| "memory".to_owned());
+    if provider.is_empty() || provider == "none" {
+        return Err(GolError::BadRequest(format!(
+            "no sending provider is configured for `{}`",
+            identity.domain
+        )));
+    }
     let sent_folder = find_folder_id(db, &input.mailbox_id, "sent").await?;
     let msg_id = generate_opaque_token("msg")?;
     let rfc_message_id = generate_rfc_message_id(&identity.domain)?;
@@ -503,23 +520,6 @@ async fn send_message_inner(
     let raw_storage_key = format!("outbound/{}/{msg_id}.eml", input.mailbox_id);
     store
         .put(&raw_storage_key, raw_mime.clone(), Some("message/rfc822"))
-        .await?;
-
-    let mut envelope_to = Vec::with_capacity(input.to.len() + input.cc.len() + input.bcc.len());
-    envelope_to.extend(input.to.iter().map(|s| s.trim().to_owned()));
-    envelope_to.extend(input.cc.iter().map(|s| s.trim().to_owned()));
-    envelope_to.extend(input.bcc.iter().map(|s| s.trim().to_owned()));
-
-    let receipt = resolver
-        .send_for_domain(
-            &identity.domain,
-            OutboundEmail {
-                envelope_from: identity.address.clone(),
-                envelope_to,
-                message_id: rfc_message_id.clone(),
-                raw_mime,
-            },
-        )
         .await?;
 
     let to_joined = input.to.join(", ");
@@ -555,6 +555,20 @@ async fn send_message_inner(
         ],
     )
     .await?;
+    db.execute(
+        "INSERT INTO outbound_jobs
+            (message_id, provider, status, attempts, last_error, provider_message_id,
+             next_attempt_at, created_at, updated_at)
+         VALUES (?, ?, 'queued', 0, NULL, NULL, ?, ?, ?)",
+        &[
+            SqlValue::from(msg_id.as_str()),
+            SqlValue::from(provider),
+            SqlValue::from(now_unix),
+            SqlValue::from(now_unix),
+            SqlValue::from(now_unix),
+        ],
+    )
+    .await?;
 
     if let Some(ref draft_id) = input.draft_id {
         let _ = delete_draft(db, send_scope, draft_id).await;
@@ -564,7 +578,219 @@ async fn send_message_inner(
         id: msg_id,
         thread_id,
         rfc_message_id,
-        provider_message_id: receipt.provider_message_id,
+        provider_message_id: String::new(),
+        status: "queued".to_owned(),
         raw_storage_key,
     })
+}
+
+/// Processes one queued outbound message and persists provider success or retry state.
+pub async fn process_outbound_job(
+    db: &dyn Database,
+    store: &dyn ObjectStore,
+    resolver: &dyn MailTransportResolver,
+    message_id: &str,
+    now_unix: i64,
+) -> Result<String> {
+    let claimed = db
+        .execute(
+            "UPDATE outbound_jobs SET status = 'sending', attempts = attempts + 1, updated_at = ?
+             WHERE message_id = ? AND status IN ('queued', 'pending')
+               AND (next_attempt_at IS NULL OR next_attempt_at <= ?)",
+            &[
+                SqlValue::from(now_unix),
+                SqlValue::from(message_id),
+                SqlValue::from(now_unix),
+            ],
+        )
+        .await?;
+    if claimed == 0 {
+        let Some(row) = db
+            .query_one(
+                "SELECT status FROM outbound_jobs WHERE message_id = ?",
+                &[SqlValue::from(message_id)],
+            )
+            .await?
+        else {
+            return Err(GolError::NotFound("outbound job not found".to_owned()));
+        };
+        return row.text("status");
+    }
+    let Some(row) = db
+        .query_one(
+            "SELECT m.raw_storage_key, m.sender_address, m.recipient_addresses,
+                    m.cc_addresses, m.bcc_addresses, m.rfc_message_id, j.attempts
+             FROM messages m
+             JOIN outbound_jobs j ON j.message_id = m.id
+             WHERE m.id = ?",
+            &[SqlValue::from(message_id)],
+        )
+        .await?
+    else {
+        return Err(GolError::NotFound("outbound message not found".to_owned()));
+    };
+    let attempt = usize::try_from(row.i64("attempts")?).unwrap_or(usize::MAX);
+    let raw_key = row.text("raw_storage_key")?;
+    let delivery = async {
+        let raw = store
+            .get(&raw_key)
+            .await?
+            .ok_or_else(|| GolError::NotFound("outbound MIME object not found".to_owned()))?;
+        let sender = row.text("sender_address")?;
+        let domain = sender
+            .rsplit_once('@')
+            .map(|(_, domain)| domain.to_ascii_lowercase())
+            .ok_or_else(|| GolError::BadRequest("invalid outbound sender domain".to_owned()))?;
+        let recipients = [
+            row.text("recipient_addresses")?,
+            row.text("cc_addresses")?,
+            row.text("bcc_addresses")?,
+        ]
+        .into_iter()
+        .flat_map(|addresses| {
+            addresses
+                .split(',')
+                .map(str::trim)
+                .filter(|address| !address.is_empty())
+                .map(ToOwned::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .collect::<Vec<_>>();
+        resolver
+            .send_for_domain(
+                &domain,
+                OutboundEmail {
+                    envelope_from: sender,
+                    envelope_to: recipients,
+                    message_id: row.text("rfc_message_id")?,
+                    raw_mime: raw.bytes,
+                },
+            )
+            .await
+    }
+    .await;
+    match delivery {
+        Ok(receipt) => {
+            db.execute(
+                "UPDATE outbound_jobs
+                 SET status = 'sent', provider_message_id = ?, last_error = NULL,
+                     next_attempt_at = NULL, updated_at = ?
+                 WHERE message_id = ?",
+                &[
+                    SqlValue::from(receipt.provider_message_id),
+                    SqlValue::from(now_unix),
+                    SqlValue::from(message_id),
+                ],
+            )
+            .await?;
+            Ok("sent".to_owned())
+        }
+        Err(error) => {
+            let backoff = [60_i64, 300, 1_800, 7_200, 21_600];
+            let retry_delay = attempt
+                .checked_sub(1)
+                .and_then(|index| backoff.get(index))
+                .copied();
+            let next_attempt_at = retry_delay.map(|delay| now_unix.saturating_add(delay));
+            let status = if next_attempt_at.is_some() {
+                "queued"
+            } else {
+                "failed"
+            };
+            let mut last_error = error.public_message();
+            if last_error.len() > 512 {
+                last_error = last_error.chars().take(512).collect();
+            }
+            db.execute(
+                "UPDATE outbound_jobs
+                 SET status = ?, last_error = ?, next_attempt_at = ?, updated_at = ?
+                 WHERE message_id = ?",
+                &[
+                    SqlValue::from(status),
+                    SqlValue::from(last_error),
+                    SqlValue::from(next_attempt_at),
+                    SqlValue::from(now_unix),
+                    SqlValue::from(message_id),
+                ],
+            )
+            .await?;
+            Ok(status.to_owned())
+        }
+    }
+}
+
+/// Processes due outbound jobs in FIFO order, capped for one worker tick.
+pub async fn process_due_outbound_jobs(
+    db: &dyn Database,
+    store: &dyn ObjectStore,
+    resolver: &dyn MailTransportResolver,
+    now_unix: i64,
+    limit: u32,
+) -> Result<usize> {
+    let rows = db
+        .query(
+            "SELECT message_id FROM outbound_jobs
+             WHERE status IN ('queued', 'pending')
+               AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+             ORDER BY COALESCE(next_attempt_at, created_at), created_at
+             LIMIT ?",
+            &[
+                SqlValue::from(now_unix),
+                SqlValue::from(i64::from(limit.max(1))),
+            ],
+        )
+        .await?;
+    let mut processed = 0;
+    for row in rows {
+        let message_id = row.text("message_id")?;
+        process_outbound_job(db, store, resolver, &message_id, now_unix).await?;
+        processed += 1;
+    }
+    Ok(processed)
+}
+
+/// Requeues a failed message when it is in the caller's send-capable mailbox scope.
+pub async fn retry_outbound_job(
+    db: &dyn Database,
+    mailbox_ids: &[String],
+    message_id: &str,
+    now_unix: i64,
+) -> Result<bool> {
+    if mailbox_ids.is_empty() {
+        return Ok(false);
+    }
+    let Some(row) = db
+        .query_one(
+            "SELECT m.mailbox_id, j.status
+             FROM messages m JOIN outbound_jobs j ON j.message_id = m.id
+             WHERE m.id = ?",
+            &[SqlValue::from(message_id)],
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    let mailbox_id = row.text("mailbox_id")?;
+    if !mailbox_ids.iter().any(|id| id == &mailbox_id) {
+        return Ok(false);
+    }
+    if row.text("status")? != "failed" {
+        return Err(GolError::BadRequest(
+            "only failed outbound messages can be retried".to_owned(),
+        ));
+    }
+    let updated = db
+        .execute(
+            "UPDATE outbound_jobs
+             SET status = 'queued', attempts = 0, last_error = NULL,
+                 next_attempt_at = ?, updated_at = ?
+             WHERE message_id = ? AND status = 'failed'",
+            &[
+                SqlValue::from(now_unix),
+                SqlValue::from(now_unix),
+                SqlValue::from(message_id),
+            ],
+        )
+        .await?;
+    Ok(updated > 0)
 }

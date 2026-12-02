@@ -3316,6 +3316,23 @@
     }
   });
 
+  document.addEventListener("click", async (event) => {
+    const retry = event.target.closest("[data-outbound-retry]");
+    if (!retry) return;
+    retry.disabled = true;
+    try {
+      const response = await fetch("/api/outbound/" + encodeURIComponent(retry.dataset.outboundRetry) + "/retry", {
+        method: "POST",
+      });
+      if (!response.ok) throw new Error("Could not retry delivery");
+      toast("Delivery queued for retry");
+      pjaxNavigate(window.location.pathname + window.location.search, false);
+    } catch {
+      retry.disabled = false;
+      toast("Could not retry delivery");
+    }
+  });
+
   window.addEventListener("popstate", () => {
     pjaxNavigate(window.location.pathname + window.location.search, false);
   });

@@ -28,7 +28,8 @@ pub async fn seed_demo_data(db: &dyn Database, store: &dyn ObjectStore) -> Resul
     let pw_hash = hash_password(DEMO_PASSWORD, 4)?;
 
     db.execute(
-        "INSERT INTO domains (id, name, created_at) VALUES ('dom_demo', 'example.test', ?)",
+        "INSERT INTO domains (id, name, sending_provider, receiving_provider, created_at)
+         VALUES ('dom_demo', 'example.test', 'memory', 'memory', ?)",
         &[SqlValue::from(now)],
     )
     .await?;

@@ -74,6 +74,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
+    let outbound_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(10));
+        loop {
+            timer.tick().await;
+            let _ = mail_gol::outbound::process_due_outbound_jobs(
+                outbound_state.db.as_ref(),
+                outbound_state.store.as_ref(),
+                outbound_state.transport_resolver.as_ref(),
+                outbound_state.clock.now_unix(),
+                25,
+            )
+            .await;
+        }
+    });
     let backup_state = Arc::clone(&state);
     tokio::spawn(async move {
         let mut timer = tokio::time::interval(std::time::Duration::from_secs(86_400));

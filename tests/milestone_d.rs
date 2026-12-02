@@ -143,13 +143,13 @@ async fn send_publishes_mailbox_scoped_realtime_event() {
             &[("cookie", &alice), ("origin", "http://localhost:8787")],
         )
         .await;
-    assert_eq!(sent.status(), StatusCode::CREATED);
+    assert_eq!(sent.status(), StatusCode::ACCEPTED);
 
     // Alice sees her mailbox:mb_alice event
     let alice_ev = app.get("/api/events?since=0", &[("cookie", &alice)]).await;
     let alice_json: Value = serde_json::from_slice(alice_ev.body()).unwrap_or_default();
     assert_eq!(alice_json["events"].as_array().map(Vec::len), Some(1));
-    assert_eq!(alice_json["events"][0]["event_type"], "message.sent");
+    assert_eq!(alice_json["events"][0]["event_type"], "message.queued");
 
     // Bob has no access to mb_alice -> sees 0 events
     let bob_ev = app.get("/api/events?since=0", &[("cookie", &bob)]).await;

@@ -13,6 +13,7 @@ use gol::realtime::MemoryEventBus;
 use gol::storage::{MemoryObjectStore, ObjectStore};
 use gol::testing::TestApp;
 use http::StatusCode;
+use mail_gol::outbound::process_outbound_job;
 use mail_gol::providers::MailTransportResolver;
 use mail_gol::routes::{AppState, Clock, build_router};
 use mail_gol::schema::MIGRATIONS;
@@ -27,7 +28,12 @@ impl Clock for FixedClock {
     }
 }
 
-async fn setup_app() -> (TestApp, Arc<MemoryMailTransport>, Arc<MemoryObjectStore>) {
+async fn setup_app() -> (
+    TestApp,
+    Arc<MemoryMailTransport>,
+    Arc<MemoryObjectStore>,
+    Arc<AppState>,
+) {
     let db = Arc::new(
         SqliteDatabase::in_memory()
             .ok()
@@ -52,8 +58,8 @@ async fn setup_app() -> (TestApp, Arc<MemoryMailTransport>, Arc<MemoryObjectStor
         secret_key: mail_gol::secret_box::key_from_secret(None),
         allowed_origins: vec!["http://localhost:8787".to_owned()],
     });
-    let router = build_router(state).ok().unwrap_or_default();
-    (TestApp::new(router), transport, store)
+    let router = build_router(Arc::clone(&state)).ok().unwrap_or_default();
+    (TestApp::new(router), transport, store, state)
 }
 
 async fn login(app: &TestApp, email: &str) -> String {
@@ -69,7 +75,7 @@ async fn login(app: &TestApp, email: &str) -> String {
 
 #[tokio::test]
 async fn draft_crud_and_send_with_threading_mime_and_bcc_privacy() {
-    let (app, transport, store) = setup_app().await;
+    let (app, transport, store, state) = setup_app().await;
     let alice = login(&app, DEMO_ALICE_EMAIL).await;
     let origin = "http://localhost:8787";
 
@@ -126,11 +132,23 @@ async fn draft_crud_and_send_with_threading_mime_and_bcc_privacy() {
             &[("cookie", &alice), ("origin", origin)],
         )
         .await;
-    assert_eq!(sent.status(), StatusCode::CREATED);
+    assert_eq!(sent.status(), StatusCode::ACCEPTED);
     let sent_json: Value = serde_json::from_slice(sent.body()).unwrap_or_default();
     assert_eq!(sent_json["thread_id"], "thr_1");
     let raw_key = sent_json["raw_storage_key"].as_str().unwrap_or("");
     assert!(raw_key.starts_with("outbound/mb_alice/"));
+    assert_eq!(
+        process_outbound_job(
+            state.db.as_ref(),
+            state.store.as_ref(),
+            state.transport_resolver.as_ref(),
+            sent_json["id"].as_str().unwrap_or_default(),
+            1_764_672_000,
+        )
+        .await
+        .unwrap_or_default(),
+        "sent"
+    );
 
     // Verify fake MailTransport recorded the outbound MIME with Bcc in envelope_to ONLY
     let recorded = transport.sent_messages().unwrap_or_default();
@@ -167,7 +185,7 @@ async fn draft_crud_and_send_with_threading_mime_and_bcc_privacy() {
 
 #[tokio::test]
 async fn send_validates_inputs_and_enforces_send_permission() {
-    let (app, transport, _store) = setup_app().await;
+    let (app, transport, _store, _state) = setup_app().await;
     let alice = login(&app, DEMO_ALICE_EMAIL).await;
     let bob = login(&app, DEMO_BOB_EMAIL).await;
     let origin = "http://localhost:8787";
