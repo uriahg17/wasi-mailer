@@ -303,9 +303,10 @@ pub fn render_admin_section_page(
         ),
         "ai-usage" => (
             "AI Usage",
-            r#"<section class="card settings-section"><header><h2>AI usage</h2><p>Totals are grouped by user and model. Usage will appear when Phase 8 AI features are enabled.</p></header>
+            r#"<section class="card settings-section"><header><h2>AI usage</h2><p>Token counts and estimated cost, grouped by user, model and UTC day.</p></header>
   <div id="admin-ai-usage-total" class="stat-grid"><div class="stat-card"><div class="stat-label">Requests</div><div class="stat-value">—</div></div><div class="stat-card"><div class="stat-label">Tokens</div><div class="stat-value">—</div></div><div class="stat-card"><div class="stat-label">Cost</div><div class="stat-value">—</div></div></div>
   <div id="admin-ai-usage-list" class="settings-list"><p class="settings-empty">Loading usage…</p></div>
+  <h3>Daily usage</h3><div id="admin-ai-usage-daily" class="settings-list"><p class="settings-empty">Loading daily usage…</p></div>
 </section>"#
                 .to_owned(),
         ),
@@ -365,15 +366,40 @@ pub fn render_admin_section_page(
         ),
         "agent" => (
             "AI Agent",
-            r#"<div class="card">
-  <h2>AI Assistant Configuration</h2>
-  <p style="margin:0 0 12px;color:var(--muted)">The right-hand AI Assistant sidebar runs strictly inside the signed-in user's <code>MailboxScope</code> so it can never read mail outside authorized mailboxes.</p>
-  <form class="form-stack" onsubmit="event.preventDefault();document.getElementById('toast').textContent='AI Agent preferences saved';document.getElementById('toast').classList.add('show')">
-    <div><label class="field-label">Assistant Mode</label><select class="input"><option selected>Local Deterministic Assistant (Zero external data egress)</option><option>External LLM Provider (configure API key in environment)</option></select></div>
-    <div><label class="field-label">Quick Prompt Presets</label><input class="input" value="Summarize this email, Suggest a reply, List action items"></div>
-    <div><button type="submit" class="pill-btn primary">Save Assistant Settings</button></div>
+            r#"<section class="card settings-section">
+  <header><h2>AI Assistant Configuration</h2><p>Provider keys are encrypted at rest. Local mode stays deterministic and sends no mailbox data to an external service.</p></header>
+  <form id="admin-agent-form" class="settings-stack">
+    <div class="settings-form-row"><label for="admin-agent-provider">Provider</label><select class="input" id="admin-agent-provider" name="provider"><option value="local">Local deterministic</option><option value="openai">OpenAI</option><option value="anthropic">Anthropic</option><option value="workers-ai">Workers AI</option><option value="openai-compatible">OpenAI-compatible</option></select></div>
+    <div class="settings-form-row"><label for="admin-agent-model">Model</label><input class="input" id="admin-agent-model" name="model" maxlength="255" placeholder="Provider default"></div>
+    <div class="settings-form-row"><label for="admin-agent-key">API key</label><input class="input" id="admin-agent-key" name="api_key" type="password" autocomplete="new-password" placeholder="Enter a key for the selected provider"><small id="admin-agent-key-state"></small></div>
+    <div class="settings-form-row"><label for="admin-agent-base-url">OpenAI-compatible base URL</label><input class="input" id="admin-agent-base-url" name="base_url" type="url" placeholder="https://api.example.com/v1"></div>
+    <div class="settings-form-row"><label for="admin-agent-account">Workers AI account ID</label><input class="input" id="admin-agent-account" name="account_id" maxlength="100"></div>
+    <div class="settings-form-row"><label for="admin-agent-temperature">Temperature</label><input class="input" id="admin-agent-temperature" name="temperature" type="number" min="0" max="2" step="0.1" value="0.2" required></div>
+    <div class="settings-form-row"><label for="admin-agent-max-tokens">Max tokens</label><input class="input" id="admin-agent-max-tokens" name="max_tokens" type="number" min="1" max="65536" value="1024" required></div>
+    <div class="settings-form-row"><label for="admin-agent-budget">Monthly token budget</label><input class="input" id="admin-agent-budget" name="monthly_token_budget" type="number" min="0" value="0" required><small>Zero means unlimited.</small></div>
+    <div class="settings-actions"><button class="pill-btn primary" type="submit">Save configuration</button><button class="pill-btn" id="admin-agent-test" type="button">Test connection</button><span id="admin-agent-status" role="status"></span></div>
   </form>
-</div>"#
+</section>
+<section class="card settings-section">
+  <header><h2>Mailbox assistant settings</h2><p>Choose which tools the assistant may use. Sending requires approval by default.</p></header>
+  <form id="agent-mailbox-form" class="settings-stack">
+    <div class="settings-form-row"><label for="agent-mailbox-select">Mailbox</label><select class="input" id="agent-mailbox-select" name="mailbox_id" required></select></div>
+    <label><input type="checkbox" name="enabled" checked> Enable assistant for this mailbox</label>
+    <div class="settings-form-row"><label for="agent-mailbox-instructions">Instructions</label><textarea class="input" id="agent-mailbox-instructions" name="instructions" rows="4" maxlength="4000" placeholder="Additional guidance for this mailbox"></textarea></div>
+    <fieldset class="settings-stack"><legend>Allowed tools</legend>
+      <label><input type="checkbox" name="allowed_tools" value="search_messages" checked> Search messages</label>
+      <label><input type="checkbox" name="allowed_tools" value="read_message" checked> Read messages</label>
+      <label><input type="checkbox" name="allowed_tools" value="list_threads" checked> List threads</label>
+      <label><input type="checkbox" name="allowed_tools" value="draft_reply" checked> Draft replies</label>
+      <label><input type="checkbox" name="allowed_tools" value="send_message" checked> Send messages</label>
+      <label><input type="checkbox" name="allowed_tools" value="list_events" checked> List calendar events</label>
+      <label><input type="checkbox" name="allowed_tools" value="create_event" checked> Create calendar events</label>
+      <label><input type="checkbox" name="allowed_tools" value="search_contacts" checked> Search contacts</label>
+    </fieldset>
+    <label><input type="checkbox" name="require_approval_before_send" checked> Require approval before sending</label>
+    <div class="settings-actions"><button class="pill-btn primary" type="submit">Save mailbox settings</button><span id="agent-mailbox-status" role="status"></span></div>
+  </form>
+</section>"#
                 .to_owned(),
         ),
         "licenses" => (

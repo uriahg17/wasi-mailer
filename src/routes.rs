@@ -7,14 +7,14 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
-use chrono::{NaiveDate, Utc};
+use chrono::{Datelike, NaiveDate, Utc};
 use chrono_tz::Tz;
 use gol::auth::{
     DEFAULT_SESSION_COOKIE, DEFAULT_SESSION_TTL_SECS, DbSessionStore, SessionStore,
     build_session_cookie, clear_session_cookie, extract_session_token, password,
 };
-use gol::db::Database;
 use gol::db::SqlValue;
+use gol::db::{Database, SqlDialect};
 use gol::error::{GolError, Result, ValidationErrors};
 use gol::http_client::HttpRequest;
 use gol::mail::OutboundEmail;
@@ -153,6 +153,9 @@ pub struct AppState {
     pub transport_resolver: Arc<dyn MailTransportResolver>,
     /// Mockable HTTP client for external provider APIs.
     pub provider_http: Arc<dyn gol::http_client::HttpClient>,
+    /// Cloudflare Workers AI binding, when running inside Workers.
+    #[cfg(feature = "workers")]
+    pub workers_ai: Option<worker::Ai>,
     /// Optional deployment-specific Web Push contact URI.
     pub vapid_subject: Option<String>,
     /// Optional Workers environment fallback for Cloudflare control-plane operations.
@@ -183,6 +186,198 @@ struct EmailTemplateInput {
     body_html: String,
     #[serde(default)]
     body_text: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct StoredAgentConfig {
+    #[serde(default)]
+    provider: crate::agent::Provider,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    api_key_encrypted: String,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    account_id: String,
+    #[serde(default = "agent_default_temperature")]
+    temperature: f32,
+    #[serde(default = "agent_default_max_tokens")]
+    max_tokens: u32,
+    #[serde(default)]
+    monthly_token_budget: u64,
+}
+
+impl Default for StoredAgentConfig {
+    fn default() -> Self {
+        Self {
+            provider: crate::agent::Provider::Local,
+            model: String::new(),
+            api_key_encrypted: String::new(),
+            base_url: String::new(),
+            account_id: String::new(),
+            temperature: agent_default_temperature(),
+            max_tokens: agent_default_max_tokens(),
+            monthly_token_budget: 0,
+        }
+    }
+}
+
+fn agent_default_temperature() -> f32 {
+    0.2
+}
+
+fn agent_default_max_tokens() -> u32 {
+    1024
+}
+
+#[derive(Debug, Deserialize)]
+struct AgentConfigInput {
+    provider: crate::agent::Provider,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    api_key: String,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    account_id: String,
+    temperature: f32,
+    max_tokens: u32,
+    monthly_token_budget: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct MailboxAgentSettingsInput {
+    mailbox_id: String,
+    enabled: bool,
+    #[serde(default)]
+    instructions: String,
+    #[serde(default)]
+    allowed_tools: Vec<String>,
+    #[serde(default = "agent_require_approval")]
+    require_approval_before_send: bool,
+}
+
+fn agent_require_approval() -> bool {
+    true
+}
+
+async fn load_stored_agent_config(db: &dyn Database) -> Result<StoredAgentConfig> {
+    let sql = match db.dialect() {
+        SqlDialect::Mysql => {
+            "SELECT `value` AS setting_value FROM app_settings WHERE `key` = 'ai_agent'"
+        }
+        SqlDialect::Sqlite | SqlDialect::Postgres => {
+            "SELECT value AS setting_value FROM app_settings WHERE key = 'ai_agent'"
+        }
+    };
+    let Some(row) = db.query_one(sql, &[]).await? else {
+        return Ok(StoredAgentConfig::default());
+    };
+    serde_json::from_str(&row.text("setting_value")?)
+        .map_err(|error| GolError::Internal(format!("parse AI agent settings failed: {error}")))
+}
+
+async fn agent_month_start(db_timestamp: i64) -> i64 {
+    chrono::DateTime::<Utc>::from_timestamp(db_timestamp, 0)
+        .and_then(|date| NaiveDate::from_ymd_opt(date.year(), date.month(), 1))
+        .and_then(|date| date.and_hms_opt(0, 0, 0))
+        .map(|date| date.and_utc().timestamp())
+        .unwrap_or(db_timestamp.saturating_sub(31 * 86_400))
+}
+
+async fn agent_price_table(db: &dyn Database) -> Result<serde_json::Value> {
+    let sql = match db.dialect() {
+        SqlDialect::Mysql => {
+            "SELECT `value` AS setting_value FROM app_settings WHERE `key` = 'ai_model_prices'"
+        }
+        SqlDialect::Sqlite | SqlDialect::Postgres => {
+            "SELECT value AS setting_value FROM app_settings WHERE key = 'ai_model_prices'"
+        }
+    };
+    let Some(row) = db.query_one(sql, &[]).await? else {
+        return Ok(serde_json::json!({}));
+    };
+    serde_json::from_str(&row.text("setting_value")?)
+        .map_err(|error| GolError::Internal(format!("parse AI model prices failed: {error}")))
+}
+
+async fn record_agent_usage(
+    db: &dyn Database,
+    user_id: &str,
+    model: &str,
+    request_type: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+    now: i64,
+) -> Result<()> {
+    let prices = agent_price_table(db).await?;
+    let cost = crate::agent::calculate_cost_micros(model, input_tokens, output_tokens, &prices);
+    let id = password::generate_opaque_token("aiu")?;
+    db.execute(
+        "INSERT INTO ai_usage (id, user_id, model, request_type, input_tokens, output_tokens, cost_micros, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        &[
+            SqlValue::from(id.as_str()),
+            SqlValue::from(user_id),
+            SqlValue::from(model),
+            SqlValue::from(request_type),
+            SqlValue::from(i64::try_from(input_tokens).unwrap_or(i64::MAX)),
+            SqlValue::from(i64::try_from(output_tokens).unwrap_or(i64::MAX)),
+            SqlValue::from(i64::try_from(cost).unwrap_or(i64::MAX)),
+            SqlValue::from(now),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
+async fn complete_agent_provider(
+    state: &AppState,
+    config: &crate::agent::ProviderConfig,
+    messages: &[crate::agent::ChatMessage],
+    tools: &[serde_json::Value],
+) -> Result<crate::agent::Completion> {
+    #[cfg(feature = "workers")]
+    if config.provider == crate::agent::Provider::WorkersAi
+        && let Some(ai) = state.workers_ai.as_ref()
+    {
+        return crate::agent::complete_with_binding(ai, config, messages, tools).await;
+    }
+    crate::agent::complete(state.provider_http.as_ref(), config, messages, tools).await
+}
+
+fn agent_provider_config(
+    stored: &StoredAgentConfig,
+    secret_key: &[u8; 32],
+) -> Result<crate::agent::ProviderConfig> {
+    let api_key = if stored.api_key_encrypted.is_empty() {
+        String::new()
+    } else {
+        crate::secret_box::decrypt(secret_key, &stored.api_key_encrypted)?
+    };
+    let model = if stored.model.trim().is_empty() {
+        match &stored.provider {
+            crate::agent::Provider::OpenAi => "gpt-4o-mini",
+            crate::agent::Provider::Anthropic => "claude-3-5-haiku-latest",
+            crate::agent::Provider::WorkersAi => "@cf/meta/llama-3.1-8b-instruct",
+            crate::agent::Provider::OpenAiCompatible => "default",
+            crate::agent::Provider::Local => "local-deterministic",
+        }
+        .to_owned()
+    } else {
+        stored.model.trim().to_owned()
+    };
+    Ok(crate::agent::ProviderConfig {
+        provider: stored.provider.clone(),
+        model,
+        api_key,
+        base_url: stored.base_url.clone(),
+        account_id: stored.account_id.clone(),
+        temperature: stored.temperature,
+        max_tokens: stored.max_tokens,
+        monthly_token_budget: stored.monthly_token_budget,
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -11091,7 +11286,567 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
-    // POST /api/ai/chat (local context-aware mail assistant; strictly scoped by MailboxScope)
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/agent", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            let stored = match load_stored_agent_config(s.db.as_ref()).await {
+                Ok(config) => config,
+                Err(error) => return error.into_response(),
+            };
+            Json(serde_json::json!({
+                "provider": stored.provider,
+                "model": stored.model,
+                "key_configured": !stored.api_key_encrypted.is_empty(),
+                "masked_key": if stored.api_key_encrypted.is_empty() { "" } else { "••••••••" },
+                "base_url": stored.base_url,
+                "account_id": stored.account_id,
+                "temperature": stored.temperature,
+                "max_tokens": stored.max_tokens,
+                "monthly_token_budget": stored.monthly_token_budget,
+            }))
+            .into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.put("/api/admin/agent", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            let input: AgentConfigInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            if !input.temperature.is_finite()
+                || !(0.0..=2.0).contains(&input.temperature)
+                || !(1..=65_536).contains(&input.max_tokens)
+                || input.monthly_token_budget > 10_000_000_000
+                || input.model.len() > 255
+                || input.api_key.len() > 16_384
+                || input.account_id.len() > 100
+                || input.base_url.len() > 500
+            {
+                return GolError::BadRequest("invalid AI agent configuration".to_owned())
+                    .into_response();
+            }
+            if input.provider == crate::agent::Provider::OpenAiCompatible
+                && !input.base_url.trim().starts_with("https://")
+                && !input.base_url.trim().starts_with("http://localhost")
+            {
+                return GolError::BadRequest(
+                    "OpenAI-compatible base URL must use HTTPS".to_owned(),
+                )
+                .into_response();
+            }
+            let mut stored = match load_stored_agent_config(s.db.as_ref()).await {
+                Ok(config) => config,
+                Err(error) => return error.into_response(),
+            };
+            if !input.api_key.trim().is_empty() {
+                stored.api_key_encrypted =
+                    match crate::secret_box::encrypt(&s.secret_key, input.api_key.trim()) {
+                        Ok(value) => value,
+                        Err(error) => return error.into_response(),
+                    };
+            }
+            stored.provider = input.provider;
+            stored.model = input.model.trim().to_owned();
+            stored.base_url = input.base_url.trim().trim_end_matches('/').to_owned();
+            stored.account_id = input.account_id.trim().to_owned();
+            stored.temperature = input.temperature;
+            stored.max_tokens = input.max_tokens;
+            stored.monthly_token_budget = input.monthly_token_budget;
+            let value = match serde_json::to_string(&stored) {
+                Ok(value) => value,
+                Err(error) => return GolError::Internal(error.to_string()).into_response(),
+            };
+            let sql = match s.db.dialect() {
+                SqlDialect::Mysql => "INSERT INTO app_settings (`key`, `value`, updated_at) VALUES ('ai_agent', ?, ?) ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), updated_at = VALUES(updated_at)",
+                SqlDialect::Sqlite | SqlDialect::Postgres => "INSERT INTO app_settings (key, value, updated_at) VALUES ('ai_agent', ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            };
+            match s.db.execute(sql, &[
+                SqlValue::from(value.as_str()),
+                SqlValue::from(s.clock.now_unix()),
+            ]).await {
+                Ok(_) => Json(serde_json::json!({
+                    "saved": true,
+                    "key_configured": !stored.api_key_encrypted.is_empty(),
+                    "masked_key": if stored.api_key_encrypted.is_empty() { "" } else { "••••••••" }
+                })).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/agent/test", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let stored = match load_stored_agent_config(s.db.as_ref()).await {
+                Ok(config) => config,
+                Err(error) => return error.into_response(),
+            };
+            let config = match agent_provider_config(&stored, &s.secret_key) {
+                Ok(config) => config,
+                Err(error) => return error.into_response(),
+            };
+            let result = complete_agent_provider(
+                &s,
+                &config,
+                &[crate::agent::ChatMessage {
+                    role: "user".to_owned(),
+                    content: "Reply with the word connected.".to_owned(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                }],
+                &[],
+            )
+            .await;
+            match result {
+                Ok(completion) => {
+                    let input_tokens = if completion.input_tokens == 0 {
+                        6
+                    } else {
+                        completion.input_tokens
+                    };
+                    let output_tokens = if completion.output_tokens == 0 {
+                        u64::try_from(completion.text.len().div_ceil(4)).unwrap_or(0)
+                    } else {
+                        completion.output_tokens
+                    };
+                    if let Err(error) = record_agent_usage(
+                        s.db.as_ref(),
+                        &actor.id,
+                        &config.model,
+                        "connection-test",
+                        input_tokens,
+                        output_tokens,
+                        s.clock.now_unix(),
+                    )
+                    .await
+                    {
+                        return error.into_response();
+                    }
+                    Json(serde_json::json!({
+                        "ok": true,
+                        "model": config.model,
+                        "reply": completion.text
+                    }))
+                    .into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/agent/settings", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Default, Deserialize)]
+            struct AgentSettingsQuery {
+                mailbox_id: String,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let query: AgentSettingsQuery = req.query().unwrap_or_default();
+            let mailbox_id = query.mailbox_id;
+            let scope = match resolve_mailbox_scope(
+                s.db.as_ref(),
+                &user.id,
+                MailboxPermission::ReadOnly,
+            )
+            .await {
+                Ok(scope) => scope,
+                Err(error) => return error.into_response(),
+            };
+            if !scope.contains(&mailbox_id) {
+                return GolError::Forbidden("mailbox access denied".to_owned()).into_response();
+            }
+            match s.db.query_one(
+                "SELECT enabled, instructions, allowed_tools_json, require_approval_send FROM mailbox_agent_settings WHERE mailbox_id = ?",
+                &[SqlValue::from(mailbox_id.as_str())],
+            ).await {
+                Ok(Some(row)) => {
+                    let tools: Vec<String> = serde_json::from_str(&row.text("allowed_tools_json").unwrap_or_default()).unwrap_or_default();
+                    Json(serde_json::json!({
+                        "mailbox_id": mailbox_id,
+                        "enabled": row.bool("enabled").unwrap_or(true),
+                        "instructions": row.text("instructions").unwrap_or_default(),
+                        "allowed_tools": tools,
+                        "require_approval_before_send": row.bool("require_approval_send").unwrap_or(true),
+                    })).into_response()
+                }
+                Ok(None) => Json(serde_json::json!({
+                    "mailbox_id": mailbox_id,
+                    "enabled": true,
+                    "instructions": "",
+                    "allowed_tools": ["search_messages","read_message","list_threads","draft_reply","send_message","list_events","create_event","search_contacts"],
+                    "require_approval_before_send": true,
+                })).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.put("/api/agent/settings", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let input: MailboxAgentSettingsInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            let valid_tools = [
+                "search_messages", "read_message", "list_threads", "draft_reply",
+                "send_message", "list_events", "create_event", "search_contacts",
+            ];
+            if input.instructions.len() > 8_000
+                || input.allowed_tools.len() > valid_tools.len()
+                || input.allowed_tools.iter().any(|tool| !valid_tools.contains(&tool.as_str()))
+            {
+                return GolError::BadRequest("invalid mailbox agent settings".to_owned())
+                    .into_response();
+            }
+            let scope = match resolve_mailbox_scope(
+                s.db.as_ref(),
+                &user.id,
+                MailboxPermission::FullAccess,
+            )
+            .await {
+                Ok(scope) => scope,
+                Err(error) => return error.into_response(),
+            };
+            if !scope.contains(&input.mailbox_id) {
+                return GolError::Forbidden("full mailbox access required".to_owned())
+                    .into_response();
+            }
+            let tools = match serde_json::to_string(&input.allowed_tools) {
+                Ok(value) => value,
+                Err(error) => return GolError::Internal(error.to_string()).into_response(),
+            };
+            let sql = match s.db.dialect() {
+                SqlDialect::Mysql => "INSERT INTO mailbox_agent_settings (mailbox_id, enabled, instructions, allowed_tools_json, require_approval_send, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE enabled = VALUES(enabled), instructions = VALUES(instructions), allowed_tools_json = VALUES(allowed_tools_json), require_approval_send = VALUES(require_approval_send), updated_at = VALUES(updated_at)",
+                SqlDialect::Sqlite | SqlDialect::Postgres => "INSERT INTO mailbox_agent_settings (mailbox_id, enabled, instructions, allowed_tools_json, require_approval_send, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(mailbox_id) DO UPDATE SET enabled = excluded.enabled, instructions = excluded.instructions, allowed_tools_json = excluded.allowed_tools_json, require_approval_send = excluded.require_approval_send, updated_at = excluded.updated_at",
+            };
+            match s.db.execute(sql, &[
+                SqlValue::from(input.mailbox_id.as_str()),
+                SqlValue::from(input.enabled),
+                SqlValue::from(input.instructions.as_str()),
+                SqlValue::from(tools.as_str()),
+                SqlValue::from(input.require_approval_before_send),
+                SqlValue::from(s.clock.now_unix()),
+            ]).await {
+                Ok(_) => Json(serde_json::json!({"saved":true})).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    // Agent conversations, history, approvals and long-running jobs.
+    let s = Arc::clone(&state);
+    let router = router.get("/api/agent/conversations", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly).await {
+                Ok(scope) => scope,
+                Err(error) => return error.into_response(),
+            };
+            if scope.mailbox_ids().is_empty() {
+                return Json(serde_json::json!({"conversations":[]})).into_response();
+            }
+            let placeholders = std::iter::repeat_n("?", scope.mailbox_ids().len()).collect::<Vec<_>>().join(",");
+            let sql = format!(
+                "SELECT id, mailbox_id, title, created_at, updated_at FROM agent_conversations
+                 WHERE user_id = ? AND mailbox_id IN ({placeholders}) ORDER BY updated_at DESC LIMIT 50"
+            );
+            let mut params = vec![SqlValue::from(user.id.as_str())];
+            params.extend(scope.mailbox_ids().iter().map(|id| SqlValue::from(id.as_str())));
+            match s.db.query(&sql, &params).await {
+                Ok(rows) => Json(serde_json::json!({
+                    "conversations":rows.iter().map(|row| serde_json::json!({
+                        "id":row.text("id").unwrap_or_default(),
+                        "mailbox_id":row.text("mailbox_id").unwrap_or_default(),
+                        "title":row.text("title").unwrap_or_default(),
+                        "created_at":row.i64("created_at").unwrap_or_default(),
+                        "updated_at":row.i64("updated_at").unwrap_or_default(),
+                    })).collect::<Vec<_>>()
+                })).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/agent/conversations", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct NewConversation {
+                mailbox_id: String,
+                #[serde(default)]
+                title: String,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let input: NewConversation = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly).await {
+                Ok(scope) => scope,
+                Err(error) => return error.into_response(),
+            };
+            if !scope.contains(&input.mailbox_id) {
+                return GolError::Forbidden("mailbox access denied".to_owned()).into_response();
+            }
+            let id = match password::generate_opaque_token("agc") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            let now = s.clock.now_unix();
+            let title = if input.title.trim().is_empty() { "New chat" } else { input.title.trim() };
+            match s.db.execute(
+                "INSERT INTO agent_conversations (id, user_id, mailbox_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                &[
+                    SqlValue::from(id.as_str()), SqlValue::from(user.id.as_str()),
+                    SqlValue::from(input.mailbox_id.as_str()), SqlValue::from(title),
+                    SqlValue::from(now), SqlValue::from(now),
+                ],
+            ).await {
+                Ok(_) => Json(serde_json::json!({"id":id,"mailbox_id":input.mailbox_id,"title":title})).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/agent/conversations/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly).await {
+                Ok(scope) => scope,
+                Err(error) => return error.into_response(),
+            };
+            let conversation = match s.db.query_one(
+                "SELECT id, mailbox_id, title FROM agent_conversations WHERE id = ? AND user_id = ?",
+                &[SqlValue::from(id), SqlValue::from(user.id.as_str())],
+            ).await {
+                Ok(Some(row)) if scope.contains(&row.text("mailbox_id").unwrap_or_default()) => row,
+                Ok(_) => return GolError::NotFound("conversation not found".to_owned()).into_response(),
+                Err(error) => return error.into_response(),
+            };
+            let rows = match s.db.query(
+                "SELECT id, role, content, tool_trace_json, created_at FROM agent_chat_messages WHERE conversation_id = ? ORDER BY created_at, id",
+                &[SqlValue::from(id)],
+            ).await {
+                Ok(rows) => rows,
+                Err(error) => return error.into_response(),
+            };
+            let approvals = match s.db.query(
+                "SELECT id, request_json, status, created_at FROM agent_send_approvals WHERE conversation_id = ? AND user_id = ? ORDER BY created_at",
+                &[SqlValue::from(id), SqlValue::from(user.id.as_str())],
+            ).await {
+                Ok(rows) => rows.iter().map(|row| {
+                    let request = row.text("request_json").ok().and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok()).unwrap_or_default();
+                    serde_json::json!({
+                        "id":row.text("id").unwrap_or_default(),
+                        "status":row.text("status").unwrap_or_default(),
+                        "to":request["to"],
+                        "subject":request["subject"],
+                        "body_text":request["body_text"],
+                    })
+                }).collect::<Vec<_>>(),
+                Err(error) => return error.into_response(),
+            };
+            Json(serde_json::json!({
+                "id":conversation.text("id").unwrap_or_default(),
+                "mailbox_id":conversation.text("mailbox_id").unwrap_or_default(),
+                "title":conversation.text("title").unwrap_or_default(),
+                "messages":rows.iter().map(|row| serde_json::json!({
+                    "id":row.text("id").unwrap_or_default(),
+                    "role":row.text("role").unwrap_or_default(),
+                    "content":row.text("content").unwrap_or_default(),
+                    "tool_trace":row.text("tool_trace_json").ok().and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok()).unwrap_or_else(|| serde_json::json!([])),
+                    "created_at":row.i64("created_at").unwrap_or_default(),
+                })).collect::<Vec<_>>(),
+                "approvals":approvals,
+            })).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/agent/approvals/:id/decision", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct ApprovalDecision {
+                approve: bool,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            let decision: ApprovalDecision = match req.json() {
+                Ok(decision) => decision,
+                Err(error) => return error.into_response(),
+            };
+            let approval = match s.db.query_one(
+                "SELECT a.conversation_id, a.request_json, a.status, c.mailbox_id
+                 FROM agent_send_approvals a JOIN agent_conversations c ON c.id = a.conversation_id
+                 WHERE a.id = ? AND a.user_id = ?",
+                &[SqlValue::from(id), SqlValue::from(user.id.as_str())],
+            ).await {
+                Ok(Some(row)) => row,
+                Ok(None) => return GolError::NotFound("approval not found".to_owned()).into_response(),
+                Err(error) => return error.into_response(),
+            };
+            if approval.text("status").unwrap_or_default() != "pending" {
+                return GolError::Conflict("approval is no longer pending".to_owned()).into_response();
+            }
+            let send_scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::SendOnBehalf).await {
+                Ok(scope) => scope,
+                Err(error) => return error.into_response(),
+            };
+            let mailbox_id = approval.text("mailbox_id").unwrap_or_default();
+            if !send_scope.contains(&mailbox_id) {
+                return GolError::Forbidden("send permission denied".to_owned()).into_response();
+            }
+            let now = s.clock.now_unix();
+            if decision.approve {
+                let mut input: SendInput = match serde_json::from_str(&approval.text("request_json").unwrap_or_default()) {
+                    Ok(input) => input,
+                    Err(_) => return GolError::BadRequest("stored send request is invalid".to_owned()).into_response(),
+                };
+                if input.mailbox_id.is_empty() {
+                    input.mailbox_id = mailbox_id;
+                }
+                if !send_scope.contains(&input.mailbox_id) {
+                    return GolError::Forbidden("send permission denied".to_owned()).into_response();
+                }
+                match s.db.execute(
+                    "UPDATE agent_send_approvals SET status = 'approving' WHERE id = ? AND user_id = ? AND status = 'pending'",
+                    &[SqlValue::from(id), SqlValue::from(user.id.as_str())],
+                ).await {
+                    Ok(1) => {}
+                    Ok(_) => return GolError::Conflict("approval is no longer pending".to_owned()).into_response(),
+                    Err(error) => return error.into_response(),
+                }
+                if let Err(error) = send_message(
+                    s.db.as_ref(), s.store.as_ref(), s.transport_resolver.as_ref(), &send_scope, &input, now,
+                ).await {
+                    let _ = s.db.execute(
+                        "UPDATE agent_send_approvals SET status = 'pending' WHERE id = ? AND user_id = ? AND status = 'approving'",
+                        &[SqlValue::from(id), SqlValue::from(user.id.as_str())],
+                    ).await;
+                    return error.into_response();
+                }
+                match s.db.execute(
+                    "UPDATE agent_send_approvals SET status = 'approved', decided_at = ? WHERE id = ? AND user_id = ? AND status = 'approving'",
+                    &[SqlValue::from(now), SqlValue::from(id), SqlValue::from(user.id.as_str())],
+                ).await {
+                    Ok(1) => Json(serde_json::json!({"id":id,"status":"approved"})).into_response(),
+                    Ok(_) => GolError::Conflict("approval state changed during send".to_owned()).into_response(),
+                    Err(error) => error.into_response(),
+                }
+            } else {
+                match s.db.execute(
+                    "UPDATE agent_send_approvals SET status = 'rejected', decided_at = ? WHERE id = ? AND user_id = ? AND status = 'pending'",
+                    &[SqlValue::from(now), SqlValue::from(id), SqlValue::from(user.id.as_str())],
+                ).await {
+                    Ok(1) => Json(serde_json::json!({"id":id,"status":"rejected"})).into_response(),
+                    Ok(_) => GolError::Conflict("approval is no longer pending".to_owned()).into_response(),
+                    Err(error) => error.into_response(),
+                }
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/agent/jobs/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            match s
+                .db
+                .query_one(
+                    "SELECT j.status, j.progress, j.result, c.mailbox_id FROM agent_jobs j
+                 JOIN agent_conversations c ON c.id = j.conversation_id
+                 WHERE j.id = ? AND j.user_id = ?",
+                    &[SqlValue::from(id), SqlValue::from(user.id.as_str())],
+                )
+                .await
+            {
+                Ok(Some(row)) => {
+                    let scope = match resolve_mailbox_scope(
+                        s.db.as_ref(),
+                        &user.id,
+                        MailboxPermission::ReadOnly,
+                    )
+                    .await
+                    {
+                        Ok(scope) => scope,
+                        Err(error) => return error.into_response(),
+                    };
+                    if !scope.contains(&row.text("mailbox_id").unwrap_or_default()) {
+                        return GolError::NotFound("agent job not found".to_owned())
+                            .into_response();
+                    }
+                    Json(serde_json::json!({
+                        "status":row.text("status").unwrap_or_default(),
+                        "progress":row.text("progress").unwrap_or_default(),
+                        "result":row.opt_text("result").ok().flatten(),
+                    }))
+                    .into_response()
+                }
+                Ok(None) => GolError::NotFound("agent job not found".to_owned()).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    // POST /api/ai/chat (provider-backed, mailbox-scoped assistant)
     let s = Arc::clone(&state);
     let router = router.post("/api/ai/chat", move |req| {
         let s = Arc::clone(&s);
@@ -11101,6 +11856,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 prompt: String,
                 #[serde(default)]
                 message_id: Option<String>,
+                #[serde(default)]
+                mailbox_id: Option<String>,
+                #[serde(default)]
+                conversation_id: Option<String>,
             }
             let user = match authenticate(&s, &req).await {
                 Ok(u) => u,
@@ -11111,7 +11870,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(e) => return e.into_response(),
             };
             let prompt = payload.prompt.trim();
-            if prompt.is_empty() {
+            if prompt.is_empty() || prompt.len() > 20_000 {
                 return GolError::BadRequest("prompt is required".to_owned()).into_response();
             }
             let scope = match resolve_mailbox_scope(
@@ -11124,6 +11883,206 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(sc) => sc,
                 Err(e) => return e.into_response(),
             };
+            let mailbox_id = if let Some(conversation_id) = payload.conversation_id.as_deref() {
+                match s.db.query_one(
+                    "SELECT mailbox_id FROM agent_conversations WHERE id = ? AND user_id = ?",
+                    &[SqlValue::from(conversation_id), SqlValue::from(user.id.as_str())],
+                ).await {
+                    Ok(Some(row)) => {
+                        let id = row.text("mailbox_id").unwrap_or_default();
+                        if !scope.contains(&id) {
+                            return GolError::NotFound("conversation not found".to_owned()).into_response();
+                        }
+                        id
+                    }
+                    Ok(None) => return GolError::NotFound("conversation not found".to_owned()).into_response(),
+                    Err(error) => return error.into_response(),
+                }
+            } else {
+                payload
+                    .mailbox_id
+                    .as_deref()
+                    .filter(|mailbox_id| scope.contains(mailbox_id))
+                    .or_else(|| scope.mailbox_ids().first().map(String::as_str))
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            if mailbox_id.is_empty() {
+                return GolError::Forbidden("no accessible mailbox is available".to_owned())
+                    .into_response();
+            }
+            let send_scope = match resolve_mailbox_scope(
+                s.db.as_ref(),
+                &user.id,
+                MailboxPermission::SendOnBehalf,
+            )
+            .await {
+                Ok(scope) => scope,
+                Err(error) => return error.into_response(),
+            };
+            let mailbox_settings = match s.db.query_one(
+                "SELECT enabled, instructions, allowed_tools_json, require_approval_send FROM mailbox_agent_settings WHERE mailbox_id = ?",
+                &[SqlValue::from(mailbox_id.as_str())],
+            ).await {
+                Ok(row) => row,
+                Err(error) => return error.into_response(),
+            };
+            let enabled = mailbox_settings.as_ref().map(|row| row.bool("enabled").unwrap_or(true)).unwrap_or(true);
+            if !enabled {
+                return GolError::Forbidden("AI assistant is disabled for this mailbox".to_owned())
+                    .into_response();
+            }
+            let instructions = mailbox_settings.as_ref()
+                .and_then(|row| row.text("instructions").ok())
+                .unwrap_or_default();
+            let allowed_tools = mailbox_settings.as_ref()
+                .and_then(|row| row.text("allowed_tools_json").ok())
+                .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
+                .unwrap_or_else(|| vec![
+                    "search_messages".to_owned(), "read_message".to_owned(), "list_threads".to_owned(),
+                    "draft_reply".to_owned(), "send_message".to_owned(), "list_events".to_owned(),
+                    "create_event".to_owned(), "search_contacts".to_owned(),
+                ]);
+            let require_approval = mailbox_settings.as_ref()
+                .map(|row| row.bool("require_approval_send").unwrap_or(true))
+                .unwrap_or(true);
+            let now = s.clock.now_unix();
+            let conversation_id = if let Some(id) = payload.conversation_id.as_deref() {
+                match s.db.query_one(
+                    "SELECT mailbox_id FROM agent_conversations WHERE id = ? AND user_id = ?",
+                    &[SqlValue::from(id), SqlValue::from(user.id.as_str())],
+                ).await {
+                    Ok(Some(row)) if scope.contains(&row.text("mailbox_id").unwrap_or_default()) => id.to_owned(),
+                    Ok(_) => return GolError::NotFound("conversation not found".to_owned()).into_response(),
+                    Err(error) => return error.into_response(),
+                }
+            } else {
+                let id = match password::generate_opaque_token("agc") {
+                    Ok(id) => id,
+                    Err(error) => return error.into_response(),
+                };
+                let title = prompt.chars().take(80).collect::<String>();
+                if let Err(error) = s.db.execute(
+                    "INSERT INTO agent_conversations (id, user_id, mailbox_id, title, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+                    &[
+                        SqlValue::from(id.as_str()), SqlValue::from(user.id.as_str()),
+                        SqlValue::from(mailbox_id.as_str()), SqlValue::from(title.as_str()),
+                        SqlValue::from(now), SqlValue::from(now),
+                    ],
+                ).await {
+                    return error.into_response();
+                }
+                id
+            };
+            let user_message_id = match password::generate_opaque_token("agm") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            if let Err(error) = s.db.execute(
+                "INSERT INTO agent_chat_messages (id, conversation_id, role, content, tool_trace_json, created_at) VALUES (?, ?, 'user', ?, '[]', ?)",
+                &[
+                    SqlValue::from(user_message_id.as_str()),
+                    SqlValue::from(conversation_id.as_str()),
+                    SqlValue::from(prompt),
+                    SqlValue::from(now),
+                ],
+            ).await {
+                return error.into_response();
+            }
+            let lower_prompt = prompt.to_ascii_lowercase();
+            if lower_prompt.contains("summarize my unread")
+                || lower_prompt.contains("summarize unread")
+            {
+                let stored = match load_stored_agent_config(s.db.as_ref()).await {
+                    Ok(stored) => stored,
+                    Err(error) => return error.into_response(),
+                };
+                let config = match agent_provider_config(&stored, &s.secret_key) {
+                    Ok(config) => config,
+                    Err(error) => return error.into_response(),
+                };
+                let month_start = agent_month_start(now).await;
+                let used = match s.db.query_one(
+                    "SELECT COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens FROM ai_usage WHERE user_id = ? AND created_at >= ?",
+                    &[SqlValue::from(user.id.as_str()), SqlValue::from(month_start)],
+                ).await {
+                    Ok(Some(row)) => row.i64("tokens").unwrap_or(0).max(0) as u64,
+                    Ok(None) => 0,
+                    Err(error) => return error.into_response(),
+                };
+                let output_reserve = if config.provider == crate::agent::Provider::Local {
+                    0
+                } else {
+                    u64::from(config.max_tokens)
+                };
+                let estimated = u64::try_from(prompt.len().div_ceil(4))
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(output_reserve);
+                if config.monthly_token_budget > 0
+                    && used.saturating_add(estimated) > config.monthly_token_budget
+                {
+                    return GolError::BadRequest("monthly AI token budget reached".to_owned())
+                        .into_response();
+                }
+                let job_id = match password::generate_opaque_token("agj") {
+                    Ok(id) => id,
+                    Err(error) => return error.into_response(),
+                };
+                if let Err(error) = s.db.execute(
+                    "INSERT INTO agent_jobs (id, user_id, conversation_id, job_type, input_text, status, progress, created_at, updated_at) VALUES (?, ?, ?, 'summarize_unread', ?, 'queued', 'Queued', ?, ?)",
+                    &[
+                        SqlValue::from(job_id.as_str()),
+                        SqlValue::from(user.id.as_str()),
+                        SqlValue::from(conversation_id.as_str()),
+                        SqlValue::from(prompt),
+                        SqlValue::from(now),
+                        SqlValue::from(now),
+                    ],
+                ).await {
+                    return error.into_response();
+                }
+                let queue_payload = serde_json::json!({"kind":"agent","job_id":job_id}).to_string();
+                if let Err(error) = s.queue.enqueue(
+                    "agent",
+                    Bytes::from(queue_payload),
+                    Some(job_id.as_str()),
+                ).await {
+                    let _ = s.db.execute(
+                        "UPDATE agent_jobs SET status = 'failed', progress = 'Queue unavailable', updated_at = ? WHERE id = ?",
+                        &[SqlValue::from(now), SqlValue::from(job_id.as_str())],
+                    ).await;
+                    return error.into_response();
+                }
+                let reply = "I’m summarizing your unread mail. This will appear here when it’s ready.".to_owned();
+                let assistant_message_id = match password::generate_opaque_token("agm") {
+                    Ok(id) => id,
+                    Err(error) => return error.into_response(),
+                };
+                if let Err(error) = s.db.execute(
+                    "INSERT INTO agent_chat_messages (id, conversation_id, role, content, tool_trace_json, created_at) VALUES (?, ?, 'assistant', ?, '[]', ?)",
+                    &[
+                        SqlValue::from(assistant_message_id.as_str()),
+                        SqlValue::from(conversation_id.as_str()),
+                        SqlValue::from(reply.as_str()),
+                        SqlValue::from(now),
+                    ],
+                ).await {
+                    return error.into_response();
+                }
+                let _ = s.events.publish(RealtimeEvent {
+                    topic: format!("mailbox:{mailbox_id}"),
+                    event_type: "agent.progress".to_owned(),
+                    payload: serde_json::json!({"job_id":job_id,"conversation_id":conversation_id,"status":"queued"}),
+                    timestamp: now,
+                }).await;
+                return Json(serde_json::json!({
+                    "reply":reply,
+                    "conversation_id":conversation_id,
+                    "job_id":job_id,
+                    "queued":true,
+                    "tool_trace":[],
+                })).into_response();
+            }
             let msg_ctx = if let Some(ref mid) = payload.message_id {
                 get_message_detail_with_options(s.db.as_ref(), &scope, mid, false)
                     .await
@@ -11133,7 +12092,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 None
             };
             let lower = prompt.to_ascii_lowercase();
-            let (reply, draft_reply) = if let Some(detail) = msg_ctx {
+            let (mut reply, draft_reply) = if let Some(ref detail) = msg_ctx {
                 let sender = if detail.summary.sender_name.is_empty() {
                     detail.summary.sender_address.as_str()
                 } else {
@@ -11215,9 +12174,271 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     None,
                 )
             };
+            let stored_config = match load_stored_agent_config(s.db.as_ref()).await {
+                Ok(config) => config,
+                Err(error) => return error.into_response(),
+            };
+            let provider_config = match agent_provider_config(&stored_config, &s.secret_key) {
+                Ok(config) => config,
+                Err(error) => return error.into_response(),
+            };
+            let month_start = agent_month_start(now).await;
+            let usage = match s.db.query_one(
+                "SELECT COALESCE(SUM(input_tokens + output_tokens), 0) AS tokens FROM ai_usage WHERE user_id = ? AND created_at >= ?",
+                &[SqlValue::from(user.id.as_str()), SqlValue::from(month_start)],
+            ).await {
+                Ok(Some(row)) => row.i64("tokens").unwrap_or(0).max(0) as u64,
+                Ok(None) => 0,
+                Err(error) => return error.into_response(),
+            };
+            let output_reserve = if provider_config.provider == crate::agent::Provider::Local {
+                0
+            } else {
+                u64::from(provider_config.max_tokens)
+            };
+            let estimated_tokens = u64::try_from(
+                prompt.len().saturating_add(instructions.len()).div_ceil(4),
+            )
+            .unwrap_or(u64::MAX)
+            .saturating_add(output_reserve);
+            if provider_config.monthly_token_budget > 0
+                && usage.saturating_add(estimated_tokens) > provider_config.monthly_token_budget
+            {
+                return GolError::BadRequest("monthly AI token budget reached".to_owned())
+                    .into_response();
+            }
+            let mut tool_trace = Vec::new();
+            let mut approval_card = None;
+            if provider_config.provider != crate::agent::Provider::Local {
+                let tools = crate::agent::tool_definitions()
+                    .into_iter()
+                    .filter(|tool| allowed_tools.iter().any(|name| tool["function"]["name"] == name.as_str()))
+                    .collect::<Vec<_>>();
+                let mut messages = Vec::new();
+                let mut system = format!(
+                    "You are the mail-gol assistant for mailbox {mailbox_id}. Use only the tools provided."
+                );
+                if !instructions.trim().is_empty() {
+                    system.push_str("\n\nMailbox instructions: ");
+                    system.push_str(&instructions);
+                }
+                if let Some(detail) = msg_ctx.as_ref() {
+                    system.push_str("\n\n");
+                    system.push_str(&format!(
+                        "Current message context: From {} <{}>; subject {}; body: {}",
+                        detail.summary.sender_name,
+                        detail.summary.sender_address,
+                        detail.summary.subject,
+                        detail.body_text.chars().take(6_000).collect::<String>()
+                    ));
+                }
+                if !system.is_empty() {
+                    messages.push(crate::agent::ChatMessage {
+                        role: "system".to_owned(),
+                        content: system,
+                        tool_calls: None,
+                        tool_call_id: None,
+                    });
+                }
+                let history = match s.db.query(
+                    "SELECT role, content FROM agent_chat_messages WHERE conversation_id = ? AND id <> ? ORDER BY created_at DESC, id DESC LIMIT 19",
+                    &[SqlValue::from(conversation_id.as_str()), SqlValue::from(user_message_id.as_str())],
+                ).await {
+                    Ok(rows) => rows,
+                    Err(error) => return error.into_response(),
+                };
+                messages.extend(history.into_iter().rev().map(|row| crate::agent::ChatMessage {
+                    role: row.text("role").unwrap_or_else(|_| "user".to_owned()),
+                    content: row.text("content").unwrap_or_default(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                }));
+                messages.push(crate::agent::ChatMessage {
+                    role: "user".to_owned(),
+                    content: prompt.to_owned(),
+                    tool_calls: None,
+                    tool_call_id: None,
+                });
+                for _ in 0..4 {
+                    let input_reserve = u64::try_from(
+                        messages.iter().map(|message| message.content.len()).sum::<usize>().div_ceil(4),
+                    )
+                    .unwrap_or(u64::MAX);
+                    if provider_config.monthly_token_budget > 0
+                        && usage.saturating_add(input_reserve)
+                            .saturating_add(u64::from(provider_config.max_tokens))
+                            > provider_config.monthly_token_budget
+                    {
+                        return GolError::BadRequest("monthly AI token budget reached".to_owned())
+                            .into_response();
+                    }
+                    let completion = match complete_agent_provider(&s, &provider_config, &messages, &tools).await {
+                        Ok(completion) => completion,
+                        Err(error) => return error.into_response(),
+                    };
+                    let input_tokens = if completion.input_tokens == 0 {
+                        input_reserve
+                    } else {
+                        completion.input_tokens
+                    };
+                    let output_tokens = if completion.output_tokens == 0 {
+                        let tool_bytes = serde_json::to_vec(&completion.tool_calls)
+                            .map_or(0, |encoded| encoded.len());
+                        u64::try_from(
+                            completion.text.len().saturating_add(tool_bytes).div_ceil(4),
+                        )
+                        .unwrap_or(u64::MAX)
+                    } else {
+                        completion.output_tokens
+                    };
+                    if let Err(error) = record_agent_usage(
+                        s.db.as_ref(), &user.id, &provider_config.model, "chat",
+                        input_tokens, output_tokens, now,
+                    ).await {
+                        return error.into_response();
+                    }
+                    if completion.tool_calls.is_empty() {
+                        if !completion.text.is_empty() {
+                            reply = completion.text;
+                        }
+                        break;
+                    }
+                    let requested_tools = completion
+                        .tool_calls
+                        .iter()
+                        .map(|call| call.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    messages.push(crate::agent::ChatMessage {
+                        role: "assistant".to_owned(),
+                        content: if completion.text.is_empty() {
+                            format!("Using tools: {requested_tools}.")
+                        } else {
+                            completion.text.clone()
+                        },
+                        tool_calls: Some(completion.tool_calls.clone()),
+                        tool_call_id: None,
+                    });
+                    for call in completion.tool_calls {
+                        let tool_result = if !allowed_tools.contains(&call.name) {
+                            serde_json::json!({"error":"tool is not allowed for this mailbox"})
+                        } else if call.name == "send_message" {
+                            let send_mailbox = call.arguments["mailbox_id"]
+                                .as_str()
+                                .filter(|id| !id.is_empty())
+                                .unwrap_or(mailbox_id.as_str());
+                            if !send_scope.contains(send_mailbox) {
+                                serde_json::json!({"error":"send permission denied for mailbox"})
+                            } else if require_approval {
+                                let approval_id = match password::generate_opaque_token("aga") {
+                                    Ok(id) => id,
+                                    Err(error) => return error.into_response(),
+                                };
+                                let mut request = call.arguments.clone();
+                                request["mailbox_id"] = serde_json::Value::String(send_mailbox.to_owned());
+                                let request_json = request.to_string();
+                                if let Err(error) = s.db.execute(
+                                    "INSERT INTO agent_send_approvals (id, user_id, conversation_id, request_json, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
+                                    &[
+                                        SqlValue::from(approval_id.as_str()),
+                                        SqlValue::from(user.id.as_str()),
+                                        SqlValue::from(conversation_id.as_str()),
+                                        SqlValue::from(request_json.as_str()),
+                                        SqlValue::from(now),
+                                    ],
+                                ).await {
+                                    return error.into_response();
+                                }
+                                approval_card = Some(serde_json::json!({
+                                    "id":approval_id,
+                                    "to":request["to"],
+                                    "subject":request["subject"],
+                                    "body_text":request["body_text"],
+                                }));
+                                serde_json::json!({"approval_required":true,"approval_id":approval_id})
+                            } else {
+                                let mut request = call.arguments.clone();
+                                request["mailbox_id"] = serde_json::Value::String(send_mailbox.to_owned());
+                                let input: SendInput = match serde_json::from_value(request) {
+                                    Ok(input) => input,
+                                    Err(_) => return GolError::BadRequest("invalid send tool arguments".to_owned()).into_response(),
+                                };
+                                match send_message(
+                                    s.db.as_ref(), s.store.as_ref(), s.transport_resolver.as_ref(),
+                                    &send_scope, &input, now,
+                                ).await {
+                                    Ok(result) => serde_json::json!({"sent":true,"message_id":result.id}),
+                                    Err(error) => serde_json::json!({"error":error.public_message()}),
+                                }
+                            }
+                        } else {
+                            match crate::agent::execute_tool(
+                                &call.name,
+                                &call.arguments,
+                                s.db.as_ref(),
+                                s.store.as_ref(),
+                                &scope,
+                                &send_scope,
+                                &user.id,
+                                now,
+                            ).await {
+                                Ok(value) => value,
+                                Err(error) => serde_json::json!({"error":error.public_message()}),
+                            }
+                        };
+                        let tool_result_text = tool_result.to_string();
+                        tool_trace.push(serde_json::json!({
+                            "name":call.name,"arguments":call.arguments,"result":tool_result
+                        }));
+                        messages.push(crate::agent::ChatMessage {
+                            role: "tool".to_owned(),
+                            content: tool_result_text.chars().take(6_000).collect::<String>(),
+                            tool_calls: None,
+                            tool_call_id: Some(call.id.clone()),
+                        });
+                        let _ = s.events.publish(RealtimeEvent {
+                            topic: format!("mailbox:{mailbox_id}"),
+                            event_type: "agent.progress".to_owned(),
+                            payload: serde_json::json!({"conversation_id":conversation_id,"tool":call.name}),
+                            timestamp: now,
+                        }).await;
+                    }
+                }
+            } else {
+                let input_tokens = u64::try_from(prompt.len().div_ceil(4)).unwrap_or(0);
+                let output_tokens = u64::try_from(reply.len().div_ceil(4)).unwrap_or(0);
+                if let Err(error) = record_agent_usage(
+                    s.db.as_ref(), &user.id, "local-deterministic", "chat",
+                    input_tokens, output_tokens, now,
+                ).await {
+                    return error.into_response();
+                }
+            }
+            let tool_trace_json = serde_json::to_string(&tool_trace).unwrap_or_else(|_| "[]".to_owned());
+            if let Err(error) = s.db.execute(
+                "INSERT INTO agent_chat_messages (id, conversation_id, role, content, tool_trace_json, created_at) VALUES (?, ?, 'assistant', ?, ?, ?)",
+                &[
+                    SqlValue::from(password::generate_opaque_token("agm").unwrap_or_default().as_str()),
+                    SqlValue::from(conversation_id.as_str()),
+                    SqlValue::from(reply.as_str()),
+                    SqlValue::from(tool_trace_json.as_str()),
+                    SqlValue::from(now),
+                ],
+            ).await {
+                return error.into_response();
+            }
+            if let Err(error) = s.db.execute(
+                "UPDATE agent_conversations SET updated_at = ? WHERE id = ? AND user_id = ?",
+                &[SqlValue::from(now), SqlValue::from(conversation_id.as_str()), SqlValue::from(user.id.as_str())],
+            ).await {
+                return error.into_response();
+            }
             Json(serde_json::json!({
                 "reply": reply,
                 "draft_reply": draft_reply,
+                "conversation_id": conversation_id,
+                "tool_trace": tool_trace,
+                "approval": approval_card,
             }))
             .into_response()
         }
@@ -15252,7 +16473,38 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 })).collect::<Vec<_>>(),
                 Err(error) => return error.into_response(),
             };
-            Json(serde_json::json!({ "totals": totals, "groups": groups })).into_response()
+            let day_bucket = match s.db.dialect() {
+                SqlDialect::Mysql => "CAST(a.created_at / 86400 AS SIGNED)",
+                SqlDialect::Sqlite => "CAST(a.created_at / 86400 AS INTEGER)",
+                SqlDialect::Postgres => "CAST(a.created_at / 86400 AS BIGINT)",
+            };
+            let daily_sql = format!(
+                "SELECT {day_bucket} AS day_bucket, u.email AS user, a.model,
+                        COUNT(*) AS requests, COALESCE(SUM(a.input_tokens), 0) AS input_tokens,
+                        COALESCE(SUM(a.output_tokens), 0) AS output_tokens,
+                        COALESCE(SUM(a.cost_micros), 0) AS cost_micros
+                 FROM ai_usage a LEFT JOIN users u ON u.id = a.user_id
+                 GROUP BY day_bucket, a.user_id, u.email, a.model ORDER BY day_bucket DESC LIMIT 1000"
+            );
+            let daily = match s.db.query(&daily_sql, &[]).await {
+                Ok(rows) => rows.into_iter().map(|row| {
+                    let bucket = row.i64("day_bucket").unwrap_or(0);
+                    let day = chrono::DateTime::<Utc>::from_timestamp(bucket.saturating_mul(86_400), 0)
+                        .map(|date| date.format("%Y-%m-%d").to_string())
+                        .unwrap_or_default();
+                    serde_json::json!({
+                        "day":day,
+                        "user":row.opt_text("user").ok().flatten(),
+                        "model":row.text("model").unwrap_or_default(),
+                        "requests":row.i64("requests").unwrap_or(0),
+                        "input_tokens":row.i64("input_tokens").unwrap_or(0),
+                        "output_tokens":row.i64("output_tokens").unwrap_or(0),
+                        "cost_micros":row.i64("cost_micros").unwrap_or(0),
+                    })
+                }).collect::<Vec<_>>(),
+                Err(error) => return error.into_response(),
+            };
+            Json(serde_json::json!({ "totals": totals, "groups": groups, "daily": daily })).into_response()
         }
     })?;
 

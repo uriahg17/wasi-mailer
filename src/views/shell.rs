@@ -68,9 +68,12 @@ fn render_ai_sidebar() -> String {
   <div class="ai-head">
     <span class="ai-head-title">{ICO_SPARKLE}<span>Assistant</span></span>
     <span class="ai-head-actions">
+      <button type="button" class="ico-btn sm" id="ai-history-btn" title="Conversation history" aria-label="Conversation history" aria-expanded="false">{ICO_CLOCK}</button>
+      <button type="button" class="ico-btn sm" id="ai-new-chat-btn" title="New chat" aria-label="New chat">{ICO_PLUS}</button>
       <button type="button" class="ico-btn sm" id="ai-expand-btn" title="Expand assistant" aria-label="Expand assistant">{ICO_EXPAND}</button>
       <button type="button" class="ico-btn sm" id="ai-close-btn" title="Close assistant" aria-label="Close assistant">{ICO_X}</button>
     </span>
+    <div class="ai-history-popover" id="ai-history-popover" hidden></div>
   </div>
   <div class="ai-body" id="ai-body">
     <div id="ai-empty-state">
@@ -215,7 +218,7 @@ pub(super) fn render_shell_page(
         ("inbox", "/inbox", "Inbox", ICO_INBOX),
         ("starred", "/starred", "Starred", ICO_STAR),
         ("snoozed", "/snoozed", "Snoozed", ICO_CALENDAR),
-        ("scheduled", "/scheduled", "Scheduled", ICO_SEND),
+        ("scheduled", "/scheduled", "Scheduled", ICO_CLOCK),
         ("sent", "/sent", "Sent", ICO_SEND),
         ("drafts", "/drafts", "Drafts", ICO_FILE),
         ("archived", "/archived", "Archive", ICO_ARCHIVE),

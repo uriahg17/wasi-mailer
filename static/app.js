@@ -209,6 +209,8 @@
 
   /* 2. AI Assistant Sidebar state */
   let aiContext = { id: null, subject: null };
+  let aiConversationId = null;
+  let aiJobPollTimer = null;
 
   function setAiContext(id, subject) {
     aiContext = { id, subject };
@@ -222,6 +224,171 @@
         pill.style.display = "none";
       }
     }
+  }
+
+  function renderAiApproval(approval, container) {
+    if (!approval || !approval.id || !container) return;
+    const card = document.createElement("section");
+    card.className = "ai-approval-card";
+    const heading = document.createElement("strong");
+    heading.textContent = "Send approval required";
+    const recipient = document.createElement("p");
+    recipient.textContent = "To: " + (approval.to || "—");
+    const subject = document.createElement("p");
+    subject.textContent = "Subject: " + (approval.subject || "(no subject)");
+    const body = document.createElement("p");
+    body.textContent = approval.body_text || "";
+    const actions = document.createElement("div");
+    actions.className = "ai-approval-actions";
+    if (approval.status === "pending" || !approval.status) {
+      for (const [approve, label, icon] of [[true, "Approve send", "✓"], [false, "Reject send", "×"]]) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "ico-btn sm";
+        button.title = label;
+        button.setAttribute("aria-label", label);
+        button.textContent = icon;
+        button.dataset.agentApproval = approval.id;
+        button.dataset.agentDecision = String(approve);
+        actions.appendChild(button);
+      }
+    } else {
+      const status = document.createElement("span");
+      status.className = "muted";
+      status.textContent = approval.status === "approved" ? "Approved" : "Rejected";
+      actions.appendChild(status);
+    }
+    card.append(heading, recipient, subject);
+    if (approval.body_text) card.appendChild(body);
+    card.appendChild(actions);
+    container.appendChild(card);
+  }
+
+  function renderAiStoredMessage(message, approvals) {
+    const box = document.getElementById("ai-messages");
+    if (!box) return;
+    const item = document.createElement("div");
+    item.className = "ai-msg " + (message.role === "user" ? "user" : "assistant");
+    item.textContent = message.content || "";
+    const trace = Array.isArray(message.tool_trace) ? message.tool_trace : [];
+    if (trace.length) {
+      const details = document.createElement("details");
+      details.className = "ai-tool-trace";
+      const summary = document.createElement("summary");
+      summary.textContent = "Tool-call trace · " + trace.length;
+      const pre = document.createElement("pre");
+      pre.textContent = JSON.stringify(trace, null, 2);
+      details.append(summary, pre);
+      item.appendChild(details);
+    }
+    box.appendChild(item);
+    if (message.role === "assistant") {
+      for (const approval of approvals || []) {
+        renderAiApproval(approval, item);
+      }
+    }
+  }
+
+  async function refreshAiHistory() {
+    const popover = document.getElementById("ai-history-popover");
+    if (!popover) return;
+    const response = await fetch("/api/agent/conversations");
+    if (!response.ok) return;
+    const data = await response.json();
+    popover.replaceChildren();
+    const conversations = data.conversations || [];
+    if (!conversations.length) {
+      const empty = document.createElement("div");
+      empty.className = "ai-history-empty";
+      empty.textContent = "No conversations yet";
+      popover.appendChild(empty);
+      return;
+    }
+    for (const conversation of conversations) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "ai-history-item";
+      button.textContent = conversation.title || "New chat";
+      button.dataset.agentConversation = conversation.id;
+      button.setAttribute("aria-current", String(conversation.id === aiConversationId));
+      popover.appendChild(button);
+    }
+  }
+
+  async function loadAiConversation(id) {
+    const response = await fetch("/api/agent/conversations/" + encodeURIComponent(id));
+    if (!response.ok) return;
+    const data = await response.json();
+    aiConversationId = data.id;
+    const box = document.getElementById("ai-messages");
+    const empty = document.getElementById("ai-empty-state");
+    if (empty) empty.style.display = "none";
+    if (box) {
+      box.replaceChildren();
+      const messages = data.messages || [];
+      const lastAssistant = messages.findLastIndex((message) => message.role === "assistant");
+      for (const [index, message] of messages.entries()) {
+        renderAiStoredMessage(message, index === lastAssistant ? (data.approvals || []) : []);
+      }
+      if (lastAssistant < 0) {
+        for (const approval of data.approvals || []) {
+          if (approval.status === "pending") renderAiApproval(approval, box);
+        }
+      }
+      box.parentElement.scrollTop = box.parentElement.scrollHeight;
+    }
+    await refreshAiHistory();
+  }
+
+  function initAiAssistant() {
+    const sidebar = document.getElementById("ai-sidebar");
+    if (!sidebar || sidebar.dataset.agentInitialized) return;
+    sidebar.dataset.agentInitialized = "true";
+    const historyButton = document.getElementById("ai-history-btn");
+    const historyPopover = document.getElementById("ai-history-popover");
+    historyButton?.addEventListener("click", async () => {
+      if (!historyPopover) return;
+      historyPopover.hidden = !historyPopover.hidden;
+      historyButton.setAttribute("aria-expanded", String(!historyPopover.hidden));
+      if (!historyPopover.hidden) await refreshAiHistory();
+    });
+    document.getElementById("ai-new-chat-btn")?.addEventListener("click", () => {
+      if (aiJobPollTimer) clearInterval(aiJobPollTimer);
+      aiJobPollTimer = null;
+      aiConversationId = null;
+      const box = document.getElementById("ai-messages");
+      const empty = document.getElementById("ai-empty-state");
+      if (box) box.replaceChildren();
+      if (empty) empty.style.display = "";
+      if (historyPopover) historyPopover.hidden = true;
+      historyButton?.setAttribute("aria-expanded", "false");
+      refreshAiHistory();
+      document.getElementById("ai-prompt-input")?.focus();
+    });
+    historyPopover?.addEventListener("click", (event) => {
+      const button = event.target.closest("[data-agent-conversation]");
+      if (!button) return;
+      historyPopover.hidden = true;
+      historyButton?.setAttribute("aria-expanded", "false");
+      loadAiConversation(button.dataset.agentConversation);
+    });
+    sidebar.addEventListener("click", async (event) => {
+      const button = event.target.closest("[data-agent-approval]");
+      if (!button) return;
+      button.disabled = true;
+      const response = await fetch("/api/agent/approvals/" + encodeURIComponent(button.dataset.agentApproval) + "/decision", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ approve: button.dataset.agentDecision === "true" }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && aiConversationId) await loadAiConversation(aiConversationId);
+      else {
+        button.disabled = false;
+        toast(data.error || "Could not update send approval");
+      }
+    });
+    refreshAiHistory();
   }
 
   async function sendAiPrompt(promptText) {
@@ -247,10 +414,16 @@
       const res = await fetch("/api/ai/chat", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt: text, message_id: aiContext.id }),
+        body: JSON.stringify({
+          prompt: text,
+          message_id: aiContext.id,
+          mailbox_id: document.body.dataset.mailboxId || undefined,
+          conversation_id: aiConversationId || undefined,
+        }),
       });
       const data = await res.json();
       pending.textContent = data.reply || "No response.";
+      if (data.conversation_id) aiConversationId = data.conversation_id;
       if (data.draft_reply && aiContext.id) {
         const link = document.createElement("a");
         link.className = "text-link-btn";
@@ -261,6 +434,36 @@
         pending.appendChild(document.createElement("br"));
         pending.appendChild(link);
       }
+      if (Array.isArray(data.tool_trace) && data.tool_trace.length) {
+        const details = document.createElement("details");
+        details.className = "ai-tool-trace";
+        const summary = document.createElement("summary");
+        summary.textContent = "Tool-call trace · " + data.tool_trace.length;
+        const pre = document.createElement("pre");
+        pre.textContent = JSON.stringify(data.tool_trace, null, 2);
+        details.append(summary, pre);
+        pending.appendChild(details);
+      }
+      if (data.approval) renderAiApproval(data.approval, pending);
+      if (data.job_id) {
+        if (aiJobPollTimer) clearInterval(aiJobPollTimer);
+        const progress = document.createElement("small");
+        progress.className = "ai-job-progress";
+        progress.textContent = "Queued";
+        pending.appendChild(progress);
+        aiJobPollTimer = setInterval(async () => {
+          const jobResponse = await fetch("/api/agent/jobs/" + encodeURIComponent(data.job_id));
+          if (!jobResponse.ok) return;
+          const job = await jobResponse.json();
+          progress.textContent = job.progress || job.status || "Working…";
+          if (job.status === "completed" || job.status === "failed") {
+            clearInterval(aiJobPollTimer);
+            aiJobPollTimer = null;
+            if (aiConversationId) await loadAiConversation(aiConversationId);
+          }
+        }, 1500);
+      }
+      refreshAiHistory();
     } catch {
       pending.textContent = "Could not reach assistant.";
     }
@@ -950,9 +1153,9 @@
           const image = document.createElement("img");
           image.className = "crm-avatar-image";
           image.alt = "";
-          image.src = row.dataset.crmAvatar;
-          image.addEventListener("error", () => image.remove(), { once: true });
+          image.onerror = () => image.remove();
           rowAvatar.append(image);
+          image.src = row.dataset.crmAvatar;
         }
       }
       const body = document.getElementById("crm-inspector-body");
@@ -966,9 +1169,9 @@
           const image = document.createElement("img");
           image.className = "crm-avatar-image";
           image.alt = "";
-          image.src = row.dataset.crmAvatar;
-          image.addEventListener("error", () => image.remove(), { once: true });
+          image.onerror = () => image.remove();
           av.append(image);
+          image.src = row.dataset.crmAvatar;
         }
       }
       document.getElementById("crm-det-name").textContent = row.dataset.crmName;
@@ -2170,6 +2373,7 @@
     }
     const aiUsageList = document.getElementById("admin-ai-usage-list");
     if (aiUsageList) {
+      const aiUsageDaily = document.getElementById("admin-ai-usage-daily");
       fetch("/api/admin/ai-usage").then((response) => response.ok ? response.json() : null).then((data) => {
         if (!data) {
           aiUsageList.innerHTML = '<p class="settings-empty">Could not load AI usage.</p>';
@@ -2187,7 +2391,112 @@
           esc(group.output_tokens) + ' output tokens</small></span><strong>$' +
           (Number(group.cost_micros || 0) / 1000000).toFixed(4) + '</strong></div>'
         ).join("") || '<p class="settings-empty">No AI usage recorded yet.</p>';
+        if (aiUsageDaily) aiUsageDaily.innerHTML = (data.daily || []).map((day) =>
+          '<div class="settings-list-row"><span><strong>' + esc(day.day) + ' · ' +
+          esc(day.user || "Unknown user") + ' · ' + esc(day.model) + '</strong><small>' +
+          esc(day.requests) + ' requests · ' + esc(day.input_tokens) + ' input / ' +
+          esc(day.output_tokens) + ' output tokens</small></span><strong>$' +
+          (Number(day.cost_micros || 0) / 1000000).toFixed(4) + '</strong></div>'
+        ).join("") || '<p class="settings-empty">No daily usage recorded yet.</p>';
       }).catch(() => { aiUsageList.innerHTML = '<p class="settings-empty">Could not load AI usage.</p>'; });
+    }
+    const agentForm = document.getElementById("admin-agent-form");
+    if (agentForm) {
+      const status = document.getElementById("admin-agent-status");
+      const keyState = document.getElementById("admin-agent-key-state");
+      const fields = Object.fromEntries(["provider", "model", "base_url", "account_id", "temperature", "max_tokens", "monthly_token_budget"].map((name) => [name, agentForm.elements.namedItem(name)]));
+      const apiKeyInput = agentForm.elements.namedItem("api_key");
+      const loadAgent = async () => {
+        const response = await fetch("/api/admin/agent");
+        if (!response.ok) throw new Error("Could not load AI agent settings.");
+        const data = await response.json();
+        for (const [name, field] of Object.entries(fields)) if (field) field.value = data[name] ?? "";
+        if (apiKeyInput) apiKeyInput.placeholder = data.key_configured ? "Leave blank to keep the current key" : "Enter a key for the selected provider";
+        if (keyState) keyState.textContent = data.key_configured ? "Key configured: " + data.masked_key : "No key configured.";
+      };
+      loadAgent().catch((error) => { if (status) status.textContent = error.message; });
+      agentForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const payload = Object.fromEntries(new FormData(agentForm));
+        payload.temperature = Number(payload.temperature);
+        payload.max_tokens = Number(payload.max_tokens);
+        payload.monthly_token_budget = Number(payload.monthly_token_budget);
+        const response = await fetch("/api/admin/agent", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (status) status.textContent = response.ok ? "Configuration saved." : (data.error || "Could not save configuration.");
+        if (response.ok) {
+          apiKeyInput.value = "";
+          apiKeyInput.placeholder = data.key_configured ? "Leave blank to keep the current key" : "Enter a key for the selected provider";
+          if (keyState) keyState.textContent = data.key_configured ? "Key configured: " + data.masked_key : "No key configured.";
+        }
+      });
+      document.getElementById("admin-agent-test")?.addEventListener("click", async () => {
+        if (status) status.textContent = "Testing connection…";
+        const response = await fetch("/api/admin/agent/test", { method: "POST" });
+        const data = await response.json().catch(() => ({}));
+        if (status) status.textContent = response.ok ? "Connection successful." : (data.error || "Connection failed.");
+      });
+    }
+    const mailboxAgentForm = document.getElementById("agent-mailbox-form");
+    if (mailboxAgentForm) {
+      const mailboxSelect = mailboxAgentForm.elements.namedItem("mailbox_id");
+      const mailboxStatus = document.getElementById("agent-mailbox-status");
+      const loadMailboxAgentSettings = async () => {
+        const mailboxId = mailboxSelect.value;
+        if (!mailboxId) return;
+        const response = await fetch("/api/agent/settings?mailbox_id=" + encodeURIComponent(mailboxId));
+        if (!response.ok) {
+          if (mailboxStatus) mailboxStatus.textContent = "Could not load mailbox settings.";
+          return;
+        }
+        const settings = await response.json();
+        mailboxAgentForm.elements.namedItem("enabled").checked = !!settings.enabled;
+        mailboxAgentForm.elements.namedItem("instructions").value = settings.instructions || "";
+        mailboxAgentForm.elements.namedItem("require_approval_before_send").checked =
+          settings.require_approval_before_send !== false;
+        const allowed = new Set(settings.allowed_tools || []);
+        mailboxAgentForm.querySelectorAll('[name="allowed_tools"]').forEach((input) => {
+          input.checked = allowed.has(input.value);
+        });
+        if (mailboxStatus) mailboxStatus.textContent = "";
+      };
+      fetch("/api/mailboxes")
+        .then((response) => response.ok ? response.json() : Promise.reject(new Error("Could not load mailboxes.")))
+        .then((data) => {
+          const mailboxes = data.mailboxes || [];
+          mailboxSelect.replaceChildren();
+          for (const mailbox of mailboxes) {
+            const option = document.createElement("option");
+            option.value = mailbox.id;
+            option.textContent = mailbox.email || mailbox.address || mailbox.id;
+            mailboxSelect.appendChild(option);
+          }
+          if (mailboxes.length) loadMailboxAgentSettings();
+          else if (mailboxStatus) mailboxStatus.textContent = "No accessible mailboxes.";
+        })
+        .catch((error) => { if (mailboxStatus) mailboxStatus.textContent = error.message; });
+      mailboxSelect.addEventListener("change", loadMailboxAgentSettings);
+      mailboxAgentForm.addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const payload = {
+          mailbox_id: mailboxSelect.value,
+          enabled: mailboxAgentForm.elements.namedItem("enabled").checked,
+          instructions: mailboxAgentForm.elements.namedItem("instructions").value,
+          allowed_tools: Array.from(mailboxAgentForm.querySelectorAll('[name="allowed_tools"]:checked')).map((input) => input.value),
+          require_approval_before_send: mailboxAgentForm.elements.namedItem("require_approval_before_send").checked,
+        };
+        const response = await fetch("/api/agent/settings", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (mailboxStatus) mailboxStatus.textContent = response.ok ? "Mailbox settings saved." : (data.error || "Could not save settings.");
+      });
     }
     const applyMigrations = document.getElementById("admin-apply-migrations");
     if (applyMigrations && !applyMigrations.disabled) applyMigrations.onclick = async () => {
@@ -2950,6 +3259,7 @@
     initFantasticalCalendar();
     initBookingCalendar();
     initPublicBooking();
+  initAiAssistant();
   initCrmContacts();
   initDrive();
   initAdmin();
@@ -3746,6 +4056,10 @@
       await loadInboxRules();
     } else if (section === "mailboxes") {
       document.querySelectorAll("[data-mailbox-avatar]").forEach((img) => {
+        img.addEventListener("error", () => {
+          img.hidden = true;
+          if (img.previousElementSibling) img.previousElementSibling.hidden = false;
+        }, { once: true });
         img.addEventListener("load", () => {
           img.hidden = false;
           if (img.previousElementSibling) img.previousElementSibling.hidden = true;

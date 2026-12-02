@@ -2,6 +2,8 @@
 
 pub mod access;
 pub mod admin;
+/// AI provider adapters and agent response parsing.
+pub mod agent;
 pub mod api_v1;
 pub mod audit;
 pub mod aws;

@@ -276,6 +276,66 @@ pub async fn run_scheduled_backup(
 
 const ADDITIONAL_BACKUP_TABLES: &[(&str, &[&str])] = &[
     (
+        "mailbox_agent_settings",
+        &[
+            "mailbox_id",
+            "enabled",
+            "instructions",
+            "allowed_tools_json",
+            "require_approval_send",
+            "updated_at",
+        ],
+    ),
+    (
+        "agent_conversations",
+        &[
+            "id",
+            "user_id",
+            "mailbox_id",
+            "title",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "agent_chat_messages",
+        &[
+            "id",
+            "conversation_id",
+            "role",
+            "content",
+            "tool_trace_json",
+            "created_at",
+        ],
+    ),
+    (
+        "agent_send_approvals",
+        &[
+            "id",
+            "user_id",
+            "conversation_id",
+            "request_json",
+            "status",
+            "created_at",
+            "decided_at",
+        ],
+    ),
+    (
+        "agent_jobs",
+        &[
+            "id",
+            "user_id",
+            "conversation_id",
+            "job_type",
+            "input_text",
+            "status",
+            "progress",
+            "result",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
         "drive_folders",
         &[
             "id",

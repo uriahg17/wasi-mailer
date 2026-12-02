@@ -101,7 +101,7 @@ pub fn render_contacts_page(ctx: &ShellContext<'_>, contacts: &[Contact]) -> Str
     <div><label class="crm-field-label">Notes</label><textarea class="crm-notes-area" id="crm-ed-notes" placeholder="Add private notes…">{notes}</textarea></div>
     <div style="display:flex;align-items:center;justify-content:space-between">
       <span class="crm-save-status" id="crm-save-status"></span>
-      <button type="submit" class="ico-btn accent-pill" title="Save contact" aria-label="Save contact">{ICO_CHECKLIST}</button>
+      <button type="submit" class="ico-btn accent-pill" title="Save" aria-label="Save">{ICO_CHECK}</button>
     </div>
   </form>
   <section class="crm-field-group" style="margin-top:18px">

@@ -75,10 +75,10 @@ async fn login(app: &TestApp, email: &str) -> String {
     reason = "migration definitions are required for schema assertions"
 )]
 fn all_migrations_ship_sqlite_postgres_and_mysql_dialects() {
-    assert_eq!(MIGRATIONS.len(), 31);
+    assert_eq!(MIGRATIONS.len(), 32);
     assert_eq!(
         MIGRATIONS.last().map(|migration| migration.version),
-        Some("0031")
+        Some("0032")
     );
     for m in MIGRATIONS {
         assert!(
@@ -161,6 +161,26 @@ fn all_migrations_ship_sqlite_postgres_and_mysql_dialects() {
             "drive_public_shares",
             "drive_uploads",
             "drive_upload_parts",
+        ] {
+            assert!(sql.contains(table));
+        }
+    }
+    let agent_migration = MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == "0032")
+        .expect("agent migration");
+    for sql in [
+        agent_migration.sqlite_sql,
+        agent_migration.postgres_sql.expect("postgres"),
+        agent_migration.mysql_sql.expect("mysql"),
+    ] {
+        for table in [
+            "mailbox_agent_settings",
+            "agent_conversations",
+            "agent_chat_messages",
+            "agent_send_approvals",
+            "agent_jobs",
+            "ai_model_prices",
         ] {
             assert!(sql.contains(table));
         }

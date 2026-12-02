@@ -389,6 +389,7 @@ pub async fn fetch(
         queue,
         transport_resolver,
         provider_http,
+        workers_ai: env.ai("AI").ok(),
         vapid_subject: worker_env_value(&env, "MAIL_GOL_VAPID_SUBJECT"),
         cloudflare_api_token: worker_env_value(&env, "CLOUDFLARE_API_TOKEN"),
         rate_limiter,
@@ -511,7 +512,30 @@ pub async fn queue(
 
     let queue_name = batch.queue();
     if queue_name == "mail-gol-agent" {
-        batch.ack_all();
+        for msg in batch.messages()? {
+            let payload_str = msg
+                .body()
+                .get("payload")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let job_id = serde_json::from_str::<serde_json::Value>(payload_str)
+                .ok()
+                .and_then(|payload| {
+                    payload
+                        .get("job_id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                });
+            let Some(job_id) = job_id else {
+                msg.ack();
+                continue;
+            };
+            let now = (worker::Date::now().as_millis() / 1_000) as i64;
+            match crate::agent::process_queued_job(db.as_ref(), &job_id, now, None).await {
+                Ok(_) => msg.ack(),
+                Err(_) => msg.retry(),
+            }
+        }
         return Ok(());
     }
     for msg in batch.messages()? {
@@ -755,6 +779,7 @@ async fn scheduled_inner(event: worker::ScheduledEvent, env: worker::Env) -> wor
         }),
         transport_resolver: resolver,
         provider_http,
+        workers_ai: env.ai("AI").ok(),
         vapid_subject: worker_env_value(&env, "MAIL_GOL_VAPID_SUBJECT"),
         cloudflare_api_token: worker_env_value(&env, "CLOUDFLARE_API_TOKEN"),
         rate_limiter: Arc::new(MemoryRateLimiter::new()),

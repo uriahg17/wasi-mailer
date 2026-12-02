@@ -1,0 +1,1183 @@
+//! Provider adapters and response parsing for the mailbox assistant.
+
+use bytes::Bytes;
+use gol::db::{Database, SqlValue};
+use gol::error::{GolError, Result};
+use gol::http_client::{HttpClient, HttpRequest};
+use gol::realtime::{EventPublisher, RealtimeEvent};
+use gol::storage::ObjectStore;
+use serde::{Deserialize, Serialize};
+
+use crate::access::{MailboxPermission, MailboxScope, resolve_mailbox_scope};
+use crate::outbound::{DraftInput, save_draft};
+use crate::pim::{CalendarEventInput, create_calendar_event};
+use crate::repo::get_message_detail_with_options;
+use crate::search::search_messages_scoped;
+use gol::PageRequest;
+
+/// Supported AI provider backends.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Provider {
+    /// Deterministic local assistant that does not send data externally.
+    #[default]
+    Local,
+    /// OpenAI Chat Completions API.
+    #[serde(rename = "openai")]
+    OpenAi,
+    /// Anthropic Messages API.
+    Anthropic,
+    /// Cloudflare Workers AI REST API.
+    WorkersAi,
+    /// Any OpenAI-compatible Chat Completions endpoint.
+    #[serde(rename = "openai-compatible")]
+    OpenAiCompatible,
+}
+
+/// Provider settings, including a decrypted key for internal request construction.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderConfig {
+    /// Provider identifier.
+    #[serde(default)]
+    pub provider: Provider,
+    /// Provider model identifier.
+    #[serde(default)]
+    pub model: String,
+    /// Decrypted provider API key. Never serialize this into an API response.
+    #[serde(default)]
+    pub api_key: String,
+    /// OpenAI-compatible endpoint base URL.
+    #[serde(default)]
+    pub base_url: String,
+    /// Cloudflare account ID for native REST calls.
+    #[serde(default)]
+    pub account_id: String,
+    /// Sampling temperature.
+    #[serde(default = "default_temperature")]
+    pub temperature: f32,
+    /// Maximum generated tokens.
+    #[serde(default = "default_max_tokens")]
+    pub max_tokens: u32,
+    /// Monthly token budget, where zero means unlimited.
+    #[serde(default)]
+    pub monthly_token_budget: u64,
+}
+
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        Self {
+            provider: Provider::Local,
+            model: String::new(),
+            api_key: String::new(),
+            base_url: String::new(),
+            account_id: String::new(),
+            temperature: default_temperature(),
+            max_tokens: default_max_tokens(),
+            monthly_token_budget: 0,
+        }
+    }
+}
+
+fn default_temperature() -> f32 {
+    0.2
+}
+
+fn default_max_tokens() -> u32 {
+    1024
+}
+
+/// Provider-neutral conversation message.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    /// Provider role (`system`, `user`, `assistant`, or `tool`).
+    pub role: String,
+    /// Message text.
+    pub content: String,
+    /// Normalized assistant tool calls, if this message requests tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_calls: Option<Vec<ToolCall>>,
+    /// Tool call identifier for a tool result message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+}
+
+/// A tool invocation returned by a provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCall {
+    /// Provider call identifier.
+    pub id: String,
+    /// Tool name.
+    pub name: String,
+    /// JSON arguments supplied by the provider.
+    pub arguments: serde_json::Value,
+}
+
+/// Normalized provider completion and token usage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Completion {
+    /// Assistant text, if any.
+    pub text: String,
+    /// Requested tool calls.
+    pub tool_calls: Vec<ToolCall>,
+    /// Provider-reported input token count.
+    pub input_tokens: u64,
+    /// Provider-reported output token count.
+    pub output_tokens: u64,
+}
+
+/// Builds and sends a provider request; local mode deliberately avoids HTTP.
+pub async fn complete(
+    client: &dyn HttpClient,
+    config: &ProviderConfig,
+    messages: &[ChatMessage],
+    tools: &[serde_json::Value],
+) -> Result<Completion> {
+    if config.provider == Provider::Local {
+        let prompt = messages
+            .iter()
+            .rev()
+            .find(|message| message.role == "user")
+            .map(|message| message.content.as_str())
+            .unwrap_or_default();
+        return Ok(Completion {
+            text: format!(
+                "I can help with your mailbox. I received: {}",
+                prompt.trim()
+            ),
+            tool_calls: Vec::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+        });
+    }
+
+    let (url, headers, body) = build_request(config, messages, tools)?;
+    let response = client
+        .send(HttpRequest {
+            method: "POST".to_owned(),
+            url,
+            headers,
+            body: Bytes::from(body),
+        })
+        .await?;
+    let payload: serde_json::Value = serde_json::from_slice(&response.body)
+        .map_err(|_| GolError::BadRequest("provider returned invalid JSON".to_owned()))?;
+    if !(200..300).contains(&response.status) {
+        return Err(GolError::BadRequest(format!(
+            "AI provider returned status {}",
+            response.status
+        )));
+    }
+    parse_response(&config.provider, &payload)
+}
+
+/// Uses the Cloudflare AI binding when available for a Workers AI configuration.
+#[cfg(feature = "workers")]
+pub async fn complete_with_binding(
+    ai: &worker::Ai,
+    config: &ProviderConfig,
+    messages: &[ChatMessage],
+    tools: &[serde_json::Value],
+) -> Result<Completion> {
+    let model = if config.model.trim().is_empty() {
+        "@cf/meta/llama-3.1-8b-instruct"
+    } else {
+        config.model.trim()
+    };
+    let input = serde_json::json!({
+        "messages": openai_messages(messages),
+        "temperature": config.temperature,
+        "max_tokens": config.max_tokens,
+        "tools": tools,
+    });
+    let payload: serde_json::Value = ai
+        .run(model, input)
+        .await
+        .map_err(|error| GolError::Internal(format!("Workers AI binding failed: {error}")))?;
+    parse_response(&Provider::WorkersAi, &payload)
+}
+
+fn openai_messages(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+    messages
+        .iter()
+        .map(|message| {
+            let mut value = serde_json::json!({
+                "role":message.role,
+                "content":message.content,
+            });
+            if let Some(tool_calls) = message.tool_calls.as_ref() {
+                value["tool_calls"] = serde_json::Value::Array(
+                    tool_calls
+                        .iter()
+                        .map(|call| {
+                            serde_json::json!({
+                                "id":call.id,
+                                "type":"function",
+                                "function":{
+                                    "name":call.name,
+                                    "arguments":call.arguments.to_string(),
+                                }
+                            })
+                        })
+                        .collect(),
+                );
+            }
+            if let Some(tool_call_id) = message.tool_call_id.as_ref() {
+                value["tool_call_id"] = serde_json::Value::String(tool_call_id.clone());
+            }
+            value
+        })
+        .collect()
+}
+
+fn anthropic_messages(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+    let mut converted = Vec::<serde_json::Value>::new();
+    for message in messages.iter().filter(|message| message.role != "system") {
+        if let Some(tool_calls) = message.tool_calls.as_ref() {
+            let mut content = Vec::new();
+            if !message.content.is_empty() {
+                content.push(serde_json::json!({"type":"text","text":message.content}));
+            }
+            content.extend(tool_calls.iter().map(|call| {
+                serde_json::json!({
+                    "type":"tool_use",
+                    "id":call.id,
+                    "name":call.name,
+                    "input":call.arguments,
+                })
+            }));
+            converted.push(serde_json::json!({"role":"assistant","content":content}));
+        } else if message.role == "tool" {
+            let block = serde_json::json!({
+                "type":"tool_result",
+                "tool_use_id":message.tool_call_id.as_deref().unwrap_or_default(),
+                "content":message.content,
+            });
+            if let Some(last) = converted.last_mut()
+                && last["role"] == "user"
+                && let Some(content) = last["content"].as_array_mut()
+            {
+                content.push(block);
+            } else {
+                converted.push(serde_json::json!({"role":"user","content":[block]}));
+            }
+        } else {
+            converted.push(serde_json::json!({
+                "role":if message.role == "assistant" {"assistant"} else {"user"},
+                "content":message.content,
+            }));
+        }
+    }
+    converted
+}
+
+fn tool_arguments(value: &serde_json::Value) -> Result<serde_json::Value> {
+    let arguments = match value {
+        serde_json::Value::String(raw) => serde_json::from_str(raw).map_err(|_| {
+            GolError::BadRequest("provider returned invalid tool arguments".to_owned())
+        })?,
+        serde_json::Value::Null => serde_json::json!({}),
+        value => value.clone(),
+    };
+    if !arguments.is_object() {
+        return Err(GolError::BadRequest(
+            "provider tool arguments must be a JSON object".to_owned(),
+        ));
+    }
+    Ok(arguments)
+}
+
+type ProviderRequest = (String, Vec<(String, String)>, String);
+
+fn build_request(
+    config: &ProviderConfig,
+    messages: &[ChatMessage],
+    tools: &[serde_json::Value],
+) -> Result<ProviderRequest> {
+    if config.api_key.trim().is_empty() {
+        return Err(GolError::BadRequest(
+            "provider API key is not configured".to_owned(),
+        ));
+    }
+    let model = if config.model.trim().is_empty() {
+        match &config.provider {
+            Provider::OpenAi => "gpt-4o-mini",
+            Provider::Anthropic => "claude-3-5-haiku-latest",
+            Provider::WorkersAi => "@cf/meta/llama-3.1-8b-instruct",
+            Provider::OpenAiCompatible => "default",
+            Provider::Local => "local",
+        }
+        .to_owned()
+    } else {
+        config.model.trim().to_owned()
+    };
+    let mut headers = vec![("content-type".to_owned(), "application/json".to_owned())];
+    match &config.provider {
+        Provider::OpenAi | Provider::OpenAiCompatible => {
+            let url = if config.provider == Provider::OpenAi {
+                "https://api.openai.com/v1/chat/completions".to_owned()
+            } else {
+                let base = config.base_url.trim().trim_end_matches('/');
+                if !(base.starts_with("https://") || base.starts_with("http://localhost")) {
+                    return Err(GolError::BadRequest(
+                        "OpenAI-compatible base URL must use HTTPS".to_owned(),
+                    ));
+                }
+                format!("{base}/chat/completions")
+            };
+            headers.push((
+                "authorization".to_owned(),
+                format!("Bearer {}", config.api_key),
+            ));
+            let mut value = serde_json::json!({
+                "model": model,
+                "messages": openai_messages(messages),
+                "temperature": config.temperature,
+                "max_tokens": config.max_tokens,
+            });
+            if !tools.is_empty() {
+                value["tools"] = serde_json::Value::Array(tools.to_vec());
+            }
+            return Ok((url, headers, value.to_string()));
+        }
+        Provider::Anthropic => {
+            headers.push(("x-api-key".to_owned(), config.api_key.clone()));
+            headers.push(("anthropic-version".to_owned(), "2023-06-01".to_owned()));
+            let system = messages
+                .iter()
+                .filter(|message| message.role == "system")
+                .map(|message| message.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let mut value = serde_json::json!({
+                "model": model,
+                "max_tokens": config.max_tokens,
+                "temperature": config.temperature,
+                "messages": anthropic_messages(messages),
+            });
+            if !system.is_empty() {
+                value["system"] = serde_json::Value::String(system);
+            }
+            if !tools.is_empty() {
+                value["tools"] = serde_json::Value::Array(
+                    tools
+                        .iter()
+                        .map(|tool| {
+                            serde_json::json!({
+                                "name": tool["function"]["name"],
+                                "description": tool["function"]["description"],
+                                "input_schema": tool["function"]["parameters"],
+                            })
+                        })
+                        .collect(),
+                );
+            }
+            return Ok((
+                "https://api.anthropic.com/v1/messages".to_owned(),
+                headers,
+                value.to_string(),
+            ));
+        }
+        Provider::WorkersAi => {
+            if config.account_id.trim().is_empty() {
+                return Err(GolError::BadRequest(
+                    "Workers AI account ID is not configured".to_owned(),
+                ));
+            }
+            headers.push((
+                "authorization".to_owned(),
+                format!("Bearer {}", config.api_key),
+            ));
+            let url = format!(
+                "https://api.cloudflare.com/client/v4/accounts/{}/ai/run/{}",
+                config.account_id.trim(),
+                model
+            );
+            let value = serde_json::json!({
+                "messages": openai_messages(messages),
+                "temperature": config.temperature,
+                "max_tokens": config.max_tokens,
+                "tools": tools,
+            });
+            return Ok((url, headers, value.to_string()));
+        }
+        Provider::Local => {}
+    }
+    Err(GolError::BadRequest("unsupported AI provider".to_owned()))
+}
+
+/// Parses OpenAI, Anthropic, and Workers AI responses into one format.
+pub fn parse_response(provider: &Provider, payload: &serde_json::Value) -> Result<Completion> {
+    let (text, calls, input_tokens, output_tokens) = match provider {
+        Provider::OpenAi | Provider::OpenAiCompatible => {
+            let message = &payload["choices"][0]["message"];
+            let calls = message["tool_calls"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|call| {
+                    Ok(ToolCall {
+                        id: call["id"].as_str().unwrap_or_default().to_owned(),
+                        name: call["function"]["name"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .to_owned(),
+                        arguments: tool_arguments(&call["function"]["arguments"])?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            (
+                message["content"].as_str().unwrap_or_default().to_owned(),
+                calls,
+                payload["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+                payload["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+            )
+        }
+        Provider::Anthropic => {
+            let content = payload["content"].as_array().cloned().unwrap_or_default();
+            let text = content
+                .iter()
+                .filter(|block| block["type"] == "text")
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let calls = content
+                .iter()
+                .filter(|block| block["type"] == "tool_use")
+                .map(|block| {
+                    Ok(ToolCall {
+                        id: block["id"].as_str().unwrap_or_default().to_owned(),
+                        name: block["name"].as_str().unwrap_or_default().to_owned(),
+                        arguments: tool_arguments(&block["input"])?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            (
+                text,
+                calls,
+                payload["usage"]["input_tokens"].as_u64().unwrap_or(0),
+                payload["usage"]["output_tokens"].as_u64().unwrap_or(0),
+            )
+        }
+        Provider::WorkersAi => {
+            let calls = payload["result"]["tool_calls"]
+                .as_array()
+                .or_else(|| payload["tool_calls"].as_array())
+                .into_iter()
+                .flatten()
+                .map(|call| {
+                    let function = &call["function"];
+                    let name = call["name"]
+                        .as_str()
+                        .or_else(|| function["name"].as_str())
+                        .unwrap_or_default();
+                    let arguments = if call["arguments"].is_null() {
+                        &function["arguments"]
+                    } else {
+                        &call["arguments"]
+                    };
+                    Ok(ToolCall {
+                        id: call["id"].as_str().unwrap_or_default().to_owned(),
+                        name: name.to_owned(),
+                        arguments: tool_arguments(arguments)?,
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            (
+                payload["result"]["response"]
+                    .as_str()
+                    .or_else(|| payload["response"].as_str())
+                    .unwrap_or_default()
+                    .to_owned(),
+                calls,
+                payload["usage"]["prompt_tokens"].as_u64().unwrap_or(0),
+                payload["usage"]["completion_tokens"].as_u64().unwrap_or(0),
+            )
+        }
+        Provider::Local => (String::new(), Vec::new(), 0, 0),
+    };
+    Ok(Completion {
+        text,
+        tool_calls: calls,
+        input_tokens,
+        output_tokens,
+    })
+}
+
+/// Returns provider-neutral JSON function definitions for mailbox tools.
+#[must_use]
+pub fn tool_definitions() -> Vec<serde_json::Value> {
+    [
+        ("search_messages", "Search messages in authorized mailboxes.", serde_json::json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]})),
+        ("read_message", "Read one message by its ID.", serde_json::json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]})),
+        ("list_threads", "List recent message threads.", serde_json::json!({"type":"object","properties":{"limit":{"type":"integer"}}})),
+        ("draft_reply", "Create a draft reply for review.", serde_json::json!({"type":"object","properties":{"message_id":{"type":"string"},"to":{"type":"array","items":{"type":"string"}},"subject":{"type":"string"},"body_text":{"type":"string"},"mailbox_id":{"type":"string"}},"required":["body_text"]})),
+        ("send_message", "Request to send a message; approval may be required.", serde_json::json!({"type":"object","properties":{"mailbox_id":{"type":"string"},"to":{"type":"array","items":{"type":"string"}},"subject":{"type":"string"},"body_text":{"type":"string"}},"required":["to","subject","body_text"]})),
+        ("list_events", "List upcoming calendar events.", serde_json::json!({"type":"object","properties":{"from":{"type":"integer"},"to":{"type":"integer"}}})),
+        ("create_event", "Create a calendar event.", serde_json::json!({"type":"object","properties":{"title":{"type":"string"},"starts_at":{"type":"integer"},"ends_at":{"type":"integer"},"description":{"type":"string"}},"required":["title","starts_at","ends_at"]})),
+        ("search_contacts", "Search contacts in the current workspace.", serde_json::json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]})),
+    ]
+    .into_iter()
+    .map(|(name, description, parameters)| {
+        serde_json::json!({
+            "type":"function",
+            "function":{"name":name,"description":description,"parameters":parameters}
+        })
+    })
+    .collect()
+}
+
+/// Executes a read, draft, calendar, or contact tool using the caller's mailbox scope.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "tools need distinct read/send scopes and caller execution context"
+)]
+pub async fn execute_tool(
+    name: &str,
+    arguments: &serde_json::Value,
+    db: &dyn Database,
+    store: &dyn ObjectStore,
+    scope: &MailboxScope,
+    send_scope: &MailboxScope,
+    user_id: &str,
+    now_unix: i64,
+) -> Result<serde_json::Value> {
+    match name {
+        "search_messages" => {
+            let query = arguments["query"].as_str().unwrap_or_default();
+            let page =
+                search_messages_scoped(db, scope, None, query, PageRequest::default()).await?;
+            Ok(
+                serde_json::json!({"items":page.items.iter().map(|message| serde_json::json!({
+                "id":message.id,"subject":message.subject,"sender":message.sender_address,
+                "snippet":message.snippet,"thread_id":message.thread_id,
+            })).collect::<Vec<_>>() }),
+            )
+        }
+        "read_message" => {
+            let id = arguments["id"].as_str().unwrap_or_default();
+            let Some(detail) = get_message_detail_with_options(db, scope, id, false).await? else {
+                return Err(GolError::NotFound(
+                    "message not found in authorized mailboxes".to_owned(),
+                ));
+            };
+            Ok(serde_json::json!({
+                "id":detail.summary.id,"subject":detail.summary.subject,
+                "sender":detail.summary.sender_address,"body":detail.body_text,
+            }))
+        }
+        "list_threads" => {
+            let mailbox_ids = scope.mailbox_ids();
+            if mailbox_ids.is_empty() {
+                return Ok(serde_json::json!({"items":[]}));
+            }
+            let placeholders = std::iter::repeat_n("?", mailbox_ids.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "SELECT thread_id, MAX(subject) AS subject, MAX(received_at) AS updated_at, COUNT(*) AS message_count
+                 FROM messages WHERE mailbox_id IN ({placeholders}) GROUP BY thread_id
+                 ORDER BY updated_at DESC LIMIT ?"
+            );
+            let mut params = mailbox_ids
+                .iter()
+                .map(|id| SqlValue::from(id.as_str()))
+                .collect::<Vec<_>>();
+            params.push(SqlValue::from(
+                arguments["limit"].as_i64().unwrap_or(20).clamp(1, 50),
+            ));
+            let rows = db.query(&sql, &params).await?;
+            Ok(
+                serde_json::json!({"items":rows.into_iter().map(|row| serde_json::json!({
+                "thread_id":row.text("thread_id").unwrap_or_default(),
+                "subject":row.text("subject").unwrap_or_default(),
+                "updated_at":row.i64("updated_at").unwrap_or(0),
+                "message_count":row.i64("message_count").unwrap_or(0),
+            })).collect::<Vec<_>>() }),
+            )
+        }
+        "draft_reply" => {
+            let context_mailbox_id = if let Some(message_id) = arguments["message_id"].as_str() {
+                let Some(detail) =
+                    get_message_detail_with_options(db, scope, message_id, false).await?
+                else {
+                    return Err(GolError::NotFound(
+                        "message not found in authorized mailboxes".to_owned(),
+                    ));
+                };
+                Some(detail.summary.mailbox_id)
+            } else {
+                None
+            };
+            let mailbox_id = if let Some(id) = arguments["mailbox_id"].as_str() {
+                if !send_scope.contains(id) {
+                    return Err(GolError::Forbidden(
+                        "send permission denied for mailbox".to_owned(),
+                    ));
+                }
+                id
+            } else if let Some(id) = context_mailbox_id.as_deref() {
+                if !send_scope.contains(id) {
+                    return Err(GolError::Forbidden(
+                        "send permission denied for message mailbox".to_owned(),
+                    ));
+                }
+                id
+            } else {
+                send_scope
+                    .mailbox_ids()
+                    .first()
+                    .map(String::as_str)
+                    .ok_or_else(|| {
+                        GolError::Forbidden("no authorized mailbox is available".to_owned())
+                    })?
+            };
+            let recipients = arguments["to"]
+                .as_array()
+                .map(|values| {
+                    values
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let input = DraftInput {
+                mailbox_id: mailbox_id.to_owned(),
+                to: recipients,
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                subject: arguments["subject"].as_str().unwrap_or_default().to_owned(),
+                body_text: arguments["body_text"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                body_html: None,
+                in_reply_to: arguments["message_id"].as_str().map(str::to_owned),
+                references: None,
+                attachments: Vec::new(),
+            };
+            let draft = save_draft(db, store, send_scope, &input, now_unix).await?;
+            serde_json::to_value(draft).map_err(|error| GolError::Internal(error.to_string()))
+        }
+        "list_events" => {
+            if scope.mailbox_ids().is_empty() {
+                return Err(GolError::Forbidden("mailbox access required".to_owned()));
+            }
+            let from = arguments["from"].as_i64().unwrap_or(now_unix);
+            let to = arguments["to"].as_i64().unwrap_or(now_unix + 30 * 86_400);
+            let rows = db.query(
+                "SELECT id, title, starts_at, ends_at, location FROM calendar_events WHERE user_id = ? AND starts_at >= ? AND starts_at <= ? ORDER BY starts_at LIMIT 100",
+                &[SqlValue::from(user_id), SqlValue::from(from), SqlValue::from(to)],
+            ).await?;
+            Ok(
+                serde_json::json!({"items":rows.into_iter().map(|row| serde_json::json!({
+                "id":row.text("id").unwrap_or_default(),"title":row.text("title").unwrap_or_default(),
+                "starts_at":row.i64("starts_at").unwrap_or(0),"ends_at":row.i64("ends_at").unwrap_or(0),
+                "location":row.opt_text("location").ok().flatten(),
+            })).collect::<Vec<_>>() }),
+            )
+        }
+        "create_event" => {
+            if scope.mailbox_ids().is_empty() {
+                return Err(GolError::Forbidden("mailbox access required".to_owned()));
+            }
+            let input = CalendarEventInput {
+                title: arguments["title"].as_str().unwrap_or_default().to_owned(),
+                description: arguments["description"].as_str().map(str::to_owned),
+                location: None,
+                starts_at: arguments["starts_at"].as_i64().unwrap_or_default(),
+                ends_at: arguments["ends_at"].as_i64().unwrap_or_default(),
+                all_day: false,
+                reminder_minutes: Some(0),
+            };
+            let event = create_calendar_event(db, user_id, &input, now_unix).await?;
+            serde_json::to_value(event).map_err(|error| GolError::Internal(error.to_string()))
+        }
+        "search_contacts" => {
+            if scope.mailbox_ids().is_empty() {
+                return Err(GolError::Forbidden("mailbox access required".to_owned()));
+            }
+            let query = arguments["query"].as_str().unwrap_or_default();
+            let rows = db.query(
+                "SELECT id, full_name, email, organization FROM contacts WHERE user_id = ? AND (lower(full_name) LIKE lower(?) OR lower(email) LIKE lower(?)) ORDER BY full_name LIMIT 20",
+                &[SqlValue::from(user_id), SqlValue::from(format!("%{query}%")), SqlValue::from(format!("%{query}%"))],
+            ).await?;
+            Ok(
+                serde_json::json!({"items":rows.into_iter().map(|row| serde_json::json!({
+                "id":row.text("id").unwrap_or_default(),"name":row.text("full_name").unwrap_or_default(),
+                "email":row.opt_text("email").ok().flatten(),"organization":row.opt_text("organization").ok().flatten(),
+            })).collect::<Vec<_>>() }),
+            )
+        }
+        _ => Err(GolError::BadRequest("unsupported agent tool".to_owned())),
+    }
+}
+
+/// Calculates model cost in micro-dollars from the `ai_model_prices` settings object.
+#[must_use]
+pub fn calculate_cost_micros(
+    model: &str,
+    input_tokens: u64,
+    output_tokens: u64,
+    price_table: &serde_json::Value,
+) -> u64 {
+    let price = &price_table[model];
+    let input_rate = price["input_per_million_micros"].as_u64().unwrap_or(0);
+    let output_rate = price["output_per_million_micros"].as_u64().unwrap_or(0);
+    input_tokens
+        .saturating_mul(input_rate)
+        .saturating_add(output_tokens.saturating_mul(output_rate))
+        / 1_000_000
+}
+
+/// Processes a queued long-running unread-summary job and persists progress and its result.
+pub async fn process_queued_job(
+    db: &dyn Database,
+    job_id: &str,
+    now_unix: i64,
+    events: Option<&dyn EventPublisher>,
+) -> Result<bool> {
+    let Some(job) = db
+        .query_one(
+            "SELECT user_id, conversation_id, input_text, status FROM agent_jobs WHERE id = ?",
+            &[SqlValue::from(job_id)],
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    if job.text("status")? == "completed" {
+        return Ok(true);
+    }
+    let user_id = job.text("user_id")?;
+    let conversation_id = job.text("conversation_id")?;
+    let Some(conversation) = db
+        .query_one(
+            "SELECT mailbox_id FROM agent_conversations WHERE id = ? AND user_id = ?",
+            &[
+                SqlValue::from(conversation_id.as_str()),
+                SqlValue::from(user_id.as_str()),
+            ],
+        )
+        .await?
+    else {
+        return Err(GolError::NotFound(
+            "agent conversation not found".to_owned(),
+        ));
+    };
+    let mailbox_id = conversation.text("mailbox_id")?;
+    let scope = resolve_mailbox_scope(db, &user_id, MailboxPermission::ReadOnly).await?;
+    if !scope.contains(&mailbox_id) {
+        return Err(GolError::Forbidden("mailbox access denied".to_owned()));
+    }
+    db.execute(
+        "UPDATE agent_jobs SET status = 'running', progress = 'Gathering unread messages', updated_at = ? WHERE id = ?",
+        &[SqlValue::from(now_unix), SqlValue::from(job_id)],
+    )
+    .await?;
+    if let Some(events) = events {
+        events
+            .publish(RealtimeEvent {
+                topic: format!("mailbox:{mailbox_id}"),
+                event_type: "agent.progress".to_owned(),
+                payload: serde_json::json!({"job_id":job_id,"status":"running","progress":"Gathering unread messages"}),
+                timestamp: now_unix,
+            })
+            .await?;
+    }
+    let placeholders = std::iter::repeat_n("?", scope.mailbox_ids().len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let sql = format!(
+        "SELECT subject, sender_address, snippet, received_at FROM messages
+         WHERE is_read = 0 AND mailbox_id IN ({placeholders})
+         ORDER BY received_at DESC LIMIT 50"
+    );
+    let params = scope
+        .mailbox_ids()
+        .iter()
+        .map(|id| SqlValue::from(id.as_str()))
+        .collect::<Vec<_>>();
+    let rows = db.query(&sql, &params).await?;
+    let result = if rows.is_empty() {
+        "There are no unread messages in the authorized mailboxes.".to_owned()
+    } else {
+        let lines = rows
+            .iter()
+            .map(|row| {
+                format!(
+                    "- {} — {}: {}",
+                    row.text("subject").unwrap_or_default(),
+                    row.text("sender_address").unwrap_or_default(),
+                    row.text("snippet").unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>();
+        format!("Unread messages ({}):\n{}", rows.len(), lines.join("\n"))
+    };
+    let input_tokens = u64::try_from(job.text("input_text")?.len().div_ceil(4)).unwrap_or(0);
+    let output_tokens = u64::try_from(result.len().div_ceil(4)).unwrap_or(0);
+    let price_sql = match db.dialect() {
+        gol::db::SqlDialect::Mysql => {
+            "SELECT `value` AS setting_value FROM app_settings WHERE `key` = 'ai_model_prices'"
+        }
+        gol::db::SqlDialect::Sqlite | gol::db::SqlDialect::Postgres => {
+            "SELECT value AS setting_value FROM app_settings WHERE key = 'ai_model_prices'"
+        }
+    };
+    let prices = db
+        .query_one(price_sql, &[])
+        .await?
+        .and_then(|row| row.text("setting_value").ok())
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+        .unwrap_or_default();
+    let model = "local-deterministic";
+    let cost = calculate_cost_micros(model, input_tokens, output_tokens, &prices);
+    let usage_id = gol::auth::password::generate_opaque_token("aiu")?;
+    db.execute(
+        "INSERT INTO ai_usage (id, user_id, model, request_type, input_tokens, output_tokens, cost_micros, created_at) VALUES (?, ?, ?, 'agent-job', ?, ?, ?, ?)",
+        &[
+            SqlValue::from(usage_id.as_str()),
+            SqlValue::from(user_id.as_str()),
+            SqlValue::from(model),
+            SqlValue::from(i64::try_from(input_tokens).unwrap_or(i64::MAX)),
+            SqlValue::from(i64::try_from(output_tokens).unwrap_or(i64::MAX)),
+            SqlValue::from(i64::try_from(cost).unwrap_or(i64::MAX)),
+            SqlValue::from(now_unix),
+        ],
+    )
+    .await?;
+    let message_id = gol::auth::password::generate_opaque_token("agm")?;
+    db.execute(
+        "INSERT INTO agent_chat_messages (id, conversation_id, role, content, tool_trace_json, created_at) VALUES (?, ?, 'assistant', ?, '[]', ?)",
+        &[
+            SqlValue::from(message_id.as_str()),
+            SqlValue::from(conversation_id.as_str()),
+            SqlValue::from(result.as_str()),
+            SqlValue::from(now_unix),
+        ],
+    )
+    .await?;
+    db.execute(
+        "UPDATE agent_jobs SET status = 'completed', progress = 'Complete', result = ?, updated_at = ? WHERE id = ?",
+        &[SqlValue::from(result.as_str()), SqlValue::from(now_unix), SqlValue::from(job_id)],
+    )
+    .await?;
+    db.execute(
+        "UPDATE agent_conversations SET updated_at = ? WHERE id = ?",
+        &[
+            SqlValue::from(now_unix),
+            SqlValue::from(conversation_id.as_str()),
+        ],
+    )
+    .await?;
+    if let Some(events) = events {
+        events
+            .publish(RealtimeEvent {
+                topic: format!("mailbox:{mailbox_id}"),
+                event_type: "agent.completed".to_owned(),
+                payload: serde_json::json!({"job_id":job_id,"conversation_id":conversation_id}),
+                timestamp: now_unix,
+            })
+            .await?;
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ChatMessage, Provider, ProviderConfig, calculate_cost_micros, complete};
+    use bytes::Bytes;
+    use gol::http_client::{HttpResponse, MemoryHttpClient};
+
+    fn config(provider: Provider) -> ProviderConfig {
+        ProviderConfig {
+            provider,
+            model: "test-model".to_owned(),
+            api_key: "test-key".to_owned(),
+            account_id: "account".to_owned(),
+            base_url: "https://llm.example.test/v1".to_owned(),
+            ..ProviderConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn local_provider_is_deterministic_and_does_not_make_http_requests() {
+        let client = MemoryHttpClient::new();
+        let result = complete(
+            &client,
+            &ProviderConfig::default(),
+            &[ChatMessage {
+                role: "user".to_owned(),
+                content: "summarize my unread".to_owned(),
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            &[],
+        )
+        .await;
+        assert!(result.is_ok());
+        assert!(
+            client
+                .recorded_requests()
+                .is_ok_and(|requests| requests.is_empty())
+        );
+    }
+
+    #[tokio::test]
+    async fn openai_provider_sends_chat_completions_shape_and_parses_tools() {
+        let client = MemoryHttpClient::new();
+        assert!(client.push_response(HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: Bytes::from_static(br#"{"choices":[{"message":{"content":null,"tool_calls":[{"id":"c1","function":{"name":"search_messages","arguments":"{\"query\":\"invoice\"}"}}]}}],"usage":{"prompt_tokens":12,"completion_tokens":3}}"#),
+        }).is_ok());
+        let result = complete(
+            &client,
+            &config(Provider::OpenAi),
+            &[ChatMessage {
+                role: "user".to_owned(),
+                content: "find invoice".to_owned(),
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            &[],
+        )
+        .await;
+        assert!(
+            result
+                .as_ref()
+                .is_ok_and(|completion| completion.tool_calls[0].name == "search_messages")
+        );
+        let requests = client.recorded_requests().unwrap_or_default();
+        assert_eq!(
+            requests[0].url,
+            "https://api.openai.com/v1/chat/completions"
+        );
+        assert!(String::from_utf8_lossy(&requests[0].body).contains("\"model\":\"test-model\""));
+        assert!(
+            requests[0]
+                .headers
+                .iter()
+                .any(|(name, value)| { name == "authorization" && value == "Bearer test-key" })
+        );
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap_or_default();
+        assert_eq!(body["messages"][0]["content"], "find invoice");
+    }
+
+    #[tokio::test]
+    async fn anthropic_provider_sends_messages_shape_and_parses_tool_use() {
+        let client = MemoryHttpClient::new();
+        assert!(client.push_response(HttpResponse {
+            status: 200,
+            headers: Vec::new(),
+            body: Bytes::from_static(br#"{"content":[{"type":"tool_use","id":"t1","name":"read_message","input":{"id":"msg-1"}}],"usage":{"input_tokens":20,"output_tokens":4}}"#),
+        }).is_ok());
+        let result = complete(
+            &client,
+            &config(Provider::Anthropic),
+            &[ChatMessage {
+                role: "user".to_owned(),
+                content: "read message".to_owned(),
+                tool_calls: None,
+                tool_call_id: None,
+            }],
+            &[],
+        )
+        .await;
+        assert!(
+            result
+                .as_ref()
+                .is_ok_and(|completion| completion.tool_calls[0].arguments["id"] == "msg-1")
+        );
+        let requests = client.recorded_requests().unwrap_or_default();
+        assert_eq!(requests[0].url, "https://api.anthropic.com/v1/messages");
+        assert!(
+            requests[0]
+                .headers
+                .iter()
+                .any(|(name, value)| name == "x-api-key" && value == "test-key")
+        );
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap_or_default();
+        assert_eq!(body["messages"][0]["content"], "read message");
+    }
+
+    #[tokio::test]
+    async fn workers_ai_and_openai_compatible_build_distinct_endpoints() {
+        for (provider, endpoint) in [
+            (
+                Provider::WorkersAi,
+                "https://api.cloudflare.com/client/v4/accounts/account/ai/run/test-model",
+            ),
+            (
+                Provider::OpenAiCompatible,
+                "https://llm.example.test/v1/chat/completions",
+            ),
+        ] {
+            let client = MemoryHttpClient::new();
+            assert!(client.push_response(HttpResponse {
+                status: 200,
+                headers: Vec::new(),
+                body: Bytes::from_static(br#"{"result":{"response":"ok"},"choices":[{"message":{"content":"ok"}}]}"#),
+            }).is_ok());
+            let _ = complete(&client, &config(provider), &[], &[]).await;
+            let requests = client.recorded_requests().unwrap_or_default();
+            assert_eq!(requests[0].url, endpoint);
+            assert!(
+                requests[0]
+                    .headers
+                    .iter()
+                    .any(|(name, value)| { name == "authorization" && value == "Bearer test-key" })
+            );
+            let body: serde_json::Value =
+                serde_json::from_slice(&requests[0].body).unwrap_or_default();
+            if endpoint.contains("cloudflare") {
+                assert_eq!(body["messages"], serde_json::json!([]));
+                assert_eq!(body["max_tokens"], 1024);
+            } else {
+                assert_eq!(body["model"], "test-model");
+                assert!(body["messages"].is_array());
+            }
+        }
+    }
+
+    #[test]
+    fn model_cost_uses_price_table_per_million_tokens() {
+        let prices = serde_json::json!({
+            "model-a": {
+                "input_per_million_micros": 150_000,
+                "output_per_million_micros": 600_000
+            }
+        });
+        assert_eq!(
+            calculate_cost_micros("model-a", 1_000_000, 2_000_000, &prices),
+            1_350_000
+        );
+        assert_eq!(calculate_cost_micros("unknown", 100, 100, &prices), 0);
+    }
+
+    #[test]
+    fn workers_ai_tool_call_response_is_normalized() {
+        let payload = serde_json::json!({
+            "result": {
+                "response": "",
+                "tool_calls": [{
+                    "id": "call-1",
+                    "name": "search_messages",
+                    "arguments": {"query":"launch"}
+                }]
+            },
+            "usage": {"prompt_tokens": 9, "completion_tokens": 2}
+        });
+        let completion = super::parse_response(&Provider::WorkersAi, &payload);
+        assert!(completion.is_ok_and(|completion| {
+            completion.tool_calls.first().is_some_and(|call| {
+                call.name == "search_messages" && call.arguments["query"] == "launch"
+            })
+        }));
+    }
+
+    #[tokio::test]
+    async fn openai_tool_results_use_provider_tool_message_shape() {
+        let client = MemoryHttpClient::new();
+        assert!(
+            client
+                .push_response(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: Bytes::from_static(br#"{"choices":[{"message":{"content":"done"}}]}"#),
+                })
+                .is_ok()
+        );
+        let messages = [
+            ChatMessage {
+                role: "user".to_owned(),
+                content: "search for an invoice".to_owned(),
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "assistant".to_owned(),
+                content: String::new(),
+                tool_calls: Some(vec![super::ToolCall {
+                    id: "call-1".to_owned(),
+                    name: "search_messages".to_owned(),
+                    arguments: serde_json::json!({"query":"invoice"}),
+                }]),
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "tool".to_owned(),
+                content: "{\"items\":[]}".to_owned(),
+                tool_calls: None,
+                tool_call_id: Some("call-1".to_owned()),
+            },
+        ];
+        let result = complete(&client, &config(Provider::OpenAi), &messages, &[]).await;
+        assert!(result.is_ok());
+        let requests = client.recorded_requests().unwrap_or_default();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap_or_default();
+        assert_eq!(
+            body["messages"][1]["tool_calls"][0]["function"]["name"],
+            "search_messages"
+        );
+        assert_eq!(body["messages"][2]["role"], "tool");
+        assert_eq!(body["messages"][2]["tool_call_id"], "call-1");
+    }
+
+    #[tokio::test]
+    async fn anthropic_tool_results_use_tool_use_and_tool_result_blocks() {
+        let client = MemoryHttpClient::new();
+        assert!(
+            client
+                .push_response(HttpResponse {
+                    status: 200,
+                    headers: Vec::new(),
+                    body: Bytes::from_static(br#"{"content":[{"type":"text","text":"done"}]}"#),
+                })
+                .is_ok()
+        );
+        let messages = [
+            ChatMessage {
+                role: "user".to_owned(),
+                content: "search for an invoice".to_owned(),
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "assistant".to_owned(),
+                content: String::new(),
+                tool_calls: Some(vec![super::ToolCall {
+                    id: "tool-1".to_owned(),
+                    name: "search_messages".to_owned(),
+                    arguments: serde_json::json!({"query":"invoice"}),
+                }]),
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "tool".to_owned(),
+                content: "{\"items\":[]}".to_owned(),
+                tool_calls: None,
+                tool_call_id: Some("tool-1".to_owned()),
+            },
+        ];
+        let result = complete(&client, &config(Provider::Anthropic), &messages, &[]).await;
+        assert!(result.is_ok());
+        let requests = client.recorded_requests().unwrap_or_default();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap_or_default();
+        assert_eq!(body["messages"][1]["content"][0]["type"], "tool_use");
+        assert_eq!(body["messages"][2]["content"][0]["type"], "tool_result");
+        assert_eq!(body["messages"][2]["content"][0]["tool_use_id"], "tool-1");
+    }
+
+    #[test]
+    fn malformed_provider_tool_arguments_are_rejected() {
+        let payload = serde_json::json!({
+            "choices":[{"message":{"tool_calls":[{
+                "id":"call-1",
+                "function":{"name":"search_messages","arguments":"not-json"}
+            }]}}]
+        });
+        assert!(super::parse_response(&Provider::OpenAi, &payload).is_err());
+    }
+}

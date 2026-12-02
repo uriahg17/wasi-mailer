@@ -9,16 +9,17 @@ use gol::db::run_migrations;
 use gol::db::sqlite::SqliteDatabase;
 use gol::error::Result as GolResult;
 use gol::mail::MemoryMailTransport;
-use gol::queue::{MemoryQueue, QueueProducer};
+use gol::queue::{MemoryQueue, QueueConsumer, QueueMessage, QueueOutcome, QueueProducer};
 use gol::rate_limit::MemoryRateLimiter;
-use gol::realtime::MemoryEventBus;
+use gol::realtime::{EventPublisher, MemoryEventBus};
 use gol::storage::fs::FsObjectStore;
-use mail_gol::routes::{AppState, SystemClock, build_router};
+use mail_gol::routes::{AppState, Clock, SystemClock, build_router};
 use mail_gol::schema::MIGRATIONS;
 use mail_gol::seed::{seed_demo_data, seed_workspace_demo_data};
 
 struct NativeInboundQueueRouter {
     inbound: Arc<MemoryQueue>,
+    agent: Arc<MemoryQueue>,
     other: Arc<MemoryQueue>,
 }
 
@@ -30,12 +31,38 @@ impl QueueProducer for NativeInboundQueueRouter {
         payload: Bytes,
         idempotency_key: Option<&str>,
     ) -> GolResult<String> {
-        let queue = if queue_name == mail_gol::inbound::INBOUND_QUEUE_NAME {
-            &self.inbound
-        } else {
-            &self.other
+        let queue = match queue_name {
+            mail_gol::inbound::INBOUND_QUEUE_NAME => &self.inbound,
+            "agent" => &self.agent,
+            _ => &self.other,
         };
         queue.enqueue(queue_name, payload, idempotency_key).await
+    }
+}
+
+struct NativeAgentQueueConsumer {
+    db: Arc<dyn gol::db::Database>,
+    events: Arc<dyn EventPublisher>,
+}
+
+#[async_trait::async_trait]
+impl QueueConsumer for NativeAgentQueueConsumer {
+    async fn process(&self, message: &QueueMessage) -> GolResult<QueueOutcome> {
+        let payload: serde_json::Value = serde_json::from_slice(&message.payload)
+            .map_err(|error| gol::error::GolError::BadRequest(error.to_string()))?;
+        let Some(job_id) = payload["job_id"].as_str() else {
+            return Ok(QueueOutcome::DeadLetter {
+                reason: "agent job payload omitted job_id".to_owned(),
+            });
+        };
+        mail_gol::agent::process_queued_job(
+            self.db.as_ref(),
+            job_id,
+            mail_gol::routes::SystemClock.now_unix(),
+            Some(self.events.as_ref()),
+        )
+        .await?;
+        Ok(QueueOutcome::Ack)
     }
 }
 
@@ -77,6 +104,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         secret_key,
     ));
     let inbound_queue = Arc::new(MemoryQueue::new());
+    let agent_queue = Arc::new(MemoryQueue::new());
     let other_queue = Arc::new(MemoryQueue::new());
     let vapid_subject = std::env::var("MAIL_GOL_VAPID_SUBJECT").ok();
     let inbound_consumer = Arc::new(mail_gol::inbound::InboundConsumer::with_push(
@@ -97,19 +125,35 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
+    let events = Arc::new(MemoryEventBus::default());
+    let agent_consumer = NativeAgentQueueConsumer {
+        db: Arc::clone(&db) as Arc<dyn gol::db::Database>,
+        events: Arc::clone(&events) as Arc<dyn EventPublisher>,
+    };
+    let agent_queue_drain = Arc::clone(&agent_queue);
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(std::time::Duration::from_millis(250));
+        loop {
+            timer.tick().await;
+            if let Err(error) = agent_queue_drain.drain_with(&agent_consumer, 3).await {
+                eprintln!("native agent queue processing failed: {error}");
+            }
+        }
+    });
 
     let state = Arc::new(AppState {
         db: Arc::clone(&db) as Arc<dyn gol::db::Database>,
         store,
         queue: Arc::new(NativeInboundQueueRouter {
             inbound: inbound_queue,
+            agent: agent_queue,
             other: other_queue,
         }),
         transport_resolver,
         provider_http,
         vapid_subject,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
-        events: Arc::new(MemoryEventBus::default()),
+        events,
         clock: Arc::new(SystemClock),
         secure_cookies: false,
         secret_key,

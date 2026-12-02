@@ -2319,4 +2319,182 @@ CREATE TABLE IF NOT EXISTS drive_upload_parts (
 ",
         ),
     },
+    Migration {
+        version: "0032",
+        name: "ai_agent_conversations_and_settings",
+        sqlite_sql: r##"
+CREATE TABLE IF NOT EXISTS mailbox_agent_settings (
+    mailbox_id TEXT PRIMARY KEY NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    instructions TEXT NOT NULL DEFAULT '',
+    allowed_tools_json TEXT NOT NULL DEFAULT '[]',
+    require_approval_send INTEGER NOT NULL DEFAULT 1,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_conversations (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_conversations_user_updated
+    ON agent_conversations(user_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS agent_chat_messages (
+    id TEXT PRIMARY KEY NOT NULL,
+    conversation_id TEXT NOT NULL REFERENCES agent_conversations(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    tool_trace_json TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_messages_conversation
+    ON agent_chat_messages(conversation_id, created_at);
+CREATE TABLE IF NOT EXISTS agent_send_approvals (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    conversation_id TEXT NOT NULL REFERENCES agent_conversations(id) ON DELETE CASCADE,
+    request_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at INTEGER NOT NULL,
+    decided_at INTEGER
+);
+CREATE TABLE IF NOT EXISTS agent_jobs (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    conversation_id TEXT NOT NULL REFERENCES agent_conversations(id) ON DELETE CASCADE,
+    job_type TEXT NOT NULL,
+    input_text TEXT NOT NULL,
+    status TEXT NOT NULL,
+    progress TEXT NOT NULL DEFAULT '',
+    result TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_jobs_status ON agent_jobs(status, created_at);
+INSERT INTO app_settings (key, value, updated_at)
+VALUES ('ai_model_prices', '{"gpt-4o-mini":{"input_per_million_micros":150000,"output_per_million_micros":600000},"claude-3-5-haiku-latest":{"input_per_million_micros":800000,"output_per_million_micros":4000000},"@cf/meta/llama-3.1-8b-instruct":{"input_per_million_micros":100000,"output_per_million_micros":100000}}', 0)
+ON CONFLICT(key) DO NOTHING;
+ "##,
+        postgres_sql: Some(
+            r##"
+CREATE TABLE IF NOT EXISTS mailbox_agent_settings (
+    mailbox_id TEXT PRIMARY KEY NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    instructions TEXT NOT NULL DEFAULT '',
+    allowed_tools_json TEXT NOT NULL DEFAULT '[]',
+    require_approval_send BOOLEAN NOT NULL DEFAULT TRUE,
+    updated_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS agent_conversations (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_conversations_user_updated
+    ON agent_conversations(user_id, updated_at DESC);
+CREATE TABLE IF NOT EXISTS agent_chat_messages (
+    id TEXT PRIMARY KEY NOT NULL,
+    conversation_id TEXT NOT NULL REFERENCES agent_conversations(id) ON DELETE CASCADE,
+    role TEXT NOT NULL,
+    content TEXT NOT NULL,
+    tool_trace_json TEXT NOT NULL DEFAULT '[]',
+    created_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_messages_conversation
+    ON agent_chat_messages(conversation_id, created_at);
+CREATE TABLE IF NOT EXISTS agent_send_approvals (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    conversation_id TEXT NOT NULL REFERENCES agent_conversations(id) ON DELETE CASCADE,
+    request_json TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at BIGINT NOT NULL,
+    decided_at BIGINT
+);
+CREATE TABLE IF NOT EXISTS agent_jobs (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    conversation_id TEXT NOT NULL REFERENCES agent_conversations(id) ON DELETE CASCADE,
+    job_type TEXT NOT NULL,
+    input_text TEXT NOT NULL,
+    status TEXT NOT NULL,
+    progress TEXT NOT NULL DEFAULT '',
+    result TEXT,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_jobs_status ON agent_jobs(status, created_at);
+INSERT INTO app_settings (key, value, updated_at)
+VALUES ('ai_model_prices', '{"gpt-4o-mini":{"input_per_million_micros":150000,"output_per_million_micros":600000},"claude-3-5-haiku-latest":{"input_per_million_micros":800000,"output_per_million_micros":4000000},"@cf/meta/llama-3.1-8b-instruct":{"input_per_million_micros":100000,"output_per_million_micros":100000}}', 0)
+ON CONFLICT(key) DO NOTHING;
+ "##,
+        ),
+        mysql_sql: Some(
+            r##"
+CREATE TABLE IF NOT EXISTS mailbox_agent_settings (
+    mailbox_id VARCHAR(64) PRIMARY KEY NOT NULL,
+    enabled TINYINT(1) NOT NULL DEFAULT 1,
+    instructions TEXT NOT NULL,
+    allowed_tools_json TEXT NOT NULL,
+    require_approval_send TINYINT(1) NOT NULL DEFAULT 1,
+    updated_at BIGINT NOT NULL,
+    FOREIGN KEY (mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS agent_conversations (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    user_id VARCHAR(64) NOT NULL,
+    mailbox_id VARCHAR(64) NOT NULL,
+    title VARCHAR(255) NOT NULL,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    INDEX idx_agent_conversations_user_updated (user_id, updated_at),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS agent_chat_messages (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    conversation_id VARCHAR(64) NOT NULL,
+    role VARCHAR(32) NOT NULL,
+    content LONGTEXT NOT NULL,
+    tool_trace_json LONGTEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    INDEX idx_agent_messages_conversation (conversation_id, created_at),
+    FOREIGN KEY (conversation_id) REFERENCES agent_conversations(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS agent_send_approvals (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    user_id VARCHAR(64) NOT NULL,
+    conversation_id VARCHAR(64) NOT NULL,
+    request_json LONGTEXT NOT NULL,
+    status VARCHAR(32) NOT NULL DEFAULT 'pending',
+    created_at BIGINT NOT NULL,
+    decided_at BIGINT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (conversation_id) REFERENCES agent_conversations(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS agent_jobs (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    user_id VARCHAR(64) NOT NULL,
+    conversation_id VARCHAR(64) NOT NULL,
+    job_type VARCHAR(64) NOT NULL,
+    input_text TEXT NOT NULL,
+    status VARCHAR(32) NOT NULL,
+    progress VARCHAR(512) NOT NULL,
+    result LONGTEXT,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    INDEX idx_agent_jobs_status (status, created_at),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (conversation_id) REFERENCES agent_conversations(id) ON DELETE CASCADE
+);
+INSERT IGNORE INTO app_settings (`key`, `value`, updated_at)
+VALUES ('ai_model_prices', '{"gpt-4o-mini":{"input_per_million_micros":150000,"output_per_million_micros":600000},"claude-3-5-haiku-latest":{"input_per_million_micros":800000,"output_per_million_micros":4000000},"@cf/meta/llama-3.1-8b-instruct":{"input_per_million_micros":100000,"output_per_million_micros":100000}}', 0);
+ "##,
+        ),
+    },
 ];

@@ -447,6 +447,21 @@ pub async fn seed_workspace_demo_data(db: &dyn Database, store: &dyn ObjectStore
         )
         .await?;
     }
+    if let Some(contact) = db
+        .query_one(
+            "SELECT avatar_key FROM contacts WHERE id = 'cnt_demo_1' AND user_id = 'usr_alice'",
+            &[],
+        )
+        .await?
+        && let Some(key) = contact.opt_text("avatar_key")?
+    {
+        let _ = store.delete(&key).await;
+    }
+    db.execute(
+        "UPDATE contacts SET avatar_key = NULL WHERE id = 'cnt_demo_1' AND user_id = 'usr_alice'",
+        &[],
+    )
+    .await?;
 
     // Calendar events for Alice
     for (id, title, loc, desc, start_off, dur) in [
