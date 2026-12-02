@@ -881,6 +881,42 @@
       detail.querySelector("[data-domain-back]").onclick = () => { detail.hidden = true; list.hidden = false; listHeader.hidden = false; };
       const dnsTarget = document.getElementById("domain-dns-table");
       await loadDns(id, dnsTarget);
+      const cloudflarePanel = document.createElement("section");
+      cloudflarePanel.className = "card settings-section";
+      cloudflarePanel.hidden = true;
+      cloudflarePanel.innerHTML = '<header><h3>Cloudflare Email Routing</h3><p data-cloudflare-status>Checking zone status…</p></header><div class="settings-actions"><button class="pill-btn" type="button" data-cloudflare-apply>Apply DNS via Cloudflare</button><button class="pill-btn" type="button" data-cloudflare-enable>Enable Email Routing</button></div>';
+      detail.insertBefore(cloudflarePanel, detail.firstChild.nextSibling);
+      if (current.receiving_provider === "cloudflare") {
+        const cloudflareStatus = await api("/api/admin/domains/" + encodeURIComponent(id) + "/cloudflare/status");
+        if (cloudflareStatus.ok) {
+          const status = await cloudflareStatus.json();
+          cloudflarePanel.hidden = false;
+          cloudflarePanel.querySelector("[data-cloudflare-status]").textContent = "Zone " + status.zone.name + " · Email Routing " + (status.email_routing.enabled ? "enabled" : "disabled");
+          cloudflarePanel.querySelector("[data-cloudflare-enable]").disabled = status.email_routing.enabled;
+          cloudflarePanel.querySelector("[data-cloudflare-enable]").onclick = async () => {
+            const result = await api("/api/admin/domains/" + encodeURIComponent(id) + "/cloudflare/email-routing/enable", "POST", {});
+            toast(result.ok ? "Email Routing enabled" : "Could not enable Email Routing");
+            if (result.ok) await openDomain(id);
+          };
+          cloudflarePanel.querySelector("[data-cloudflare-apply]").onclick = async () => {
+            const preview = await api("/api/admin/domains/" + encodeURIComponent(id) + "/cloudflare/dns-preview", "POST", {});
+            if (!preview.ok) { toast("Could not preview Cloudflare DNS changes"); return; }
+            const plan = await preview.json();
+            const dialog = document.createElement("dialog");
+            dialog.className = "card domain-dialog";
+            dialog.innerHTML = '<form method="dialog"><h2>Apply DNS via Cloudflare?</h2><p>Review the record changes before continuing.</p><ul>' + (plan.changes.length ? plan.changes.map((change) => '<li><strong>' + esc(change.action) + ' ' + esc(change.record_type) + '</strong> ' + esc(change.name) + ': ' + esc(change.current || "Missing") + ' → ' + esc(change.expected) + '</li>').join("") : '<li>No DNS changes are needed.</li>') + '</ul><div class="settings-actions"><button class="pill-btn" value="cancel">Cancel</button><button class="pill-btn primary" value="confirm">Apply changes</button></div></form>';
+            document.body.append(dialog);
+            dialog.addEventListener("close", async () => {
+              if (dialog.returnValue === "confirm") {
+                const applied = await api("/api/admin/domains/" + encodeURIComponent(id) + "/cloudflare/apply-dns", "POST", { confirm: true });
+                toast(applied.ok ? "Cloudflare DNS updated" : "Could not update Cloudflare DNS");
+              }
+              dialog.remove();
+            }, { once: true });
+            dialog.showModal();
+          };
+        }
+      }
       const providerForm = document.getElementById("domain-provider-form");
       const credentialRoot = detail.querySelector("[data-domain-credential-forms]");
       const updateProviderFields = () => {

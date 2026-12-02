@@ -21,7 +21,7 @@ use gol::response::{Binary, Html, IntoResponse, Json, Redirect, Response, append
 use gol::storage::ObjectStore;
 use gol::{PageRequest, Request, Router};
 use http::{StatusCode, header};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
 use crate::access::{MailboxPermission, UserRole, resolve_mailbox_scope};
@@ -199,6 +199,21 @@ struct DohAnswer {
     #[serde(rename = "type")]
     record_type: u16,
     data: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct CloudflareDnsApplyInput {
+    confirm: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct CloudflareDnsChange {
+    action: String,
+    record_id: Option<String>,
+    record_type: String,
+    name: String,
+    current: Option<String>,
+    expected: String,
 }
 
 fn mask_provider_secret(value: &serde_json::Value) -> serde_json::Value {
@@ -822,6 +837,133 @@ async fn domain_dns_status(state: &AppState, domain_id: &str) -> Result<serde_js
         .map_err(|_| GolError::Internal("DNS cache lock poisoned".to_owned()))?
         .insert(cache_key, (Instant::now(), result.clone()));
     Ok(result)
+}
+
+fn cloudflare_api_error(error: crate::cloudflare_api::CloudflareApiError) -> GolError {
+    use crate::cloudflare_api::CloudflareApiError as Error;
+    let message = error.to_string();
+    match error {
+        Error::MissingToken => GolError::BadRequest(message),
+        Error::Unauthorized | Error::Forbidden => GolError::Forbidden(message),
+        Error::NotFound => GolError::NotFound(message),
+        Error::RateLimited => GolError::TooManyRequests {
+            retry_after_secs: 60,
+        },
+        Error::Api { .. } | Error::Transport | Error::Decode => GolError::Internal(message),
+    }
+}
+
+async fn cloudflare_api_for_domain(
+    state: &AppState,
+    domain_id: &str,
+) -> Result<(
+    crate::cloudflare_api::CloudflareApi,
+    crate::cloudflare_api::Zone,
+)> {
+    let domain = state
+        .db
+        .query_one(
+            "SELECT name, receiving_provider FROM domains WHERE id = ?",
+            &[gol::db::SqlValue::from(domain_id)],
+        )
+        .await?
+        .ok_or_else(|| GolError::NotFound("domain not found".to_owned()))?;
+    if domain.text("receiving_provider")? != "cloudflare" {
+        return Err(GolError::BadRequest(
+            "Cloudflare DNS and Email Routing require Cloudflare as the receiving provider"
+                .to_owned(),
+        ));
+    }
+    let name = domain.text("name")?;
+    let credentials = load_provider_credentials(state, domain_id, "cloudflare").await?;
+    let token = credentials
+        .get("api_token")
+        .and_then(serde_json::Value::as_str)
+        .filter(|token| !token.trim().is_empty())
+        .map(ToOwned::to_owned)
+        .or({
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                std::env::var("CLOUDFLARE_API_TOKEN")
+                    .ok()
+                    .filter(|token| !token.trim().is_empty())
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                None
+            }
+        })
+        .ok_or_else(|| GolError::BadRequest("Cloudflare API token is not configured".to_owned()))?;
+    let api = crate::cloudflare_api::CloudflareApi::new(Arc::clone(&state.provider_http), token)
+        .map_err(cloudflare_api_error)?;
+    let zone = api
+        .zone_by_name(&name)
+        .await
+        .map_err(cloudflare_api_error)?
+        .ok_or_else(|| GolError::NotFound("Cloudflare zone not found".to_owned()))?;
+    Ok((api, zone))
+}
+
+async fn cloudflare_dns_plan(
+    state: &AppState,
+    domain_id: &str,
+    api: &crate::cloudflare_api::CloudflareApi,
+    zone_id: &str,
+) -> Result<Vec<CloudflareDnsChange>> {
+    let live = domain_dns_status(state, domain_id).await?;
+    let records = api
+        .list_dns_records(zone_id)
+        .await
+        .map_err(cloudflare_api_error)?;
+    let mut changes = Vec::new();
+    for expected in live["records"].as_array().into_iter().flatten() {
+        let name = expected["name"].as_str().unwrap_or_default();
+        let content = expected["expected"].as_str().unwrap_or_default();
+        let kind = expected["kind"].as_str().unwrap_or_default();
+        if name.is_empty()
+            || content.is_empty()
+            || content.starts_with("Configure ")
+            || content.starts_with("Provider-managed ")
+        {
+            continue;
+        }
+        let record_type = match kind {
+            "MX" => "MX",
+            "SPF" | "DKIM" | "DMARC" => "TXT",
+            "Return-path" => {
+                if content.contains("amazonses.com") {
+                    "MX"
+                } else {
+                    "CNAME"
+                }
+            }
+            _ => continue,
+        };
+        let existing = records
+            .iter()
+            .find(|record| record.record_type == record_type && record.name == name);
+        if existing.is_some_and(|record| {
+            record
+                .content
+                .trim_matches('"')
+                .eq_ignore_ascii_case(content)
+        }) {
+            continue;
+        }
+        changes.push(CloudflareDnsChange {
+            action: if existing.is_some() {
+                "update".to_owned()
+            } else {
+                "create".to_owned()
+            },
+            record_id: existing.map(|record| record.id.clone()),
+            record_type: record_type.to_owned(),
+            name: name.to_owned(),
+            current: existing.map(|record| record.content.clone()),
+            expected: content.to_owned(),
+        });
+    }
+    Ok(changes)
 }
 
 #[derive(Debug, Deserialize)]
@@ -7346,6 +7488,168 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             }
         }
     })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/domains/:id/cloudflare/status", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let (api, zone) = match cloudflare_api_for_domain(&s, &id).await {
+                Ok(value) => value,
+                Err(error) => return error.into_response(),
+            };
+            let email_routing = match api.email_routing_status(&zone.id).await {
+                Ok(status) => status,
+                Err(crate::cloudflare_api::CloudflareApiError::NotFound) => {
+                    crate::cloudflare_api::EmailRoutingStatus {
+                        enabled: false,
+                        status: "disabled".to_owned(),
+                    }
+                }
+                Err(error) => return cloudflare_api_error(error).into_response(),
+            };
+            Json(serde_json::json!({"zone":zone,"email_routing":email_routing})).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post(
+        "/api/admin/domains/:id/cloudflare/dns-preview",
+        move |req| {
+            let s = Arc::clone(&s);
+            async move {
+                if let Err(error) = authenticate_admin(&s, &req).await {
+                    return error.into_response();
+                }
+                let id = match req.path_params().require("id") {
+                    Ok(id) => id.to_owned(),
+                    Err(error) => return error.into_response(),
+                };
+                let (api, zone) = match cloudflare_api_for_domain(&s, &id).await {
+                    Ok(value) => value,
+                    Err(error) => return error.into_response(),
+                };
+                match cloudflare_dns_plan(&s, &id, &api, &zone.id).await {
+                    Ok(changes) => {
+                        Json(serde_json::json!({"zone":zone,"changes":changes})).into_response()
+                    }
+                    Err(error) => error.into_response(),
+                }
+            }
+        },
+    )?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/domains/:id/cloudflare/apply-dns", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: CloudflareDnsApplyInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            if !input.confirm {
+                return GolError::BadRequest(
+                    "DNS changes require explicit confirmation".to_owned(),
+                )
+                .into_response();
+            }
+            let (api, zone) = match cloudflare_api_for_domain(&s, &id).await {
+                Ok(value) => value,
+                Err(error) => return error.into_response(),
+            };
+            let changes = match cloudflare_dns_plan(&s, &id, &api, &zone.id).await {
+                Ok(changes) => changes,
+                Err(error) => return error.into_response(),
+            };
+            for change in &changes {
+                let record = crate::cloudflare_api::DnsRecord {
+                    id: change.record_id.clone().unwrap_or_default(),
+                    record_type: change.record_type.clone(),
+                    name: change.name.clone(),
+                    content: change.expected.clone(),
+                    ttl: 1,
+                    proxied: false,
+                    priority: (change.record_type == "MX").then_some(10),
+                };
+                let result = if change.action == "update" {
+                    api.update_dns_record(
+                        &zone.id,
+                        change.record_id.as_deref().unwrap_or_default(),
+                        &record,
+                    )
+                    .await
+                    .map(|_| ())
+                } else {
+                    api.create_dns_record(&zone.id, &record).await.map(|_| ())
+                };
+                if let Err(error) = result {
+                    return cloudflare_api_error(error).into_response();
+                }
+            }
+            if let Err(error) = invalidate_dns_status(&s, &id) {
+                return error.into_response();
+            }
+            audit_request(
+                &s,
+                &req,
+                Some(&actor.id),
+                "admin.domain.cloudflare_dns.apply",
+                Some(("domain", &id)),
+                serde_json::json!({"changes":changes.len(),"zone_id":zone.id}),
+            )
+            .await;
+            Json(serde_json::json!({"applied":changes.len(),"changes":changes})).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post(
+        "/api/admin/domains/:id/cloudflare/email-routing/enable",
+        move |req| {
+            let s = Arc::clone(&s);
+            async move {
+                let actor = match authenticate_admin(&s, &req).await {
+                    Ok(actor) => actor,
+                    Err(error) => return error.into_response(),
+                };
+                let id = match req.path_params().require("id") {
+                    Ok(id) => id.to_owned(),
+                    Err(error) => return error.into_response(),
+                };
+                let (api, zone) = match cloudflare_api_for_domain(&s, &id).await {
+                    Ok(value) => value,
+                    Err(error) => return error.into_response(),
+                };
+                if let Err(error) = api.enable_email_routing(&zone.id).await {
+                    return cloudflare_api_error(error).into_response();
+                }
+                audit_request(
+                    &s,
+                    &req,
+                    Some(&actor.id),
+                    "admin.domain.cloudflare_email_routing.enable",
+                    Some(("domain", &id)),
+                    serde_json::json!({"zone_id":zone.id}),
+                )
+                .await;
+                Json(serde_json::json!({"enabled":true,"zone":zone})).into_response()
+            }
+        },
+    )?;
 
     let s = Arc::clone(&state);
     let router = router.post("/api/admin/domains/:id/providers/confirm-mx", move |req| {
