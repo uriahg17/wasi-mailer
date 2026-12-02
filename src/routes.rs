@@ -209,16 +209,17 @@ struct MailboxSharingInput {
 }
 
 #[derive(Debug, Deserialize)]
-struct ImapImportInput {
-    mailbox_id: String,
-    host: String,
-    port: u16,
+pub(crate) struct ImapImportInput {
+    pub(crate) mailbox_id: String,
+    pub(crate) host: String,
+    pub(crate) port: u16,
     #[serde(default)]
-    tls: bool,
-    username: String,
-    password: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) tls: bool,
+    pub(crate) username: String,
+    pub(crate) password: String,
     #[serde(default = "default_imap_folder")]
-    folder: String,
+    pub(crate) folder: String,
 }
 
 fn default_imap_folder() -> String {
@@ -3123,15 +3124,18 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 return settings_validation_response("mailbox_id", "is required");
             };
             if !scope.contains(&mailbox_id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
-            let rows = match s.db.query(
-                "SELECT id, raw_storage_key, sender_name, sender_address, recipient_addresses, subject, body_text, received_at
-                 FROM messages WHERE mailbox_id = ? ORDER BY received_at, id",
-                &[gol::db::SqlValue::from(mailbox_id.as_str())],
-            ).await {
-                Ok(rows) => rows, Err(error) => return error.into_response(),
-            };
             let mut output = Vec::new();
-            for row in rows {
+            let mut offset = 0_i64;
+            loop {
+                let rows = match s.db.query(
+                    "SELECT id, raw_storage_key, sender_name, sender_address, recipient_addresses, subject, body_text, received_at
+                     FROM messages WHERE mailbox_id = ? ORDER BY received_at, id LIMIT 500 OFFSET ?",
+                    &[gol::db::SqlValue::from(mailbox_id.as_str()), gol::db::SqlValue::from(offset)],
+                ).await {
+                    Ok(rows) => rows, Err(error) => return error.into_response(),
+                };
+                let page_len = rows.len();
+                for row in rows {
                 let raw_key = match row.opt_text("raw_storage_key") {
                     Ok(key) => key,
                     Err(error) => return error.into_response(),
@@ -3169,6 +3173,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 output.extend_from_slice(&raw);
                 if !output.ends_with(b"\r\n") { output.extend_from_slice(b"\r\n"); }
                 output.extend_from_slice(b"\r\n");
+                }
+                if page_len < 500 {
+                    break;
+                }
+                offset += 500;
             }
             Binary {
                 content_type: "application/mbox".to_owned(),
@@ -5844,7 +5853,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         async move {
             let user = match authenticate(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
             let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
-            let Some(row) = s.db.query_one("SELECT mailbox_id FROM import_jobs WHERE id = ? AND user_id = ?", &[gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(user.id.as_str())]).await.map_err(|e| e.into_response()).ok().flatten() else { return GolError::NotFound("import job not found".to_owned()).into_response(); };
+            let Some(row) = s.db.query_one("SELECT mailbox_id, source, total FROM import_jobs WHERE id = ? AND user_id = ?", &[gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(user.id.as_str())]).await.map_err(|e| e.into_response()).ok().flatten() else { return GolError::NotFound("import job not found".to_owned()).into_response(); };
+            if row.text("source").ok().as_deref() == Some("imap") && row.i64("total").unwrap_or_default() == 0 {
+                return settings_validation_response("job", "IMAP staging was interrupted; start a new import with credentials");
+            }
             let mailbox_id = row.text("mailbox_id").unwrap_or_default();
             let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await { Ok(scope) => scope, Err(error) => return error.into_response() };
             if !scope.contains(&mailbox_id) { return GolError::NotFound("import job not found".to_owned()).into_response(); }
@@ -5897,19 +5909,53 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     let router = router.post("/api/import/imap/folders", move |req| {
         let s = Arc::clone(&s);
         async move {
-            let user = match authenticate(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
-            let input: ImapImportInput = match req.json() { Ok(input) => input, Err(_) => return settings_validation_response("imap", "invalid connection settings") };
-            if input.host.trim().is_empty() || input.port == 0 || input.username.trim().is_empty() || input.password.is_empty() || input.folder.trim().is_empty() {
-                return settings_validation_response("imap", "host, port, username, password, and folder are required");
-            }
-            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
-                Ok(scope) => scope, Err(error) => return error.into_response(),
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
             };
-            if !scope.contains(&input.mailbox_id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
-            let _connection_options = (input.host, input.tls, input.username, input.password, input.folder);
-            let mut response = Json(serde_json::json!({ "error": "IMAP folder discovery requires the native IMAP connector" })).into_response();
-            *response.status_mut() = StatusCode::NOT_IMPLEMENTED;
-            response
+            let input: ImapImportInput = match req.json() {
+                Ok(input) => input,
+                Err(_) => {
+                    return settings_validation_response("imap", "invalid connection settings");
+                }
+            };
+            if input.host.trim().is_empty()
+                || input.port == 0
+                || input.username.trim().is_empty()
+                || input.password.is_empty()
+                || input.folder.trim().is_empty()
+            {
+                return settings_validation_response(
+                    "imap",
+                    "host, port, username, password, and folder are required",
+                );
+            }
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess)
+                    .await
+                {
+                    Ok(scope) => scope,
+                    Err(error) => return error.into_response(),
+                };
+            if !scope.contains(&input.mailbox_id) {
+                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+            }
+            #[cfg(all(not(target_arch = "wasm32"), feature = "serve"))]
+            {
+                match crate::imap::discover_folders(&input).await {
+                    Ok(folders) => Json(serde_json::json!({ "folders": folders })).into_response(),
+                    Err(error) => error.into_response(),
+                }
+            }
+            #[cfg(not(all(not(target_arch = "wasm32"), feature = "serve")))]
+            {
+                let _ = input;
+                let mut response =
+                    Json(serde_json::json!({ "error": "IMAP imports require the native server" }))
+                        .into_response();
+                *response.status_mut() = StatusCode::NOT_IMPLEMENTED;
+                response
+            }
         }
     })?;
     let s = Arc::clone(&state);
@@ -5925,10 +5971,76 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(scope) => scope, Err(error) => return error.into_response(),
             };
             if !scope.contains(&input.mailbox_id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
-            let _connection_options = (input.host, input.tls, input.username, input.password, input.folder);
-            let mut response = Json(serde_json::json!({ "error": "IMAP ingestion is not implemented in this build; credentials were not stored" })).into_response();
-            *response.status_mut() = StatusCode::NOT_IMPLEMENTED;
-            response
+            #[cfg(all(not(target_arch = "wasm32"), feature = "serve"))]
+            {
+                let session = match crate::imap::connect(&input).await {
+                    Ok(session) => session,
+                    Err(error) => return error.into_response(),
+                };
+                let id = match password::generate_opaque_token("imp") {
+                    Ok(id) => id,
+                    Err(error) => return error.into_response(),
+                };
+                let now = s.clock.now_unix();
+                if let Err(error) = s.db.execute(
+                    "INSERT INTO import_jobs (id, user_id, mailbox_id, source, status, filename, progress, error, cursor, total, imported, skipped, created_at, updated_at)
+                     VALUES (?, ?, ?, 'imap', 'fetching', ?, 0, NULL, 0, 0, 0, 0, ?, ?)",
+                    &[
+                        gol::db::SqlValue::from(id.as_str()),
+                        gol::db::SqlValue::from(user.id.as_str()),
+                        gol::db::SqlValue::from(input.mailbox_id.as_str()),
+                        gol::db::SqlValue::from(input.folder.as_str()),
+                        gol::db::SqlValue::from(now),
+                        gol::db::SqlValue::from(now),
+                    ],
+                ).await {
+                    return error.into_response();
+                }
+                let folder = input.folder;
+                let job_id = id.clone();
+                let state = Arc::clone(&s);
+                tokio::spawn(async move {
+                    let staged = crate::imap::stage_import(
+                        state.db.as_ref(),
+                        state.store.as_ref(),
+                        &job_id,
+                        &folder,
+                        session,
+                    ).await;
+                    match staged {
+                        Ok(_) => {
+                            let queued = state.db.query_one(
+                                "SELECT status FROM import_jobs WHERE id = ?",
+                                &[gol::db::SqlValue::from(job_id.as_str())],
+                            ).await.ok().flatten().and_then(|row| row.text("status").ok());
+                            if queued.as_deref() == Some("queued") {
+                                let _ = dispatch_import_job(state, job_id).await;
+                            }
+                        }
+                        Err(error) => {
+                            let _ = state.db.execute(
+                                "UPDATE import_jobs SET status = 'failed', error = ?, updated_at = ? WHERE id = ? AND status != 'cancelled'",
+                                &[
+                                    gol::db::SqlValue::from(error.to_string()),
+                                    gol::db::SqlValue::from(state.clock.now_unix()),
+                                    gol::db::SqlValue::from(job_id.as_str()),
+                                ],
+                            ).await;
+                        }
+                    }
+                });
+                audit_request(&s, &req, Some(&user.id), "import.create", Some(("import_job", &id)), serde_json::json!({ "source": "imap" })).await;
+                let mut response = Json(serde_json::json!({ "id": id, "status": "fetching" })).into_response();
+                *response.status_mut() = StatusCode::ACCEPTED;
+                response
+            }
+            #[cfg(not(all(not(target_arch = "wasm32"), feature = "serve")))]
+            {
+                let _ = input;
+                let mut response = Json(serde_json::json!({ "error": "IMAP imports require the native server" })).into_response();
+                *response.status_mut() = StatusCode::NOT_IMPLEMENTED;
+                response
+            }
         }
     })?;
 

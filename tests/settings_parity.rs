@@ -353,14 +353,96 @@ async fn import_jobs_and_mbox_exports_are_scoped_to_the_mailbox_owner() {
         .post_json(
             "/api/import/imap",
             &serde_json::json!({
-                "mailbox_id":"mb_alice", "host":"imap.example.test", "port":993,
+                "mailbox_id":"mb_alice", "host":"127.0.0.1", "port":1,
                 "tls":true, "username":"alice", "password":"temporary-secret", "folder":"INBOX"
             }),
             &[("cookie", &alice), ("origin", "http://localhost:8787")],
         )
         .await;
-    assert_eq!(imap.status(), StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(imap.status(), StatusCode::BAD_REQUEST);
     assert!(!String::from_utf8_lossy(imap.body()).contains("temporary-secret"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "fixture errors need contextual diagnostics"
+)]
+async fn mbox_export_reads_more_than_one_database_page() {
+    let (app, db, _) = setup().await;
+    let alice = login(&app).await;
+    db.execute(
+        "WITH RECURSIVE seq(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n < 500)
+         INSERT INTO messages
+         (id, mailbox_id, folder_id, thread_id, sender_name, sender_address, recipient_addresses, subject, snippet, body_text, received_at)
+         SELECT 'paging-' || n, 'mb_alice', 'fld_mb_alice_inbox', 'paging-' || n,
+                'Sender', 'sender@example.test', 'alice@example.test',
+                'paged-subject-' || n, 'snippet', 'Body', 1764672000 + n FROM seq",
+        &[],
+    )
+    .await
+    .expect("seed 501 messages");
+    let exported = app
+        .get(
+            "/api/export/messages?mailbox_id=mb_alice&format=mbox",
+            &[("cookie", &alice)],
+        )
+        .await;
+    assert_eq!(exported.status(), StatusCode::OK);
+    let mbox = String::from_utf8_lossy(exported.body());
+    assert!(mbox.contains("Subject: paged-subject-0"));
+    assert!(mbox.contains("Subject: paged-subject-500"));
+    assert!(mbox.matches("From mail-gol-export").count() >= 501);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "fixture errors need contextual diagnostics"
+)]
+async fn rules_editor_and_api_preserve_multiple_conditions_and_actions() {
+    let (app, _, _) = setup().await;
+    let alice = login(&app).await;
+    let headers = [
+        ("cookie", alice.as_str()),
+        ("origin", "http://localhost:8787"),
+    ];
+    let page = app.get("/settings/rules", &[("cookie", &alice)]).await;
+    let html = String::from_utf8_lossy(page.body());
+    assert!(html.contains("data-rule-add=\"condition\""));
+    assert!(html.contains("data-rule-add=\"action\""));
+    assert!(html.contains("data-rule-remove=\"condition\""));
+    assert!(html.contains("data-rule-remove=\"action\""));
+    let create = app
+        .post_json(
+            "/api/rules",
+            &serde_json::json!({
+                "mailbox_id":"mb_alice", "name":"Multi-row", "match_mode":"any",
+                "conditions":[
+                    {"field":"from","op":"contains","value":"sender.test"},
+                    {"field":"subject","op":"starts_with","value":"Report"}
+                ],
+                "actions":[
+                    {"kind":"mark_read","value":""},
+                    {"kind":"star","value":""}
+                ]
+            }),
+            &headers,
+        )
+        .await;
+    assert_eq!(create.status(), StatusCode::CREATED);
+    let list = app
+        .get("/api/rules?mailbox_id=mb_alice", &[("cookie", &alice)])
+        .await;
+    let rules: serde_json::Value = serde_json::from_slice(list.body()).expect("rule list");
+    assert_eq!(
+        rules["rules"][0]["conditions"].as_array().map(Vec::len),
+        Some(2)
+    );
+    assert_eq!(
+        rules["rules"][0]["actions"].as_array().map(Vec::len),
+        Some(2)
+    );
 }
 
 #[tokio::test]

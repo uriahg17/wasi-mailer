@@ -1610,4 +1610,21 @@ ALTER TABLE import_jobs ADD COLUMN spec_json LONGTEXT NULL;
 ",
         ),
     },
+    Migration {
+        version: "0019",
+        name: "import_byte_offset",
+        sqlite_sql: r"
+ALTER TABLE import_jobs ADD COLUMN cursor_bytes INTEGER NOT NULL DEFAULT 0;
+",
+        postgres_sql: Some(
+            r"
+ALTER TABLE import_jobs ADD COLUMN IF NOT EXISTS cursor_bytes BIGINT NOT NULL DEFAULT 0;
+",
+        ),
+        mysql_sql: Some(
+            r"
+ALTER TABLE import_jobs ADD COLUMN cursor_bytes BIGINT NOT NULL DEFAULT 0;
+",
+        ),
+    },
 ];

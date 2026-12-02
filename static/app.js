@@ -1306,6 +1306,28 @@
   }
 
   let inboxRules = [];
+  function appendRuleRow(kind, values = {}) {
+    const container = document.getElementById(`settings-rule-${kind === "condition" ? "conditions" : "actions"}`);
+    const template = document.getElementById(`settings-rule-${kind}-template`);
+    if (!container || !template) return;
+    const row = template.content.firstElementChild.cloneNode(true);
+    for (const [name, value] of Object.entries(values)) {
+      const field = row.querySelector(`[name="${name}"]`);
+      if (field) field.value = value;
+    }
+    container.appendChild(row);
+    container.querySelectorAll("[data-rule-remove]").forEach((button) => {
+      button.disabled = container.children.length === 1;
+    });
+  }
+  function resetRuleRows(rule = null) {
+    document.getElementById("settings-rule-conditions")?.replaceChildren();
+    document.getElementById("settings-rule-actions")?.replaceChildren();
+    (rule?.conditions?.length ? rule.conditions : [{ field: "from", op: "contains", value: "" }])
+      .forEach((condition) => appendRuleRow("condition", condition));
+    (rule?.actions?.length ? rule.actions.map((action) => ({ action: action.kind, action_value: action.value })) : [{ action: "mark_read", action_value: "" }])
+      .forEach((action) => appendRuleRow("action", action));
+  }
   async function loadInboxRules() {
     const mailbox = document.getElementById("settings-rule-mailbox");
     const container = document.getElementById("settings-rule-list");
@@ -1358,7 +1380,7 @@
     if (!container) return;
     const data = await settingsJson("/api/import/jobs").catch(() => null);
     renderSettingsRows(container, (data?.jobs || []).map((job) =>
-      `<div class="settings-list-row"><span><strong>${esc(job.filename || job.source)}</strong><small>${esc(job.status)} · ${esc(job.imported)} imported · ${esc(job.skipped)} skipped · ${esc(job.failed)} failed</small><progress value="${Math.min(100, Number(job.progress) || 0)}" max="100" aria-label="Import progress"></progress></span><span>${job.status === "processing" || job.status === "queued" ? `<button class="pill-btn danger" type="button" data-import-cancel="${esc(job.id)}">Cancel</button>` : job.status === "cancelled" || job.status === "failed" || job.status === "paused" ? `<button class="pill-btn" type="button" data-import-resume="${esc(job.id)}">Resume</button>` : ""}</span></div>`
+      `<div class="settings-list-row"><span><strong>${esc(job.filename || job.source)}</strong><small>${esc(job.status)} · ${esc(job.imported)} imported · ${esc(job.skipped)} skipped · ${esc(job.failed)} failed</small><progress value="${Math.min(100, Number(job.progress) || 0)}" max="100" aria-label="Import progress"></progress></span><span>${["fetching", "processing", "queued"].includes(job.status) ? `<button class="pill-btn danger" type="button" data-import-cancel="${esc(job.id)}">Cancel</button>` : ["cancelled", "failed", "paused"].includes(job.status) ? `<button class="pill-btn" type="button" data-import-resume="${esc(job.id)}">Resume</button>` : ""}</span></div>`
     ));
   }
 
@@ -1496,15 +1518,21 @@
       event.preventDefault();
       const data = new FormData(form);
       const id = data.get("id");
-      const action = data.get("action");
       const payload = {
         mailbox_id: document.getElementById("settings-rule-mailbox")?.value,
         name: data.get("name"),
         enabled: true,
         priority: inboxRules.find((rule) => rule.id === id)?.priority ?? (inboxRules.length + 1) * 10,
         match_mode: data.get("match_mode"),
-        conditions: [{ field: data.get("field"), op: data.get("op"), value: data.get("value") }],
-        actions: [{ kind: action, value: data.get("action_value") || "" }],
+        conditions: [...form.querySelectorAll("[data-rule-condition-row]")].map((row) => ({
+          field: row.querySelector('[name="field"]').value,
+          op: row.querySelector('[name="op"]').value,
+          value: row.querySelector('[name="value"]').value,
+        })),
+        actions: [...form.querySelectorAll("[data-rule-action-row]")].map((row) => ({
+          kind: row.querySelector('[name="action"]').value,
+          value: row.querySelector('[name="action_value"]').value,
+        })),
       };
       settingsJson(id ? "/api/rules/" + encodeURIComponent(id) : "/api/rules", {
         method: id ? "PUT" : "POST", body: JSON.stringify(payload),
@@ -1566,7 +1594,7 @@
       const input = Object.fromEntries(new FormData(form));
       input.tls = form.elements.namedItem("tls").checked;
       settingsJson("/api/import/imap", { method: "POST", body: JSON.stringify(input) })
-        .then(() => setStatus("settings-imap-status", "IMAP import started."))
+        .then(() => { setStatus("settings-imap-status", "IMAP import started."); loadImportJobs(); })
         .catch((error) => setStatus("settings-imap-status", error.message));
     } else if (form.id === "totp-confirm-form") {
       event.preventDefault();
@@ -1610,6 +1638,15 @@
     const target = event.target.closest("button");
     if (!target) return;
     if (target.dataset.closeModal) document.getElementById(target.dataset.closeModal)?.classList.remove("open");
+    if (target.dataset.ruleAdd) appendRuleRow(target.dataset.ruleAdd);
+    if (target.dataset.ruleRemove) {
+      const kind = target.dataset.ruleRemove;
+      const container = document.getElementById(`settings-rule-${kind === "condition" ? "conditions" : "actions"}`);
+      if (container?.children.length > 1) {
+        target.closest(".settings-rule-row")?.remove();
+        container.querySelector("[data-rule-remove]")?.toggleAttribute("disabled", container.children.length === 1);
+      }
+    }
     if (target.id === "settings-avatar-remove") settingsJson("/api/profile/avatar", { method: "DELETE" }).then(() => {
       const preview = document.getElementById("settings-avatar-preview");
       if (preview) preview.hidden = true;
@@ -1618,6 +1655,7 @@
       const form = document.getElementById("settings-rule-form");
       form?.reset();
       if (form) form.elements.namedItem("id").value = "";
+      resetRuleRows();
       document.getElementById("settings-rule-title").textContent = "Create rule";
       document.getElementById("settings-rule-modal")?.classList.add("open");
     }
@@ -1628,11 +1666,7 @@
       form.elements.namedItem("id").value = rule.id;
       form.elements.namedItem("name").value = rule.name;
       form.elements.namedItem("match_mode").value = rule.match_mode;
-      form.elements.namedItem("field").value = rule.conditions[0]?.field || "from";
-      form.elements.namedItem("op").value = rule.conditions[0]?.op || "contains";
-      form.elements.namedItem("value").value = rule.conditions[0]?.value || "";
-      form.elements.namedItem("action").value = rule.actions[0]?.kind || "mark_read";
-      form.elements.namedItem("action_value").value = rule.actions[0]?.value || "";
+      resetRuleRows(rule);
       document.getElementById("settings-rule-title").textContent = "Edit rule";
       document.getElementById("settings-rule-modal")?.classList.add("open");
     }

@@ -6,7 +6,6 @@ use gol::error::{GolError, Result};
 use gol::queue::QueueOutcome;
 use gol::storage::ObjectStore;
 
-use crate::backup::split_mbox;
 use crate::inbound::{InboundJob, process_inbound_job};
 
 /// Result of processing one bounded import chunk.
@@ -37,7 +36,7 @@ pub async fn process_import_job_chunk(
 ) -> Result<ImportChunkReport> {
     let Some(job) = db
         .query_one(
-            "SELECT mailbox_id, source, status, cursor, total, imported, skipped, failed FROM import_jobs WHERE id = ?",
+            "SELECT mailbox_id, source, status, cursor, cursor_bytes, total, imported, skipped, failed FROM import_jobs WHERE id = ?",
             &[SqlValue::from(job_id)],
         )
         .await?
@@ -48,6 +47,7 @@ pub async fn process_import_job_chunk(
     let source = job.text("source")?;
     let mut status = job.text("status")?;
     let mut cursor = job.i64("cursor")?.max(0) as usize;
+    let mut cursor_bytes = job.i64("cursor_bytes")?.max(0) as u64;
     let total = job.i64("total")?.max(0) as usize;
     let mut imported = job.i64("imported")?.max(0) as u64;
     let mut skipped = job.i64("skipped")?.max(0) as u64;
@@ -55,19 +55,7 @@ pub async fn process_import_job_chunk(
     if status == "cancelled" || status == "completed" {
         return Ok(report(status, cursor, total, imported, skipped, failed));
     }
-    let source_key = format!("import-jobs/{job_id}/source");
-    let Some(source_object) = store.get(&source_key).await? else {
-        return Err(GolError::NotFound(
-            "import source file not found".to_owned(),
-        ));
-    };
-    let source_text = String::from_utf8_lossy(&source_object.bytes);
-    let messages = match source.as_str() {
-        "eml" => vec![source_text.into_owned()],
-        "mbox" | "takeout" => split_mbox(&source_text),
-        _ => return Err(GolError::BadRequest("unsupported import source".to_owned())),
-    };
-    if cursor >= messages.len() {
+    if cursor >= total {
         status = "completed".to_owned();
         db.execute(
             "UPDATE import_jobs SET status = 'completed', progress = 100, updated_at = ? WHERE id = ? AND status != 'cancelled'",
@@ -85,9 +73,31 @@ pub async fn process_import_job_chunk(
         .ok_or_else(|| GolError::NotFound("mailbox not found".to_owned()))?;
     let envelope_to = mailbox.text("address")?;
     let limit = chunk.clamp(1, 200);
-    let end = cursor.saturating_add(limit).min(messages.len());
-    while cursor < end {
-        let raw = messages[cursor].as_bytes();
+    let source_key = format!("import-jobs/{job_id}/source");
+    let (messages, next_offset, at_end) = match source.as_str() {
+        "mbox" | "takeout" => read_mbox_chunk(store, &source_key, cursor_bytes, limit).await?,
+        "eml" => {
+            let object = store
+                .get(&source_key)
+                .await?
+                .ok_or_else(|| GolError::NotFound("import source file not found".to_owned()))?;
+            (vec![object.bytes], 0, true)
+        }
+        "imap" => {
+            let mut messages = Vec::new();
+            for index in cursor..cursor.saturating_add(limit).min(total) {
+                let key = format!("import-jobs/{job_id}/message-{index}.eml");
+                let object = store.get(&key).await?.ok_or_else(|| {
+                    GolError::NotFound("staged IMAP message not found".to_owned())
+                })?;
+                messages.push(object.bytes);
+            }
+            (messages, 0, cursor.saturating_add(limit) >= total)
+        }
+        _ => return Err(GolError::BadRequest("unsupported import source".to_owned())),
+    };
+    for raw in messages {
+        let raw = raw.as_ref();
         if let Some(message_id) = header(raw, "Message-ID")
             && db
                 .query_one(
@@ -129,7 +139,8 @@ pub async fn process_import_job_chunk(
         }
         cursor += 1;
     }
-    status = if cursor >= messages.len() {
+    cursor_bytes = next_offset;
+    status = if cursor >= total || at_end {
         "completed".to_owned()
     } else {
         "processing".to_owned()
@@ -140,10 +151,11 @@ pub async fn process_import_job_chunk(
         .unwrap_or(100)
         .min(100) as u64;
     db.execute(
-        "UPDATE import_jobs SET cursor = ?, progress = ?, imported = ?, skipped = ?, status = ?, updated_at = ?
+        "UPDATE import_jobs SET cursor = ?, cursor_bytes = ?, progress = ?, imported = ?, skipped = ?, status = ?, updated_at = ?
          WHERE id = ? AND status != 'cancelled'",
         &[
             SqlValue::from(cursor as i64),
+            SqlValue::from(cursor_bytes as i64),
             SqlValue::from(progress as i64),
             SqlValue::from(imported as i64),
             SqlValue::from(skipped as i64),
@@ -160,6 +172,79 @@ pub async fn process_import_job_chunk(
         skipped,
         failed,
     })
+}
+
+async fn read_mbox_chunk(
+    store: &dyn ObjectStore,
+    key: &str,
+    start: u64,
+    limit: usize,
+) -> Result<(Vec<Bytes>, u64, bool)> {
+    let length = store
+        .head(key)
+        .await?
+        .ok_or_else(|| GolError::NotFound("import source file not found".to_owned()))?
+        .size;
+    let mut messages = Vec::new();
+    let mut current = Vec::new();
+    let mut line = Vec::new();
+    let mut offset = start;
+    while offset < length {
+        let end = offset.saturating_add(64 * 1024).min(length);
+        let range = store
+            .get_range(key, offset..end)
+            .await?
+            .ok_or_else(|| GolError::NotFound("import source file not found".to_owned()))?;
+        if range.bytes.is_empty() {
+            return Err(GolError::Internal(
+                "import range returned no bytes".to_owned(),
+            ));
+        }
+        for byte in range.bytes.iter().copied() {
+            line.push(byte);
+            offset += 1;
+            if byte == b'\n' {
+                let line_start = offset.saturating_sub(line.len() as u64);
+                if push_mbox_line(&line, &mut current, &mut messages, limit) {
+                    return Ok((messages, line_start, false));
+                }
+                line.clear();
+            }
+        }
+    }
+    if !line.is_empty() {
+        let line_start = offset.saturating_sub(line.len() as u64);
+        if push_mbox_line(&line, &mut current, &mut messages, limit) {
+            return Ok((messages, line_start, false));
+        }
+    }
+    if current.iter().any(|byte| !byte.is_ascii_whitespace()) {
+        messages.push(Bytes::from(current));
+    }
+    Ok((messages, length, true))
+}
+
+fn push_mbox_line(
+    line: &[u8],
+    current: &mut Vec<u8>,
+    messages: &mut Vec<Bytes>,
+    limit: usize,
+) -> bool {
+    if line.starts_with(b"From ") {
+        if current.iter().any(|byte| !byte.is_ascii_whitespace()) {
+            messages.push(Bytes::from(std::mem::take(current)));
+            if messages.len() >= limit {
+                return true;
+            }
+        }
+        current.clear();
+        return false;
+    }
+    let normalized = line.strip_suffix(b"\n").unwrap_or(line);
+    let normalized = normalized.strip_suffix(b"\r").unwrap_or(normalized);
+    current.extend_from_slice(normalized);
+    current.extend_from_slice(b"\r\n");
+    false
 }
 
 fn report(
@@ -219,5 +304,42 @@ fn unix_time() -> i64 {
     #[cfg(target_arch = "wasm32")]
     {
         1_764_670_500
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gol::storage::MemoryObjectStore;
+
+    #[tokio::test]
+    #[expect(
+        clippy::expect_used,
+        reason = "fixture errors need contextual diagnostics"
+    )]
+    async fn resumes_mbox_after_large_message_without_scanning_previous_bytes() {
+        let store = MemoryObjectStore::new();
+        let body = "x".repeat(70 * 1024);
+        let mbox = format!(
+            "From first@test Thu Jan  1 00:00:00 2025\r\nFrom: first@test\r\nSubject: First\r\n\r\n{body}\r\n\
+             From second@test Thu Jan  1 00:00:01 2025\r\nFrom: second@test\r\nSubject: Second\r\n\r\nSecond body\r\n"
+        );
+        store
+            .put("source", Bytes::from(mbox), Some("application/mbox"))
+            .await
+            .expect("store source");
+        let (first, offset, done) = read_mbox_chunk(&store, "source", 0, 1)
+            .await
+            .expect("read first chunk");
+        assert_eq!(first.len(), 1);
+        assert!(first[0].len() > 64 * 1024);
+        assert!(offset > 64 * 1024);
+        assert!(!done);
+        let (second, _, done) = read_mbox_chunk(&store, "source", offset, 1)
+            .await
+            .expect("resume at delimiter");
+        assert_eq!(second.len(), 1);
+        assert!(String::from_utf8_lossy(&second[0]).contains("Subject: Second"));
+        assert!(done);
     }
 }

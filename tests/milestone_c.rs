@@ -160,6 +160,17 @@ async fn import_chunks_resume_after_cancel_and_skip_duplicate_message_ids() {
     assert_eq!(first.progress, 50);
     assert_eq!(first.imported, 1);
     assert_eq!(first.skipped, 0);
+    let offset = db
+        .query_one(
+            "SELECT cursor_bytes FROM import_jobs WHERE id = 'import-test'",
+            &[],
+        )
+        .await
+        .expect("read byte cursor")
+        .expect("import job")
+        .i64("cursor_bytes")
+        .expect("byte cursor");
+    assert!(offset > 0 && offset < raw_mbox.len() as i64);
     db.execute(
         "UPDATE import_jobs SET status = 'cancelled' WHERE id = 'import-test'",
         &[],

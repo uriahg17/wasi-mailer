@@ -603,6 +603,13 @@ body.sidebar-mini .shortcuts-trigger .kbd { display: none; }
 .settings-dialog { padding: 20px; }
 .settings-dialog header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .settings-dialog header h2 { margin: 0; font-size: 17px; }
+#settings-rule-modal { padding-top: 5vh; }
+#settings-rule-modal .modal-card { max-height: 90vh; overflow-y: auto; }
+.settings-rule-row-heading { display: flex; align-items: center; justify-content: space-between; font-size: 13px; }
+.settings-rule-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: end; gap: 8px; }
+.settings-rule-row-fields { min-width: 0; display: grid; gap: 8px; }
+.settings-rule-row .settings-form-row { border: 0; padding: 0; }
+.settings-rule-row .icon-btn { margin-bottom: 2px; }
 .settings-qr { display: grid; place-items: center; padding: 12px; background: white; border-radius: 10px; }
 .settings-qr svg { width: min(240px, 70vw); height: auto; }
 .settings-dialog code, #api-key-once, #app-password-once { display: block; margin: 12px 0; padding: 11px; border-radius: 8px; background: var(--surface-raised); overflow-wrap: anywhere; user-select: all; }
@@ -617,6 +624,7 @@ body.sidebar-mini .shortcuts-trigger .kbd { display: none; }
   .settings-scopes { grid-template-columns: 1fr; }
   .settings-list-row { align-items: flex-start; }
   .settings-dialog { margin: 0 14px; }
+  .settings-rule-row .settings-form-row { grid-template-columns: 1fr; }
   .settings-totp-actions { align-items: stretch; flex-direction: column; }
   .settings-totp-actions .pill-btn { justify-content: center; }
 }

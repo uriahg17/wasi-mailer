@@ -172,6 +172,7 @@ const ADDITIONAL_BACKUP_TABLES: &[(&str, &[&str])] = &[
             "progress",
             "error",
             "cursor",
+            "cursor_bytes",
             "total",
             "imported",
             "skipped",
