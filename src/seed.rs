@@ -220,3 +220,168 @@ pub async fn seed_demo_data(db: &dyn Database, store: &dyn ObjectStore) -> Resul
 
     Ok(())
 }
+
+/// Seeds realistic demo data for Contacts, Calendar, and Drive (idempotent, safe to run on startup).
+pub async fn seed_workspace_demo_data(db: &dyn Database, store: &dyn ObjectStore) -> Result<()> {
+    let now: i64 = 1_764_670_000;
+
+    // Contacts for Alice
+    for (id, name, email, phone, org, notes) in [
+        (
+            "cnt_demo_1",
+            "Dana Reyes",
+            "dana@partner.test",
+            "+1 415-555-0142",
+            "Partner Cloud",
+            "Primary design partner",
+        ),
+        (
+            "cnt_demo_2",
+            "Marcus Lin",
+            "marcus@acme.test",
+            "+1 415-555-0188",
+            "Acme Systems",
+            "Infrastructure & WASI lead",
+        ),
+        (
+            "cnt_demo_3",
+            "Priya Nair",
+            "priya@example.test",
+            "+1 650-555-0193",
+            "Example Org",
+            "Product engineering",
+        ),
+        (
+            "cnt_demo_4",
+            "Security Ops",
+            "security@example.test",
+            "+1 650-555-0100",
+            "Example Org",
+            "Incident response & passkey rollouts",
+        ),
+    ] {
+        db.execute(
+            "INSERT OR IGNORE INTO contacts (id, user_id, full_name, email, phone, organization, notes, created_at, updated_at)
+             VALUES (?, 'usr_alice', ?, ?, ?, ?, ?, ?, ?)",
+            &[
+                SqlValue::from(id),
+                SqlValue::from(name),
+                SqlValue::from(email),
+                SqlValue::from(phone),
+                SqlValue::from(org),
+                SqlValue::from(notes),
+                SqlValue::from(now),
+                SqlValue::from(now),
+            ],
+        )
+        .await?;
+    }
+
+    // Calendar events for Alice
+    for (id, title, loc, desc, start_off, dur) in [
+        (
+            "evt_demo_1",
+            "Q4 Architecture & Wasm Review",
+            "Room 4 / Video",
+            "Review Cloudflare Workers + WASI bundle budget and latency.",
+            3_600_i64,
+            3_600_i64,
+        ),
+        (
+            "evt_demo_2",
+            "UI/UX Polish & Theme Critique",
+            "Design Studio",
+            "Walk through Warm Alabaster & Deep Teal light/dark contrast.",
+            14_400,
+            2_700,
+        ),
+        (
+            "evt_demo_3",
+            "Passkey & TOTP Security Rollout",
+            "Security Bridge",
+            "Verify WebAuthn registration and recovery code UX.",
+            86_400,
+            3_600,
+        ),
+        (
+            "evt_demo_4",
+            "Weekly Engineering Standup",
+            "Main Huddle",
+            "Quick sync on inbound MIME queues and JMAP tests.",
+            172_800,
+            1_800,
+        ),
+    ] {
+        let uid = format!("{id}@example.test");
+        db.execute(
+            "INSERT OR IGNORE INTO calendar_events (id, user_id, uid, title, location, description, starts_at, ends_at, all_day, created_at, updated_at)
+             VALUES (?, 'usr_alice', ?, ?, ?, ?, ?, ?, 0, ?, ?)",
+            &[
+                SqlValue::from(id),
+                SqlValue::from(uid.as_str()),
+                SqlValue::from(title),
+                SqlValue::from(loc),
+                SqlValue::from(desc),
+                SqlValue::from(now + start_off),
+                SqlValue::from(now + start_off + dur),
+                SqlValue::from(now),
+                SqlValue::from(now),
+            ],
+        )
+        .await?;
+    }
+
+    // Drive files for Alice (text/markdown, CSV, JSON, and a valid 1x1 teal PNG for Lightbox preview)
+    const TEAL_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90,
+        0x77, 0x53, 0xDE, 0x00, 0x00, 0x00, 0x0C, 0x49, 0x44, 0x41, 0x54, 0x08, 0xD7, 0x63, 0x18,
+        0xA6, 0x68, 0x00, 0x00, 0x00, 0x82, 0x00, 0x81, 0x9E, 0x9F, 0x4E, 0x57, 0x00, 0x00, 0x00,
+        0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+    ];
+    let drive_samples: [(&str, &str, &str, &[u8]); 4] = [
+        (
+            "drv_demo_1",
+            "release-notes.md",
+            "text/markdown; charset=utf-8",
+            b"# mail-gol v0.1 Release Notes\n\n- Pure-Rust WebAssembly webmail on gol\n- Warm Alabaster & Deep Teal Light/Dark theme\n- Cmd+K Account Switcher & Cmd+F / Cmd+Shift+F Search\n- Privacy-first opt-in remote images & Lightbox previews\n",
+        ),
+        (
+            "drv_demo_2",
+            "q4-budget.csv",
+            "text/csv; charset=utf-8",
+            b"Category,Owner,Q4_Budget_USD,Status\nCloudflare Workers,Alice,120,Approved\nObject Storage (R2),Marcus,45,Approved\nResend Outbound,Priya,80,Pending\nSecurity Audits,Security Ops,400,Approved\n",
+        ),
+        (
+            "drv_demo_3",
+            "runtime-config.json",
+            "application/json",
+            b"{\n  \"app\": \"mail-gol\",\n  \"runtime\": [\"serve\", \"workers\", \"wasip2\"],\n  \"privacy\": { \"blockRemoteImages\": true, \"inlineSafeMimeOnly\": true }\n}\n",
+        ),
+        ("drv_demo_4", "brand-swatch.png", "image/png", TEAL_PNG),
+    ];
+
+    for (id, filename, content_type, data) in drive_samples {
+        let key = format!("drive/usr_alice/{id}/{filename}");
+        if store.get(&key).await?.is_none() {
+            store
+                .put(&key, Bytes::copy_from_slice(data), Some(content_type))
+                .await?;
+        }
+        db.execute(
+            "INSERT OR IGNORE INTO drive_files (id, user_id, filename, content_type, size_bytes, storage_key, created_at)
+             VALUES (?, 'usr_alice', ?, ?, ?, ?, ?)",
+            &[
+                SqlValue::from(id),
+                SqlValue::from(filename),
+                SqlValue::from(content_type),
+                SqlValue::from(data.len() as i64),
+                SqlValue::from(key.as_str()),
+                SqlValue::from(now),
+            ],
+        )
+        .await?;
+    }
+
+    Ok(())
+}

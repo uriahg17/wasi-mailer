@@ -535,112 +535,229 @@
     }
   });
 
-  /* Calendar Create Form */
-  const calForm = document.getElementById("calendar-create-form");
-  if (calForm) {
-    calForm.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const fd = new FormData(calForm);
-      const starts = Math.floor(new Date(fd.get("starts_at")).getTime() / 1000);
-      const ends = Math.floor(new Date(fd.get("ends_at")).getTime() / 1000);
-      const res = await fetch("/api/calendar/events", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          title: fd.get("title"),
-          location: fd.get("location") || null,
-          description: fd.get("description") || null,
-          starts_at: starts,
-          ends_at: ends,
-        }),
-      });
-      if (res.ok) window.location.reload();
-      else alert("Check that End time is after Start time.");
-    });
-  }
+  /* 11. Page Hydration (runs on initial load AND after smooth client-side navigation) */
+  function hydratePage() {
+    applyTheme(localStorage.getItem("mail_gol_theme") || "system");
+    applyDensity(localStorage.getItem("mail_gol_density") || "comfortable");
 
-  /* Drive Drag-and-Drop / File Picker Upload */
-  const dropzone = document.getElementById("drive-dropzone");
-  const fileInput = document.getElementById("drive-file-input");
-  async function uploadDriveFiles(files) {
-    for (const f of files) {
-      await fetch("/api/drive/files", {
-        method: "POST",
-        headers: {
-          "X-Filename": f.name,
-          "Content-Type": f.type || "application/octet-stream",
-        },
-        body: f,
+    document.querySelectorAll("[data-unix-time]").forEach((el) => {
+      const ts = el.dataset.unixTime;
+      el.textContent = el.dataset.timeStyle === "full" ? formatFullTime(ts) : formatTime(ts);
+      el.title = formatFullTime(ts);
+    });
+
+    /* Calendar Create Form */
+    const calForm = document.getElementById("calendar-create-form");
+    if (calForm && !calForm.dataset.bound) {
+      calForm.dataset.bound = "1";
+      calForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const fd = new FormData(calForm);
+        const starts = Math.floor(new Date(fd.get("starts_at")).getTime() / 1000);
+        const ends = Math.floor(new Date(fd.get("ends_at")).getTime() / 1000);
+        const res = await fetch("/api/calendar/events", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: fd.get("title"),
+            location: fd.get("location") || null,
+            description: fd.get("description") || null,
+            starts_at: starts,
+            ends_at: ends,
+          }),
+        });
+        if (res.ok) navigateSmooth(window.location.href, false);
+        else alert("Check that End time is after Start time.");
       });
     }
-    window.location.reload();
-  }
-  if (dropzone && fileInput) {
-    dropzone.addEventListener("click", () => fileInput.click());
-    fileInput.addEventListener("change", () => { if (fileInput.files.length) uploadDriveFiles(fileInput.files); });
-    dropzone.addEventListener("dragover", (e) => { e.preventDefault(); dropzone.classList.add("dragover"); });
-    dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
-    dropzone.addEventListener("drop", (e) => {
-      e.preventDefault();
-      dropzone.classList.remove("dragover");
-      if (e.dataTransfer && e.dataTransfer.files.length) uploadDriveFiles(e.dataTransfer.files);
-    });
-  }
 
-  /* Admin Forms (Branding, Create User, Grant Access) */
-  const brandingForm = document.getElementById("admin-branding-form");
-  if (brandingForm) {
-    brandingForm.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const fd = new FormData(brandingForm);
-      const res = await fetch("/api/admin/domains/dom_example/branding", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          app_name: fd.get("app_name"),
-          accent_color: fd.get("accent_color"),
-          logo_url: fd.get("logo_url") || null,
-        }),
-      });
-      if (res.ok) window.location.reload();
-    });
-  }
-  const createUserForm = document.getElementById("admin-create-user-form");
-  if (createUserForm) {
-    createUserForm.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const fd = new FormData(createUserForm);
-      const res = await fetch("/api/admin/users", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          email: fd.get("email"),
-          display_name: fd.get("display_name"),
-          password: fd.get("password") || null,
-          role: fd.get("role") || "member",
-        }),
-      });
-      if (res.ok) window.location.reload();
-      else alert("Could not create user.");
-    });
-  }
-
-  /* Settings Trusted Senders List */
-  const trustedListEl = document.getElementById("trusted-senders-list");
-  if (trustedListEl) {
-    const senders = getTrustedSenders();
-    if (!senders.length) {
-      trustedListEl.innerHTML = "<div class='muted'>No trusted senders yet. Remote images are blocked by default.</div>";
-    } else {
-      trustedListEl.innerHTML = "";
-      senders.forEach((s) => {
-        const row = document.createElement("div");
-        row.className = "user-row";
-        row.innerHTML = "<span></span><button type='button' class='icon-btn danger'>Remove</button>";
-        row.children[0].textContent = s;
-        row.children[1].addEventListener("click", () => { untrustSender(s); window.location.reload(); });
-        trustedListEl.appendChild(row);
+    /* Drive Drag-and-Drop / File Picker Upload */
+    const dropzone = document.getElementById("drive-dropzone");
+    const fileInput = document.getElementById("drive-file-input");
+    if (dropzone && fileInput && !dropzone.dataset.bound) {
+      dropzone.dataset.bound = "1";
+      async function uploadDriveFiles(files) {
+        for (const f of files) {
+          await fetch("/api/drive/files", {
+            method: "POST",
+            headers: {
+              "X-Filename": f.name,
+              "Content-Type": f.type || "application/octet-stream",
+            },
+            body: f,
+          });
+        }
+        navigateSmooth(window.location.href, false);
+      }
+      dropzone.addEventListener("click", () => fileInput.click());
+      fileInput.addEventListener("change", () => { if (fileInput.files.length) uploadDriveFiles(fileInput.files); });
+      dropzone.addEventListener("dragover", (e) => { e.preventDefault(); dropzone.classList.add("dragover"); });
+      dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
+      dropzone.addEventListener("drop", (e) => {
+        e.preventDefault();
+        dropzone.classList.remove("dragover");
+        if (e.dataTransfer && e.dataTransfer.files.length) uploadDriveFiles(e.dataTransfer.files);
       });
     }
+
+    /* Admin Logo Upload */
+    const logoBtn = document.getElementById("admin-logo-btn");
+    const logoInput = document.getElementById("admin-logo-input");
+    const logoStatus = document.getElementById("admin-logo-status");
+    const logoPreview = document.getElementById("admin-logo-preview");
+    if (logoBtn && logoInput && !logoBtn.dataset.bound) {
+      logoBtn.dataset.bound = "1";
+      logoBtn.addEventListener("click", () => logoInput.click());
+      logoInput.addEventListener("change", async () => {
+        const f = logoInput.files && logoInput.files[0];
+        if (!f) return;
+        if (logoStatus) logoStatus.textContent = "Uploading...";
+        const res = await fetch("/api/admin/domains/dom_demo/logo", {
+          method: "POST",
+          headers: { "Content-Type": f.type || "image/png" },
+          body: f,
+        });
+        if (res.ok) {
+          const data = await res.json();
+          if (logoPreview && data.logo_url) {
+            logoPreview.innerHTML = "<img src='" + escapeHtml(data.logo_url) + "' alt='Logo'>";
+          }
+          if (logoStatus) logoStatus.textContent = "Logo updated";
+          navigateSmooth(window.location.href, false);
+        } else if (logoStatus) {
+          logoStatus.textContent = "Upload failed (PNG/JPG/WebP/GIF, max 2 MB)";
+        }
+      });
+    }
+
+    /* Admin Forms */
+    const brandingForm = document.getElementById("admin-branding-form");
+    if (brandingForm && !brandingForm.dataset.bound) {
+      brandingForm.dataset.bound = "1";
+      brandingForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const fd = new FormData(brandingForm);
+        const res = await fetch("/api/admin/domains/dom_demo/branding", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            app_name: fd.get("app_name"),
+            accent_color: fd.get("accent_color"),
+            logo_url: fd.get("logo_url") || null,
+          }),
+        });
+        if (res.ok) window.location.reload();
+      });
+    }
+    const createUserForm = document.getElementById("admin-create-user-form");
+    if (createUserForm && !createUserForm.dataset.bound) {
+      createUserForm.dataset.bound = "1";
+      createUserForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const fd = new FormData(createUserForm);
+        const res = await fetch("/api/admin/users", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: fd.get("email"),
+            display_name: fd.get("display_name"),
+            password: fd.get("password") || null,
+            role: fd.get("role") || "member",
+          }),
+        });
+        if (res.ok) navigateSmooth(window.location.href, false);
+        else alert("Could not create user.");
+      });
+    }
+
+    /* Settings Trusted Senders List */
+    const trustedListEl = document.getElementById("trusted-senders-list");
+    if (trustedListEl) {
+      const senders = getTrustedSenders();
+      if (!senders.length) {
+        trustedListEl.innerHTML = "<div class='muted'>No trusted senders yet. Remote images are blocked by default.</div>";
+      } else {
+        trustedListEl.innerHTML = "";
+        senders.forEach((s) => {
+          const row = document.createElement("div");
+          row.className = "user-row";
+          row.innerHTML = "<span></span><button type='button' class='icon-btn danger'>Remove</button>";
+          row.children[0].textContent = s;
+          row.children[1].addEventListener("click", () => { untrustSender(s); hydratePage(); });
+          trustedListEl.appendChild(row);
+        });
+      }
+    }
   }
+
+  /* 12. Smooth Zero-Flash Client-Side Navigation (PJAX + View Transitions) */
+  async function navigateSmooth(url, pushHistory) {
+    const curShell = document.querySelector(".shell");
+    if (!curShell) {
+      window.location.href = url;
+      return;
+    }
+    const bar = document.getElementById("nav-progress");
+    if (bar) { bar.classList.remove("done"); bar.classList.add("loading"); }
+    try {
+      const res = await fetch(url, { headers: { "X-Requested-With": "mail-gol-nav" } });
+      if (!res.ok || !res.headers.get("content-type")?.includes("text/html")) {
+        window.location.href = url;
+        return;
+      }
+      const html = await res.text();
+      const doc = new DOMParser().parseFromString(html, "text/html");
+      const nextShell = doc.querySelector(".shell");
+      if (!nextShell) {
+        window.location.href = res.url || url;
+        return;
+      }
+      const swap = () => {
+        document.title = doc.title;
+        document.body.dataset.mailboxId = doc.body.dataset.mailboxId || "";
+        document.body.dataset.mailboxAddress = doc.body.dataset.mailboxAddress || "All Mailboxes";
+        curShell.className = nextShell.className;
+        curShell.innerHTML = nextShell.innerHTML;
+        const curBottom = document.querySelector(".bottom-nav");
+        const nextBottom = doc.querySelector(".bottom-nav");
+        if (curBottom && nextBottom) curBottom.innerHTML = nextBottom.innerHTML;
+        const mainContent = curShell.querySelector(".main, .pane-list");
+        if (mainContent) mainContent.classList.add("page-enter");
+        closeModals();
+        setDrawer(false);
+        hydratePage();
+      };
+      if (document.startViewTransition) {
+        document.startViewTransition(swap);
+      } else {
+        swap();
+      }
+      if (pushHistory) history.pushState({}, "", res.url || url);
+    } catch (_) {
+      window.location.href = url;
+    } finally {
+      if (bar) {
+        bar.classList.remove("loading");
+        bar.classList.add("done");
+        setTimeout(() => bar.classList.remove("done"), 220);
+      }
+    }
+  }
+
+  document.addEventListener("click", (e) => {
+    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    const link = e.target.closest("a[href]");
+    if (!link) return;
+    const href = link.getAttribute("href") || "";
+    if (!href.startsWith("/") || href.startsWith("/api/") || href.startsWith("/logout") || link.hasAttribute("download") || link.target === "_blank") return;
+    if (link.closest(".msg-row[data-message-id]") && document.getElementById("live-reader") && window.innerWidth >= 1200) return;
+    e.preventDefault();
+    navigateSmooth(href, true);
+  });
+
+  window.addEventListener("popstate", () => {
+    navigateSmooth(window.location.href, false);
+  });
+
+  hydratePage();
 })();

@@ -12,7 +12,7 @@ use gol::realtime::MemoryEventBus;
 use gol::storage::fs::FsObjectStore;
 use mail_gol::routes::{AppState, SystemClock, build_router};
 use mail_gol::schema::MIGRATIONS;
-use mail_gol::seed::seed_demo_data;
+use mail_gol::seed::{seed_demo_data, seed_workspace_demo_data};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -26,6 +26,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     run_migrations(db.as_ref(), MIGRATIONS).await?;
     seed_demo_data(db.as_ref(), store.as_ref()).await?;
+    seed_workspace_demo_data(db.as_ref(), store.as_ref()).await?;
 
     let addr: SocketAddr = std::env::var("MAIL_GOL_ADDR")
         .unwrap_or_else(|_| "127.0.0.1:8787".to_owned())

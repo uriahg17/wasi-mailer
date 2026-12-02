@@ -296,24 +296,121 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
-    // GET /static/app.css
+    // GET /static/app.css (cached for instant transitions)
     let router = router.get("/static/app.css", |_req| async {
-        Binary {
+        let mut resp = Binary {
             content_type: "text/css; charset=utf-8".to_owned(),
             body: bytes::Bytes::from_static(APP_CSS.as_bytes()),
             content_disposition: None,
         }
-        .into_response()
+        .into_response();
+        append_header(&mut resp, header::CACHE_CONTROL, "public, max-age=3600");
+        resp
     })?;
 
-    // GET /static/app.js
+    // GET /static/app.js (cached for instant transitions)
     let router = router.get("/static/app.js", |_req| async {
-        Binary {
+        let mut resp = Binary {
             content_type: "application/javascript; charset=utf-8".to_owned(),
             body: bytes::Bytes::from_static(APP_JS.as_bytes()),
             content_disposition: None,
         }
-        .into_response()
+        .into_response();
+        append_header(&mut resp, header::CACHE_CONTROL, "public, max-age=3600");
+        resp
+    })?;
+
+    // POST /api/admin/domains/:id/logo (direct logo image upload to ObjectStore)
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/domains/:id/logo", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            if user.role != crate::access::UserRole::Admin {
+                return GolError::Forbidden("admin role required".to_owned()).into_response();
+            }
+            let domain_id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            let content_type = req
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .to_ascii_lowercase();
+            if !matches!(
+                content_type.as_str(),
+                "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
+            ) {
+                return GolError::BadRequest("logo must be PNG, JPEG, WebP, or GIF".to_owned())
+                    .into_response();
+            }
+            let data = req.body().clone();
+            if data.is_empty() || data.len() > 2 * 1024 * 1024 {
+                return GolError::BadRequest("logo must be between 1 B and 2 MB".to_owned())
+                    .into_response();
+            }
+            let key = format!("branding/{domain_id}/logo");
+            if let Err(e) = s.store.put(&key, data, Some(&content_type)).await {
+                return e.into_response();
+            }
+            let now = s.clock.now_unix();
+            let logo_url = format!("/api/domains/{domain_id}/logo?v={now}");
+            let existing = get_domain_branding(s.db.as_ref(), &domain_id).await.ok();
+            let input = BrandingInput {
+                app_name: existing
+                    .as_ref()
+                    .map(|b| b.app_name.clone())
+                    .unwrap_or_else(|| "mail-gol".to_owned()),
+                accent_color: existing
+                    .as_ref()
+                    .map(|b| b.accent_color.clone())
+                    .unwrap_or_else(|| "#0F766E".to_owned()),
+                logo_url: Some(logo_url.clone()),
+            };
+            match upsert_domain_branding(s.db.as_ref(), &user, &domain_id, &input, now).await {
+                Ok(b) => Json(b).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // GET /api/domains/:id/logo (serves uploaded branding logo)
+    let s = Arc::clone(&state);
+    let router = router.get("/api/domains/:id/logo", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let domain_id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            let key = format!("branding/{domain_id}/logo");
+            match s.store.get(&key).await {
+                Ok(Some(obj)) => {
+                    let mut resp = Binary {
+                        content_type: obj
+                            .meta
+                            .content_type
+                            .unwrap_or_else(|| "image/png".to_owned()),
+                        body: obj.bytes,
+                        content_disposition: None,
+                    }
+                    .into_response();
+                    append_header(&mut resp, header::CACHE_CONTROL, "public, max-age=3600");
+                    resp
+                }
+                Ok(None) => GolError::NotFound("logo not found".to_owned()).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
     })?;
 
     // GET /api/mailboxes (Account Switcher & Cmd+K Command Palette)
@@ -546,7 +643,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             if authenticate(&s, &req).await.is_ok() {
                 Redirect::found("/inbox").into_response()
             } else {
-                let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
+                let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
                 Html(render_login_page(None, branding.as_ref())).into_response()
             }
         }
@@ -557,7 +654,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     let router = router.post("/login", move |req| {
         let s = Arc::clone(&s);
         async move {
-            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
             let payload: LoginPayload = match req.form() {
                 Ok(p) => p,
                 Err(_) => {
@@ -630,7 +727,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(f) => f,
                 Err(e) => return e.into_response(),
             };
-            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
             let page = match list_messages(
                 s.db.as_ref(),
                 &scope,
@@ -696,7 +793,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(f) => f,
                 Err(e) => return e.into_response(),
             };
-            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
             match get_message_detail_with_options(s.db.as_ref(), &scope, &msg_id, allow_images)
                 .await
             {
@@ -1009,7 +1106,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let folders = list_folders(s.db.as_ref(), &read_scope)
                 .await
                 .unwrap_or_default();
-            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
 
             let mut prefill = ComposePrefill {
                 mailbox_id: cq
@@ -1127,7 +1224,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     let folders = list_folders(s.db.as_ref(), &send_scope)
                         .await
                         .unwrap_or_default();
-                    let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
+                    let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
                     let prefill = ComposePrefill {
                         mailbox_id: form.mailbox_id,
                         to: form.to,
@@ -1995,7 +2092,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let folders = list_folders(s.db.as_ref(), &scope)
                 .await
                 .unwrap_or_default();
-            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
             let parsed = req.query::<Q>().unwrap_or_default();
             let q = parsed.q.unwrap_or_default();
             let (results, total) = if q.trim().is_empty() {
@@ -2048,7 +2145,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let folders = list_folders(s.db.as_ref(), &scope)
                 .await
                 .unwrap_or_default();
-            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
             let contacts = list_contacts(s.db.as_ref(), &user.id)
                 .await
                 .unwrap_or_default();
@@ -2115,7 +2212,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let folders = list_folders(s.db.as_ref(), &scope)
                 .await
                 .unwrap_or_default();
-            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
             let events = list_calendar_events(s.db.as_ref(), &user.id, None, None)
                 .await
                 .unwrap_or_default();
@@ -2152,7 +2249,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let folders = list_folders(s.db.as_ref(), &scope)
                 .await
                 .unwrap_or_default();
-            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
             let files = list_drive_files(s.db.as_ref(), &user.id)
                 .await
                 .unwrap_or_default();
@@ -2193,7 +2290,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let folders = list_folders(s.db.as_ref(), &scope)
                 .await
                 .unwrap_or_default();
-            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
             let ctx = ShellContext {
                 user: &user,
                 mailboxes: &mailboxes,
@@ -2227,7 +2324,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let folders = list_folders(s.db.as_ref(), &scope)
                 .await
                 .unwrap_or_default();
-            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
             let passkeys = list_passkeys(s.db.as_ref(), &user.id)
                 .await
                 .unwrap_or_default();
@@ -2251,7 +2348,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             if authenticate(&s, &req).await.is_ok() {
                 return Redirect::found("/inbox").into_response();
             }
-            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
             Html(render_login_page(None, branding.as_ref())).into_response()
         }
     })?;

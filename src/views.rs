@@ -132,6 +132,19 @@ fn render_modals() -> &'static str {
 "##
 }
 
+fn brand_logo_img(branding: Option<&DomainBranding>) -> String {
+    match branding
+        .and_then(|b| b.logo_url.as_deref())
+        .filter(|u| !u.trim().is_empty())
+    {
+        Some(url) => format!(
+            r#"<img class="brand-logo" src="{}" alt="">"#,
+            encode_text(url)
+        ),
+        None => String::new(),
+    }
+}
+
 fn render_shell_page(
     ctx: &ShellContext<'_>,
     page_title: &str,
@@ -140,6 +153,7 @@ fn render_shell_page(
 ) -> String {
     let brand = app_name(ctx.branding);
     let brand_css = branding_style(ctx.branding);
+    let brand_img = brand_logo_img(ctx.branding);
     let active_mb = ctx
         .active_mailbox_id
         .and_then(|id| ctx.mailboxes.iter().find(|m| m.id == id));
@@ -229,6 +243,7 @@ fn render_shell_page(
   {brand_css}
 </head>
 <body data-mailbox-id="{mb_id}" data-mailbox-address="{mb_label}">
+  <div id="nav-progress" class="nav-progress" aria-hidden="true"></div>
   <header class="mobile-bar">
     <button type="button" class="icon-btn" data-drawer-toggle aria-label="Menu">Menu</button>
     <button type="button" class="pill" data-open-palette>{mb_label}</button>
@@ -238,6 +253,7 @@ fn render_shell_page(
   <div class="{shell_cls}">
     <aside class="sidebar">
       <button type="button" class="account-trigger" data-open-palette title="Switch account or run command (Cmd+K)">
+        {brand_img}
         <div class="account-meta">
           <div class="account-title">{brand}</div>
           <div class="account-sub">{mb_label}</div>
@@ -1015,6 +1031,14 @@ pub fn render_admin_page(
         .map(|b| b.accent_color.as_str())
         .unwrap_or("#0F766E");
     let cur_logo = branding.and_then(|b| b.logo_url.as_deref()).unwrap_or("");
+    let logo_preview = if cur_logo.is_empty() {
+        encode_text(&initials(cur_name)).into_owned()
+    } else {
+        format!(
+            r#"<img src="{}" alt="Workspace logo">"#,
+            encode_text(cur_logo)
+        )
+    };
 
     let content = format!(
         r#"<main class="main" data-tabs>
@@ -1039,13 +1063,24 @@ pub fn render_admin_page(
 
   <section id="tab-branding" class="tab-panel">
     <div class="card card-pad">
+      <label>Workspace Logo (PNG, JPG, WebP, or GIF &middot; max 2 MB)</label>
+      <div class="logo-upload-row">
+        <div class="logo-preview" id="admin-logo-preview">{logo_preview}</div>
+        <div style="display:flex;flex-direction:column;gap:6px">
+          <input id="admin-logo-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" style="display:none">
+          <div style="display:flex;gap:8px;align-items:center">
+            <button type="button" id="admin-logo-btn" class="btn btn-secondary">Upload Logo</button>
+            <span id="admin-logo-status" class="muted"></span>
+          </div>
+        </div>
+      </div>
+
       <form id="admin-branding-form">
         <label for="b_name">App Name</label>
         <input id="b_name" name="app_name" type="text" required value="{cur_name}">
         <label for="b_color">Accent Color (applied live to workspace)</label>
         <input id="b_color" name="accent_color" type="color" value="{cur_accent}" style="height:42px;max-width:120px">
-        <label for="b_logo">Logo URL (optional)</label>
-        <input id="b_logo" name="logo_url" type="text" value="{cur_logo}" placeholder="https://...">
+        <input id="b_logo_hidden" name="logo_url" type="hidden" value="{cur_logo}">
         <button type="submit" class="btn btn-primary">Save Branding</button>
       </form>
     </div>

@@ -16,7 +16,7 @@ use mail_gol::repo::is_safe_inline_mime;
 use mail_gol::routes::{AppState, Clock, build_router};
 use mail_gol::sanitize::sanitize_email_html_report;
 use mail_gol::schema::MIGRATIONS;
-use mail_gol::seed::{DEMO_ALICE_EMAIL, DEMO_PASSWORD, seed_demo_data};
+use mail_gol::seed::{DEMO_ALICE_EMAIL, DEMO_PASSWORD, seed_demo_data, seed_workspace_demo_data};
 use serde_json::Value;
 
 struct FixedClock(i64);
@@ -35,6 +35,7 @@ async fn setup() -> TestApp {
     let store = Arc::new(MemoryObjectStore::new());
     let _ = run_migrations(db.as_ref(), MIGRATIONS).await;
     let _ = seed_demo_data(db.as_ref(), store.as_ref()).await;
+    let _ = seed_workspace_demo_data(db.as_ref(), store.as_ref()).await;
     let state = Arc::new(AppState {
         db,
         store,
@@ -170,4 +171,33 @@ async fn mailboxes_scoped_search_inline_attachments_and_redesigned_pages() {
         assert!(!html.contains("POST /api/drive"), "dev copy on {path}");
         assert!(!html.contains("(FTS5)"), "FTS5 jargon on {path}");
     }
+
+    // Seeded workspace demo data shows up in Drive, Calendar, and Contacts
+    let drive_html = body_text(&app.get("/drive", &headers).await);
+    assert!(drive_html.contains("release-notes.md"));
+    assert!(drive_html.contains("brand-swatch.png"));
+
+    let cal_html = body_text(&app.get("/calendar", &headers).await);
+    assert!(cal_html.contains("Q4 Architecture"));
+
+    let contacts_html = body_text(&app.get("/contacts", &headers).await);
+    assert!(contacts_html.contains("Dana Reyes"));
+
+    // Admin direct logo upload & serve
+    let png_bytes = bytes::Bytes::from_static(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+    let up = app
+        .request(
+            http::Method::POST,
+            "/api/admin/domains/dom_demo/logo",
+            &[
+                ("cookie", alice_cookie.as_str()),
+                ("origin", "http://localhost"),
+                ("content-type", "image/png"),
+            ],
+            png_bytes,
+        )
+        .await;
+    assert_eq!(up.status(), StatusCode::OK);
+    let logo_get = app.get("/api/domains/dom_demo/logo", &[]).await;
+    assert_eq!(logo_get.status(), StatusCode::OK);
 }
