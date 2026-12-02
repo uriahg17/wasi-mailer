@@ -3,6 +3,8 @@
 pub mod access;
 pub mod admin;
 pub mod inbound;
+pub mod jmap;
+pub mod mfa;
 pub mod outbound;
 pub mod pim;
 pub mod providers;

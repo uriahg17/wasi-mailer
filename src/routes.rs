@@ -24,6 +24,11 @@ use crate::admin::{
     create_user_with_mailbox, delete_forwarding_rule, get_domain_branding, grant_mailbox_access,
     list_forwarding_rules, list_users, revoke_mailbox_access, upsert_domain_branding,
 };
+use crate::jmap::{JmapRequest, build_jmap_session, execute_jmap};
+use crate::mfa::{
+    RegisterPasskeyInput, enroll_totp, issue_passkey_challenge, list_passkeys, register_passkey,
+    verify_and_enable_totp, verify_mfa_or_recovery,
+};
 use crate::outbound::{
     DraftInput, SendInput, delete_draft, save_draft, send_message, update_draft,
 };
@@ -1253,6 +1258,197 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     content_disposition: Some("attachment; filename=\"calendar.ics\"".to_owned()),
                 }
                 .into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // GET /.well-known/jmap
+    let s = Arc::clone(&state);
+    let router = router.get("/.well-known/jmap", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
+                    .await
+                {
+                    Ok(sc) => sc,
+                    Err(e) => return e.into_response(),
+                };
+            Json(build_jmap_session(&user, &scope)).into_response()
+        }
+    })?;
+
+    // POST /api/jmap
+    let s = Arc::clone(&state);
+    let router = router.post("/api/jmap", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let jmap_req: JmapRequest = match req.json() {
+                Ok(p) => p,
+                Err(e) => return e.into_response(),
+            };
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
+                    .await
+                {
+                    Ok(sc) => sc,
+                    Err(e) => return e.into_response(),
+                };
+            match execute_jmap(s.db.as_ref(), &scope, &jmap_req).await {
+                Ok(res) => Json(res).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // POST /api/mfa/totp/enroll
+    let s = Arc::clone(&state);
+    let router = router.post("/api/mfa/totp/enroll", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            match enroll_totp(s.db.as_ref(), &user.id, &user.email, s.clock.now_unix()).await {
+                Ok(enr) => Json(enr).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // POST /api/mfa/totp/verify
+    let s = Arc::clone(&state);
+    let router = router.post("/api/mfa/totp/verify", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct CodeBody {
+                code: String,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let body: CodeBody = match req.json() {
+                Ok(p) => p,
+                Err(e) => return e.into_response(),
+            };
+            match verify_and_enable_totp(s.db.as_ref(), &user.id, &body.code, s.clock.now_unix())
+                .await
+            {
+                Ok(true) => Json(serde_json::json!({ "enabled": true })).into_response(),
+                Ok(false) => GolError::Unauthorized("invalid totp code".to_owned()).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // POST /api/mfa/verify
+    let s = Arc::clone(&state);
+    let router = router.post("/api/mfa/verify", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct CodeBody {
+                code: String,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let body: CodeBody = match req.json() {
+                Ok(p) => p,
+                Err(e) => return e.into_response(),
+            };
+            match verify_mfa_or_recovery(s.db.as_ref(), &user.id, &body.code, s.clock.now_unix())
+                .await
+            {
+                Ok(true) => Json(serde_json::json!({ "verified": true })).into_response(),
+                Ok(false) => GolError::Unauthorized("invalid mfa code".to_owned()).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // POST /api/passkeys/challenge
+    let s = Arc::clone(&state);
+    let router = router.post("/api/passkeys/challenge", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct ChallengeBody {
+                #[serde(default = "default_register_purpose")]
+                purpose: String,
+            }
+            fn default_register_purpose() -> String {
+                "register".to_owned()
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let body: ChallengeBody = req.json().unwrap_or(ChallengeBody {
+                purpose: "register".to_owned(),
+            });
+            match issue_passkey_challenge(
+                s.db.as_ref(),
+                &user.id,
+                &body.purpose,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(ch) => Json(ch).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // POST /api/passkeys/register
+    let s = Arc::clone(&state);
+    let router = router.post("/api/passkeys/register", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let input: RegisterPasskeyInput = match req.json() {
+                Ok(p) => p,
+                Err(e) => return e.into_response(),
+            };
+            match register_passkey(s.db.as_ref(), &user.id, &input, s.clock.now_unix()).await {
+                Ok(cred) => {
+                    let mut resp = Json(cred).into_response();
+                    *resp.status_mut() = StatusCode::CREATED;
+                    resp
+                }
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // GET /api/passkeys
+    let s = Arc::clone(&state);
+    let router = router.get("/api/passkeys", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            match list_passkeys(s.db.as_ref(), &user.id).await {
+                Ok(creds) => Json(serde_json::json!({ "credentials": creds })).into_response(),
                 Err(e) => e.into_response(),
             }
         }
