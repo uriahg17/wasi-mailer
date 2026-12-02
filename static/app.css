@@ -2177,7 +2177,9 @@ body.ai-expanded .ai-foot-inner {
     border-radius: 0;
   }
 
-  .topbar-search { max-width: none; }
+  .topbar { gap: 8px; padding: 0 10px; }
+  .topbar-search { max-width: none; min-width: 0; padding: 0 10px; }
   .topbar-search-text { font-size: 12.5px; }
-  .brand-link span { display: none; }
+  .topbar-search .kbd { display: none; }
+  .brand-link { display: none; }
 }
