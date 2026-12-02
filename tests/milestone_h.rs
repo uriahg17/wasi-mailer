@@ -67,7 +67,7 @@ async fn login(app: &TestApp, email: &str) -> String {
 
 #[test]
 fn all_migrations_ship_sqlite_postgres_and_mysql_dialects() {
-    assert_eq!(MIGRATIONS.len(), 12);
+    assert_eq!(MIGRATIONS.len(), 14);
     for m in MIGRATIONS {
         assert!(
             !m.sqlite_sql.trim().is_empty(),

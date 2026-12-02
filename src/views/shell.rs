@@ -400,6 +400,7 @@ pub(super) fn render_shell_page(
     let user_init = encode_text(&initials(&ctx.user.display_name)).into_owned();
     let user_name = encode_text(&ctx.user.display_name).into_owned();
     let user_email = encode_text(&ctx.user.email).into_owned();
+    let user_id = encode_text(&ctx.user.id).into_owned();
     let ver = asset_version();
     let ai_sidebar = render_ai_sidebar();
 
@@ -412,7 +413,7 @@ pub(super) fn render_shell_page(
   <title>{title} — {brand}</title>
   <link rel="stylesheet" href="/static/app.css?v={ver}">
 </head>
-<body data-mailbox-id="{mb_id}" data-mailbox-address="{mb_label}" data-shortcuts="{shortcuts}">
+<body data-user-id="{user_id}" data-user-email="{user_email}" data-user-name="{user_name}" data-mailbox-id="{mb_id}" data-mailbox-address="{mb_label}" data-shortcuts="{shortcuts}">
   <div id="nav-progress" class="nav-progress" aria-hidden="true"></div>
   <div class="app-frame">
     <header class="topbar">
@@ -427,7 +428,7 @@ pub(super) fn render_shell_page(
       </button>
       <div class="topbar-right">
         <button type="button" class="ico-btn accent-pill" id="ai-toggle-btn" title="AI Assistant" aria-label="Toggle AI Assistant">{ICO_SPARKLE}</button>
-        <button type="button" class="user-avatar-btn" id="user-menu-btn" title="{user_name}" aria-label="Account menu">{user_init}</button>
+        <button type="button" class="user-avatar-btn" id="user-menu-btn" title="{user_name}" aria-label="Account menu"><img class="user-avatar-image" src="/api/profile/avatar/{user_id}" alt="" hidden><span>{user_init}</span></button>
         <div class="popover-menu" id="user-menu-popover" role="menu">
           <div class="popover-header">
             <div class="popover-name">{user_name}</div>

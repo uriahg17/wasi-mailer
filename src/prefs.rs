@@ -32,9 +32,15 @@ pub struct UserPreferences {
     /// Whether open tracking is enabled by default.
     #[serde(default)]
     pub track_opens_default: bool,
+    /// Whether desktop notifications are enabled.
+    #[serde(default)]
+    pub notifications_enabled: bool,
     /// Undo-send delay in seconds.
     #[serde(default = "default_undo_send_seconds")]
     pub undo_send_seconds: u32,
+    /// Automatic trash retention in days; zero means never.
+    #[serde(default = "default_trash_retention_days")]
+    pub trash_retention_days: u32,
     /// Optional IANA time-zone name.
     #[serde(default)]
     pub time_zone: Option<String>,
@@ -51,7 +57,9 @@ impl Default for UserPreferences {
             latest_first: default_latest_first(),
             remote_content: default_remote_content(),
             track_opens_default: false,
+            notifications_enabled: false,
             undo_send_seconds: default_undo_send_seconds(),
+            trash_retention_days: default_trash_retention_days(),
             time_zone: None,
         }
     }
@@ -83,6 +91,10 @@ fn default_remote_content() -> String {
 
 fn default_undo_send_seconds() -> u32 {
     10
+}
+
+fn default_trash_retention_days() -> u32 {
+    30
 }
 
 /// Loads preferences for `user_id`, returning defaults when no row exists.

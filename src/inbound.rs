@@ -6,11 +6,13 @@ use bytes::Bytes;
 use gol::auth::password::{generate_opaque_token, hash_token_sha256};
 use gol::db::{Database, SqlValue};
 use gol::error::{GolError, Result};
+use gol::mail::{MailTransport, OutboundEmail};
 use gol::queue::{QueueConsumer, QueueMessage, QueueOutcome, QueueProducer};
 use gol::storage::ObjectStore;
 use mail_parser::{HeaderValue, MessageParser, MimeHeaders};
 use serde::{Deserialize, Serialize};
 
+use crate::outbound::{SendInput, build_outbound_mime};
 use crate::threading::resolve_thread_id;
 
 /// Maximum accepted raw inbound email size (25 MiB).
@@ -233,6 +235,16 @@ pub async fn process_inbound_job(
     db: &dyn Database,
     store: &dyn ObjectStore,
     job: &InboundJob,
+) -> Result<QueueOutcome> {
+    process_inbound_job_with_transport(db, store, job, None).await
+}
+
+/// Processes an inbound job and dispatches an eligible mailbox auto-reply when a transport is supplied.
+pub async fn process_inbound_job_with_transport(
+    db: &dyn Database,
+    store: &dyn ObjectStore,
+    job: &InboundJob,
+    mail_transport: Option<&dyn MailTransport>,
 ) -> Result<QueueOutcome> {
     // 1. Idempotency check
     if let Some(existing) = db
@@ -469,8 +481,226 @@ pub async fn process_inbound_job(
         .await?;
     }
 
+    if let Some(transport) = mail_transport
+        && let Err(error) = send_auto_reply(
+            db,
+            transport,
+            &mailbox_id,
+            &sender_address,
+            &decision.folder_slug,
+            raw_bytes,
+            job.received_at,
+        )
+        .await
+    {
+        tracing::warn!(mailbox_id, error = %error, "inbound auto-reply failed");
+    }
     record_event(db, job, "processed", None).await?;
+    let notification_payload = serde_json::json!({
+        "id": msg_id,
+        "mailbox_id": mailbox_id,
+        "thread_id": thread_id,
+        "subject": subject,
+        "sender": sender_name,
+    });
+    let notification_payload = serde_json::to_string(&notification_payload)
+        .map_err(|error| GolError::Internal(format!("serialize realtime event failed: {error}")))?;
+    let notification_id = job.idempotency_key.as_str();
+    let insert_event = match db.dialect() {
+        gol::db::SqlDialect::Mysql => {
+            "INSERT IGNORE INTO realtime_events (id, mailbox_id, event_type, payload_json, timestamp) VALUES (?, ?, 'message.received', ?, ?)"
+        }
+        gol::db::SqlDialect::Sqlite | gol::db::SqlDialect::Postgres => {
+            "INSERT INTO realtime_events (id, mailbox_id, event_type, payload_json, timestamp)
+             VALUES (?, ?, 'message.received', ?, ?) ON CONFLICT(id) DO NOTHING"
+        }
+    };
+    if let Err(error) = db
+        .execute(
+            insert_event,
+            &[
+                SqlValue::from(notification_id),
+                SqlValue::from(mailbox_id.as_str()),
+                SqlValue::from(notification_payload.as_str()),
+                SqlValue::from(job.received_at),
+            ],
+        )
+        .await
+    {
+        tracing::warn!(mailbox_id, error = %error, "could not persist inbound notification");
+    }
     Ok(QueueOutcome::Ack)
+}
+
+async fn send_auto_reply(
+    db: &dyn Database,
+    transport: &dyn MailTransport,
+    mailbox_id: &str,
+    sender_address: &str,
+    folder_slug: &str,
+    raw_message: &[u8],
+    now: i64,
+) -> Result<()> {
+    let auto_submitted = raw_header_value(raw_message, "Auto-Submitted")
+        .is_some_and(|value| !value.trim().eq_ignore_ascii_case("no"));
+    let precedence = raw_header_value(raw_message, "Precedence").unwrap_or_default();
+    let sender_local = sender_address
+        .split_once('@')
+        .map(|(local, _)| local.to_ascii_lowercase())
+        .unwrap_or_default();
+    let automated_sender = ["noreply", "no-reply", "mailer-daemon", "postmaster"]
+        .iter()
+        .any(|marker| sender_local.contains(marker));
+    let list_message = raw_header_value(raw_message, "List-Id").is_some()
+        || raw_header_value(raw_message, "List-Unsubscribe").is_some()
+        || raw_header_value(raw_message, "X-Auto-Response-Suppress").is_some()
+        || ["bulk", "list", "junk"]
+            .iter()
+            .any(|kind| precedence.to_ascii_lowercase().contains(kind));
+    if folder_slug == "spam"
+        || auto_submitted
+        || list_message
+        || automated_sender
+        || sender_address.trim().is_empty()
+        || !gol::validation::is_valid_email(sender_address)
+    {
+        return Ok(());
+    }
+    let Some(config) = db
+        .query_one(
+            "SELECT enabled, subject, body_text, starts_at, ends_at, once_per_days
+             FROM auto_replies WHERE mailbox_id = ?",
+            &[SqlValue::from(mailbox_id)],
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+    if !config.bool("enabled")?
+        || config
+            .opt_i64("starts_at")?
+            .is_some_and(|starts| now < starts)
+        || config.opt_i64("ends_at")?.is_some_and(|ends| now > ends)
+    {
+        return Ok(());
+    }
+    let Some(mailbox) = db
+        .query_one(
+            "SELECT address, display_name FROM mailboxes WHERE id = ?",
+            &[SqlValue::from(mailbox_id)],
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+    let mailbox_address = mailbox.text("address")?;
+    if mailbox_address.eq_ignore_ascii_case(sender_address) {
+        return Ok(());
+    }
+    let once_per_days = config.i64("once_per_days")?.clamp(1, 30);
+    let cutoff = now.saturating_sub(once_per_days.saturating_mul(86_400));
+    let sender = sender_address.trim().to_ascii_lowercase();
+    let sender_hash = hash_token_sha256(&sender);
+    let id = generate_opaque_token("ard")?;
+    let insert_sql = match db.dialect() {
+        gol::db::SqlDialect::Mysql => {
+            "INSERT INTO auto_reply_deliveries
+             (id, mailbox_id, recipient_hash, window_start, sent_at, sender_address, last_sent_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON DUPLICATE KEY UPDATE
+               id = IF(last_sent_at <= ?, VALUES(id), id),
+               recipient_hash = IF(last_sent_at <= ?, VALUES(recipient_hash), recipient_hash),
+               window_start = IF(last_sent_at <= ?, VALUES(window_start), window_start),
+               sent_at = IF(last_sent_at <= ?, VALUES(sent_at), sent_at),
+               last_sent_at = IF(last_sent_at <= ?, VALUES(last_sent_at), last_sent_at)"
+        }
+        gol::db::SqlDialect::Sqlite | gol::db::SqlDialect::Postgres => {
+            "INSERT INTO auto_reply_deliveries
+             (id, mailbox_id, recipient_hash, window_start, sent_at, sender_address, last_sent_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(mailbox_id, sender_address) DO UPDATE SET
+               id = excluded.id, recipient_hash = excluded.recipient_hash,
+               window_start = excluded.window_start, sent_at = excluded.sent_at,
+               last_sent_at = excluded.last_sent_at
+             WHERE auto_reply_deliveries.last_sent_at <= ?"
+        }
+    };
+    let mut params = vec![
+        SqlValue::from(id.as_str()),
+        SqlValue::from(mailbox_id),
+        SqlValue::from(sender_hash.as_str()),
+        SqlValue::from(now),
+        SqlValue::from(now),
+        SqlValue::from(sender.as_str()),
+        SqlValue::from(now),
+    ];
+    let threshold_params = if db.dialect() == gol::db::SqlDialect::Mysql {
+        5
+    } else {
+        1
+    };
+    params.extend(std::iter::repeat_n(
+        SqlValue::from(cutoff),
+        threshold_params,
+    ));
+    if db.execute(insert_sql, &params).await? == 0 {
+        return Ok(());
+    }
+
+    let message_id = generate_opaque_token("auto")?;
+    let identity_domain = mailbox_address
+        .split_once('@')
+        .map_or("localhost", |(_, domain)| domain);
+    let input = SendInput {
+        mailbox_id: mailbox_id.to_owned(),
+        to: vec![sender.clone()],
+        cc: Vec::new(),
+        bcc: Vec::new(),
+        subject: {
+            let configured = config.text("subject")?;
+            if configured.trim().is_empty() {
+                "Automatic reply".to_owned()
+            } else {
+                configured
+            }
+        },
+        body_text: config.text("body_text")?,
+        body_html: None,
+        in_reply_to: None,
+        references: None,
+        draft_id: None,
+    };
+    let mime = build_outbound_mime(
+        &mailbox.text("display_name")?,
+        &mailbox_address,
+        &input,
+        &format!("<{message_id}@{identity_domain}>"),
+        None,
+    )?;
+    let mut raw_mime = Vec::with_capacity(mime.len() + 64);
+    raw_mime
+        .extend_from_slice(b"Auto-Submitted: auto-replied\r\nX-Auto-Response-Suppress: All\r\n");
+    raw_mime.extend_from_slice(mime.as_ref());
+    let email = OutboundEmail {
+        envelope_from: mailbox_address,
+        envelope_to: vec![sender],
+        message_id: message_id.clone(),
+        raw_mime: Bytes::from(raw_mime),
+    };
+    if let Err(error) = transport.send(email).await {
+        let _ = db
+            .execute(
+                "DELETE FROM auto_reply_deliveries WHERE mailbox_id = ? AND sender_address = ? AND last_sent_at = ?",
+                &[
+                    SqlValue::from(mailbox_id),
+                    SqlValue::from(sender_address.trim().to_ascii_lowercase()),
+                    SqlValue::from(now),
+                ],
+            )
+            .await;
+        return Err(error);
+    }
+    Ok(())
 }
 
 async fn record_event(
@@ -502,13 +732,32 @@ async fn record_event(
 pub struct InboundConsumer {
     db: Arc<dyn Database>,
     store: Arc<dyn ObjectStore>,
+    mail_transport: Option<Arc<dyn MailTransport>>,
 }
 
 impl InboundConsumer {
     /// Creates a new [`InboundConsumer`].
     #[must_use]
     pub fn new(db: Arc<dyn Database>, store: Arc<dyn ObjectStore>) -> Self {
-        Self { db, store }
+        Self {
+            db,
+            store,
+            mail_transport: None,
+        }
+    }
+
+    /// Creates a consumer that dispatches eligible automatic replies through `mail_transport`.
+    #[must_use]
+    pub fn with_transport(
+        db: Arc<dyn Database>,
+        store: Arc<dyn ObjectStore>,
+        mail_transport: Arc<dyn MailTransport>,
+    ) -> Self {
+        Self {
+            db,
+            store,
+            mail_transport: Some(mail_transport),
+        }
     }
 }
 
@@ -524,6 +773,12 @@ impl QueueConsumer for InboundConsumer {
                 });
             }
         };
-        process_inbound_job(self.db.as_ref(), self.store.as_ref(), &job).await
+        process_inbound_job_with_transport(
+            self.db.as_ref(),
+            self.store.as_ref(),
+            &job,
+            self.mail_transport.as_deref(),
+        )
+        .await
     }
 }

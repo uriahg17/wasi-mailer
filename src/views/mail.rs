@@ -48,6 +48,14 @@ fn render_message_rows(
         } else {
             String::new()
         };
+        let thread_count = if m.thread_count > 1 {
+            format!(
+                r#"<span class="thread-count" title="{} messages">{}</span>"#,
+                m.thread_count, m.thread_count
+            )
+        } else {
+            String::new()
+        };
         let star_cls = if m.is_starred {
             "star-btn starred"
         } else {
@@ -71,7 +79,7 @@ fn render_message_rows(
   <button type="button" class="{star_cls}" data-star-btn="{id}" data-starred="{is_starred}" title="Star" aria-label="Star message">{star_ico}</button>
   <a class="msg-link" href="/messages/{id}" data-live-msg="{id}" data-msg-subject="{subject}">
     <span class="msg-sender-line"><span class="msg-sender">{sender}</span>{acct_pill}{att_ico}</span>
-    <span class="msg-subject">{subject}</span>
+    <span class="msg-subject">{subject}{thread_count}</span>
     <span class="msg-snippet">{snippet}</span>
   </a>
   <span class="msg-right">
@@ -91,6 +99,7 @@ fn render_message_rows(
             has_att = if m.attachment_count > 0 { "1" } else { "0" },
             sender = encode_text(sender),
             subject = encode_text(&m.subject),
+            thread_count = thread_count,
             snippet = encode_text(&m.snippet),
             ts = m.received_at,
         ));

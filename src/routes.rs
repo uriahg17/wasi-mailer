@@ -3,6 +3,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use gol::auth::{
     DEFAULT_SESSION_COOKIE, DEFAULT_SESSION_TTL_SECS, DbSessionStore, SessionStore,
     build_session_cookie, clear_session_cookie, extract_session_token, password,
@@ -30,11 +32,12 @@ use crate::backup::{BackupDocument, export_backup, import_mbox, restore_backup};
 use crate::drive::{delete_drive_file, download_drive_file, list_drive_files, upload_drive_file};
 use crate::jmap::{JmapRequest, build_jmap_session, execute_jmap};
 use crate::mfa::{
-    RegisterPasskeyInput, enroll_totp, issue_passkey_challenge, list_passkeys, register_passkey,
-    verify_and_enable_totp, verify_mfa_or_recovery,
+    RegisterPasskeyInput, enroll_totp, issue_passkey_challenge, list_passkeys,
+    regenerate_recovery_codes, register_passkey, verify_and_enable_totp, verify_mfa_or_recovery,
 };
 use crate::outbound::{
-    DraftInput, SendInput, delete_draft, save_draft, send_message, update_draft,
+    DraftInput, SendInput, delete_draft, save_draft, send_message, send_message_from_alias,
+    update_draft,
 };
 use crate::pim::{
     CalendarEventInput, ContactInput, create_calendar_event, create_contact, delete_calendar_event,
@@ -43,13 +46,14 @@ use crate::pim::{
 };
 use crate::prefs::{get_prefs, put_prefs};
 use crate::repo::{
-    MailView, User, find_user_by_id, find_user_for_login, get_attachment, get_message_detail,
-    get_message_detail_with_options, is_safe_inline_mime, list_accessible_mailboxes, list_folders,
-    list_messages, message_counts, move_message_to_folder, set_message_read, set_message_starred,
+    MailView, MessageSummary, User, find_user_by_id, find_user_for_login, get_attachment,
+    get_message_detail, get_message_detail_with_options, is_safe_inline_mime,
+    list_accessible_mailboxes, list_folders, list_messages, message_counts, move_message_to_folder,
+    set_message_read, set_message_starred,
 };
 use crate::search::search_messages_scoped;
 use crate::views::{
-    ComposePrefill, ShellContext, render_admin_section_page, render_calendar_page,
+    ComposeAlias, ComposePrefill, ShellContext, render_admin_section_page, render_calendar_page,
     render_compose_page, render_contacts_page, render_drive_page, render_inbox_page,
     render_login_page, render_message_page, render_search_page, render_settings_page,
 };
@@ -182,7 +186,60 @@ fn validation_error(field: &str, message: &str) -> GolError {
     GolError::Validation(errors)
 }
 
+fn settings_validation_response(field: &str, message: &str) -> Response {
+    let mut response =
+        Json(serde_json::json!({ "error": message, "field": field })).into_response();
+    *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
+    response
+}
+
+fn qr_svg(data: &str) -> Result<String> {
+    let qr = qrcodegen::QrCode::encode_text(data, qrcodegen::QrCodeEcc::Medium)
+        .map_err(|error| GolError::BadRequest(format!("could not encode QR data: {error:?}")))?;
+    let size = qr.size();
+    let mut svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" role="img" aria-label="QR code"><rect width="100%" height="100%" fill="white"/><path fill="black" d=""#
+    );
+    for y in 0..size {
+        for x in 0..size {
+            if qr.get_module(x, y) {
+                svg.push_str(&format!("M{x},{y}h1v1h-1z"));
+            }
+        }
+    }
+    svg.push_str(r#""/></svg>"#);
+    Ok(svg)
+}
+
 async fn authenticate(state: &AppState, req: &Request) -> Result<User> {
+    if let Some(token) = req.bearer_token() {
+        if req.path().starts_with("/api/") || req.path() == "/.well-known/jmap" {
+            return authenticate_api_key(state, req, token, None, None).await;
+        }
+        return Err(GolError::Unauthorized(
+            "bearer credentials are only accepted for API routes".to_owned(),
+        ));
+    }
+    if (req.path().starts_with("/api/jmap") || req.path() == "/.well-known/jmap")
+        && let Some(header_value) = req.header_str(&header::AUTHORIZATION)
+        && let Some(encoded) = header_value.strip_prefix("Basic ")
+    {
+        let decoded = STANDARD
+            .decode(encoded)
+            .map_err(|_| GolError::Unauthorized("invalid basic credentials".to_owned()))?;
+        let decoded = String::from_utf8(decoded)
+            .map_err(|_| GolError::Unauthorized("invalid basic credentials".to_owned()))?;
+        let (email, token) = decoded
+            .split_once(':')
+            .ok_or_else(|| GolError::Unauthorized("invalid basic credentials".to_owned()))?;
+        let user = authenticate_api_key(state, req, token, Some("device"), Some(email)).await?;
+        if !user.email.eq_ignore_ascii_case(email) {
+            return Err(GolError::Unauthorized(
+                "invalid basic credentials".to_owned(),
+            ));
+        }
+        return Ok(user);
+    }
     let Some(token) = extract_session_token(req, DEFAULT_SESSION_COOKIE) else {
         return Err(GolError::Unauthorized("missing session".to_owned()));
     };
@@ -217,6 +274,124 @@ async fn authenticate(state: &AppState, req: &Request) -> Result<User> {
         )
         .await?;
     Ok(user)
+}
+
+async fn authenticate_api_key(
+    state: &AppState,
+    req: &Request,
+    token: &str,
+    required_kind: Option<&str>,
+    expected_email: Option<&str>,
+) -> Result<User> {
+    let token_hash = password::hash_token_sha256(token);
+    let Some(row) = state
+        .db
+        .query_one(
+            "SELECT k.id, k.user_id, k.kind, k.scopes, k.mailbox_ids, u.email, u.disabled
+             FROM api_keys k JOIN users u ON u.id = k.user_id
+             WHERE k.key_hash = ? AND k.revoked_at IS NULL
+               AND (k.expires_at IS NULL OR k.expires_at > ?)",
+            &[
+                gol::db::SqlValue::from(token_hash.as_str()),
+                gol::db::SqlValue::from(state.clock.now_unix()),
+            ],
+        )
+        .await?
+    else {
+        return Err(GolError::Unauthorized("invalid API key".to_owned()));
+    };
+    if let Some(email) = expected_email
+        && !row.text("email")?.eq_ignore_ascii_case(email)
+    {
+        return Err(GolError::Unauthorized("invalid API key".to_owned()));
+    }
+    if let Some(kind) = required_kind
+        && row.text("kind")? != kind
+    {
+        return Err(GolError::Unauthorized("invalid API key".to_owned()));
+    }
+    if row.bool("disabled")? {
+        return Err(GolError::Unauthorized("invalid API key".to_owned()));
+    }
+    let scope = required_api_scope(req)
+        .ok_or_else(|| GolError::Forbidden("API key cannot access this route".to_owned()))?;
+    let scopes = row.text("scopes")?;
+    if !scopes.split(',').any(|granted| granted == scope) {
+        return Err(GolError::Forbidden("API key scope denied".to_owned()));
+    }
+    if let Some(mailbox_ids) = row.opt_text("mailbox_ids")?
+        && !mailbox_ids.is_empty()
+    {
+        let allowed: BTreeSet<&str> = mailbox_ids.split(',').collect();
+        if let Some(query) = req.uri().query()
+            && let Some(mailbox_id) = query
+                .split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .find_map(|(key, value)| (key == "mailbox_id").then_some(value))
+            && !allowed.contains(mailbox_id)
+        {
+            return Err(GolError::Forbidden(
+                "API key mailbox restriction denied".to_owned(),
+            ));
+        }
+        if let Ok(body) = req.json::<serde_json::Value>()
+            && let Some(mailbox_id) = body.get("mailbox_id").and_then(serde_json::Value::as_str)
+            && !allowed.contains(mailbox_id)
+        {
+            return Err(GolError::Forbidden(
+                "API key mailbox restriction denied".to_owned(),
+            ));
+        }
+    }
+    let now = state.clock.now_unix();
+    state
+        .db
+        .execute(
+            "UPDATE api_keys SET last_used_at = ?
+             WHERE id = ? AND (last_used_at IS NULL OR last_used_at <= ?)",
+            &[
+                gol::db::SqlValue::from(now),
+                gol::db::SqlValue::from(row.text("id")?),
+                gol::db::SqlValue::from(now.saturating_sub(60)),
+            ],
+        )
+        .await?;
+    find_user_by_id(state.db.as_ref(), &row.text("user_id")?)
+        .await?
+        .ok_or_else(|| GolError::Unauthorized("API key account not found".to_owned()))
+}
+
+fn required_api_scope(req: &Request) -> Option<&'static str> {
+    let path = req.path();
+    if path == "/api/jmap" || path == "/.well-known/jmap" {
+        Some("jmap")
+    } else if path.starts_with("/api/messages")
+        || path.starts_with("/api/folders")
+        || path.starts_with("/api/search")
+        || path.starts_with("/api/attachments")
+    {
+        if req.method() == http::Method::GET {
+            Some("messages:read")
+        } else {
+            Some("messages:write")
+        }
+    } else if path.starts_with("/api/send") || path.starts_with("/api/drafts") {
+        Some("send")
+    } else if path.starts_with("/api/contacts") {
+        Some("contacts")
+    } else if path.starts_with("/api/calendar") {
+        Some("calendar")
+    } else if path.starts_with("/api/drive") {
+        Some("drive")
+    } else {
+        None
+    }
+}
+
+fn collapse_conversation_messages(messages: &mut Vec<MessageSummary>) {
+    let mut threads = BTreeSet::new();
+    messages
+        .retain(|message| threads.insert((message.mailbox_id.clone(), message.thread_id.clone())));
 }
 
 fn request_ip(req: &Request) -> Option<&str> {
@@ -450,6 +625,44 @@ fn mail_view_key(view: &MailView) -> &str {
     }
 }
 
+async fn list_compose_aliases(
+    db: &dyn gol::db::Database,
+    sendable_mailboxes: &[crate::repo::MailboxSummary],
+) -> Result<Vec<ComposeAlias>> {
+    let mailbox_ids: Vec<&str> = sendable_mailboxes
+        .iter()
+        .map(|mailbox| mailbox.id.as_str())
+        .collect();
+    if mailbox_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let placeholders = std::iter::repeat_n("?", mailbox_ids.len())
+        .collect::<Vec<_>>()
+        .join(", ");
+    let params: Vec<gol::db::SqlValue> = mailbox_ids
+        .iter()
+        .map(|id| gol::db::SqlValue::from(*id))
+        .collect();
+    db.query(
+        &format!(
+            "SELECT id, mailbox_id, address, display_name
+             FROM mailbox_aliases WHERE mailbox_id IN ({placeholders}) ORDER BY address"
+        ),
+        &params,
+    )
+    .await?
+    .into_iter()
+    .map(|row| {
+        Ok(ComposeAlias {
+            id: row.text("id")?,
+            mailbox_id: row.text("mailbox_id")?,
+            address: row.text("address")?,
+            display_name: row.text("display_name")?,
+        })
+    })
+    .collect()
+}
+
 async fn render_mail_view(
     state: &AppState,
     req: &Request,
@@ -478,7 +691,7 @@ async fn render_mail_view(
     let branding = get_domain_branding(state.db.as_ref(), "dom_demo")
         .await
         .ok();
-    let page = match list_messages(
+    let mut page = match list_messages(
         state.db.as_ref(),
         &scope,
         &view,
@@ -494,6 +707,15 @@ async fn render_mail_view(
         Ok(page) => page,
         Err(error) => return error.into_response(),
     };
+    let preferences = get_prefs(state.db.as_ref(), &user.id)
+        .await
+        .unwrap_or_default();
+    if preferences.conversation_view {
+        collapse_conversation_messages(&mut page.items);
+    }
+    if !preferences.latest_first {
+        page.items.reverse();
+    }
     let context = ShellContext {
         user: &user,
         mailboxes: &mailboxes,
@@ -501,10 +723,7 @@ async fn render_mail_view(
         active_mailbox_id: query.mailbox_id.as_deref(),
         active_nav: view_key,
         branding: branding.as_ref(),
-        shortcuts_enabled: get_prefs(state.db.as_ref(), &user.id)
-            .await
-            .map(|preferences| preferences.shortcuts_enabled)
-            .unwrap_or(true),
+        shortcuts_enabled: preferences.shortcuts_enabled,
     };
     Html(render_inbox_page(
         &context,
@@ -627,6 +846,216 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
+    // GET/PUT /api/settings/profile
+    let s = Arc::clone(&state);
+    let router =
+        router.get("/api/settings/profile", move |req| {
+            let s = Arc::clone(&s);
+            async move {
+                let user = match authenticate(&s, &req).await {
+                    Ok(user) => user,
+                    Err(error) => return error.into_response(),
+                };
+                match s.db.query_one(
+                "SELECT display_name, email, reset_email, avatar_key FROM users WHERE id = ?",
+                &[gol::db::SqlValue::from(user.id.as_str())],
+            ).await {
+                Ok(Some(row)) => Json(serde_json::json!({
+                    "display_name": row.opt_text("display_name").ok().flatten(),
+                    "email": row.opt_text("email").ok().flatten(),
+                    "reset_email": row.opt_text("reset_email").ok().flatten(),
+                    "avatar_key": row.opt_text("avatar_key").ok().flatten()
+                })).into_response(),
+                Ok(None) => GolError::NotFound("profile not found".to_owned()).into_response(),
+                Err(error) => error.into_response(),
+            }
+            }
+        })?;
+    let s = Arc::clone(&state);
+    let router = router.put("/api/settings/profile", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct ProfileInput {
+                display_name: String,
+                #[serde(default)]
+                reset_email: Option<String>,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let input: ProfileInput = match req.json() {
+                Ok(input) => input,
+                Err(_) => return settings_validation_response("profile", "invalid JSON payload"),
+            };
+            let display_name = input.display_name.trim();
+            if !(2..=80).contains(&display_name.chars().count()) {
+                return settings_validation_response("display_name", "must be between 2 and 80 characters");
+            }
+            let reset_email = input.reset_email.map(|email| email.trim().to_ascii_lowercase()).filter(|email| !email.is_empty());
+            if reset_email.as_deref().is_some_and(|email| !gol::validation::is_valid_email(email)) {
+                return settings_validation_response("reset_email", "must be a valid email address");
+            }
+            match s.db.execute(
+                "UPDATE users SET display_name = ?, reset_email = ? WHERE id = ?",
+                &[
+                    gol::db::SqlValue::from(display_name),
+                    gol::db::SqlValue::from(reset_email.clone()),
+                    gol::db::SqlValue::from(user.id.as_str()),
+                ],
+            ).await {
+                Ok(_) => {
+                    audit_request(&s, &req, Some(&user.id), "settings.profile.update", Some(("user", &user.id)), serde_json::json!({})).await;
+                    Json(serde_json::json!({ "display_name": display_name, "reset_email": reset_email })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    // POST/DELETE /api/profile/avatar and GET /api/profile/avatar/:user_id
+    let s = Arc::clone(&state);
+    let router = router.post("/api/profile/avatar", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            if req.body().is_empty() || req.body().len() > 2 * 1024 * 1024 {
+                return settings_validation_response("avatar", "must be an image no larger than 2 MB");
+            }
+            let content_type = req.header_str(&header::CONTENT_TYPE).unwrap_or("");
+            let (extension, accepted_type) = match content_type {
+                "image/png" => ("png", "image/png"),
+                "image/jpeg" => ("jpg", "image/jpeg"),
+                "image/webp" => ("webp", "image/webp"),
+                _ => return settings_validation_response("avatar", "must be PNG, JPG, or WebP"),
+            };
+            let bytes = req.body();
+            let valid_signature = match extension {
+                "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+                "jpg" => bytes.starts_with(&[0xff, 0xd8, 0xff]),
+                "webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+                _ => false,
+            };
+            if !valid_signature {
+                return settings_validation_response("avatar", "image contents do not match the selected type");
+            }
+            let key = format!("avatars/{}.{}", user.id, extension);
+            if let Err(error) = s.store.put(&key, bytes.clone(), Some(accepted_type)).await {
+                return error.into_response();
+            }
+            let prior = s.db.query_one(
+                "SELECT avatar_key FROM users WHERE id = ?",
+                &[gol::db::SqlValue::from(user.id.as_str())],
+            ).await;
+            if let Ok(Some(row)) = prior
+                && let Ok(Some(old_key)) = row.opt_text("avatar_key")
+                && old_key != key
+            {
+                let _ = s.store.delete(&old_key).await;
+            }
+            match s.db.execute(
+                "UPDATE users SET avatar_key = ? WHERE id = ?",
+                &[gol::db::SqlValue::from(key.as_str()), gol::db::SqlValue::from(user.id.as_str())],
+            ).await {
+                Ok(_) => {
+                    audit_request(&s, &req, Some(&user.id), "settings.avatar.update", Some(("user", &user.id)), serde_json::json!({})).await;
+                    Json(serde_json::json!({ "avatar_url": format!("/api/profile/avatar/{}", user.id) })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/profile/avatar", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            if let Ok(Some(row)) =
+                s.db.query_one(
+                    "SELECT avatar_key FROM users WHERE id = ?",
+                    &[gol::db::SqlValue::from(user.id.as_str())],
+                )
+                .await
+                && let Ok(Some(key)) = row.opt_text("avatar_key")
+            {
+                let _ = s.store.delete(&key).await;
+            }
+            match s
+                .db
+                .execute(
+                    "UPDATE users SET avatar_key = NULL WHERE id = ?",
+                    &[gol::db::SqlValue::from(user.id.as_str())],
+                )
+                .await
+            {
+                Ok(_) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&user.id),
+                        "settings.avatar.delete",
+                        Some(("user", &user.id)),
+                        serde_json::json!({}),
+                    )
+                    .await;
+                    Json(serde_json::json!({ "deleted": true })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.get("/api/profile/avatar/:user_id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate(&s, &req).await {
+                return error.into_response();
+            }
+            let user_id = match req.path_params().require("user_id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let row = match s
+                .db
+                .query_one(
+                    "SELECT avatar_key FROM users WHERE id = ?",
+                    &[gol::db::SqlValue::from(user_id.as_str())],
+                )
+                .await
+            {
+                Ok(Some(row)) => row,
+                Ok(None) => {
+                    return GolError::NotFound("avatar not found".to_owned()).into_response();
+                }
+                Err(error) => return error.into_response(),
+            };
+            let key = match row.opt_text("avatar_key") {
+                Ok(Some(key)) => key,
+                _ => return GolError::NotFound("avatar not found".to_owned()).into_response(),
+            };
+            match s.store.get(&key).await {
+                Ok(Some(object)) => Binary {
+                    content_type: object
+                        .meta
+                        .content_type
+                        .unwrap_or_else(|| "application/octet-stream".to_owned()),
+                    body: object.bytes,
+                    content_disposition: Some("inline".to_owned()),
+                }
+                .into_response(),
+                Ok(None) => GolError::NotFound("avatar not found".to_owned()).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
     // GET/PUT /api/settings/preferences
     let s = Arc::clone(&state);
     let router = router.get("/api/settings/preferences", move |req| {
@@ -652,8 +1081,70 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             let patch: serde_json::Value = match req.json() {
                 Ok(patch) => patch,
-                Err(error) => return error.into_response(),
+                Err(_) => {
+                    return settings_validation_response("preferences", "invalid JSON payload");
+                }
             };
+            let Some(values) = patch.as_object() else {
+                return settings_validation_response("preferences", "must be a JSON object");
+            };
+            for (field, accepted) in [
+                ("theme", &["system", "light", "dark"][..]),
+                ("density", &["comfortable", "compact"][..]),
+                ("reading_layout", &["split", "list"][..]),
+                ("remote_content", &["ask", "always", "never"][..]),
+            ] {
+                if let Some(value) = values.get(field)
+                    && !value
+                        .as_str()
+                        .is_some_and(|value| accepted.contains(&value))
+                {
+                    return settings_validation_response(field, "contains an unsupported value");
+                }
+            }
+            for field in [
+                "shortcuts_enabled",
+                "conversation_view",
+                "latest_first",
+                "track_opens_default",
+                "notifications_enabled",
+            ] {
+                if values.get(field).is_some_and(|value| !value.is_boolean()) {
+                    return settings_validation_response(field, "must be a boolean");
+                }
+            }
+            if let Some(value) = values.get("undo_send_seconds")
+                && !value
+                    .as_u64()
+                    .is_some_and(|seconds| [0, 5, 10, 15, 30].contains(&seconds))
+            {
+                return settings_validation_response(
+                    "undo_send_seconds",
+                    "must be 0, 5, 10, 15, or 30",
+                );
+            }
+            if let Some(value) = values.get("trash_retention_days")
+                && !value
+                    .as_u64()
+                    .is_some_and(|days| [0, 7, 30, 60].contains(&days))
+            {
+                return settings_validation_response(
+                    "trash_retention_days",
+                    "must be 0, 7, 30, or 60",
+                );
+            }
+            if let Some(value) = values.get("time_zone")
+                && !value.as_str().is_some_and(|zone| {
+                    zone.len() <= 64
+                        && !zone.is_empty()
+                        && zone.bytes().all(|byte| {
+                            byte.is_ascii_alphanumeric()
+                                || matches!(byte, b'/' | b'_' | b'-' | b'+')
+                        })
+                })
+            {
+                return settings_validation_response("time_zone", "must be an IANA time-zone name");
+            }
             match put_prefs(s.db.as_ref(), &user.id, patch, s.clock.now_unix()).await {
                 Ok(preferences) => {
                     audit_request(
@@ -666,6 +1157,535 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     )
                     .await;
                     Json(preferences).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/settings/auto-reply", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct MailboxQuery {
+                mailbox_id: String,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let query: MailboxQuery = match req.query() {
+                Ok(query) => query,
+                Err(_) => return settings_validation_response("mailbox_id", "is required"),
+            };
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
+                    .await
+                {
+                    Ok(scope) => scope,
+                    Err(error) => return error.into_response(),
+                };
+            if !scope.contains(&query.mailbox_id) {
+                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+            }
+            match s
+                .db
+                .query_one(
+                    "SELECT enabled, subject, body_text, starts_at, ends_at, once_per_days
+                 FROM auto_replies WHERE mailbox_id = ?",
+                    &[gol::db::SqlValue::from(query.mailbox_id.as_str())],
+                )
+                .await
+            {
+                Ok(Some(row)) => Json(serde_json::json!({
+                    "enabled": row.bool("enabled").unwrap_or(false),
+                    "subject": row.text("subject").unwrap_or_default(),
+                    "body_text": row.text("body_text").unwrap_or_default(),
+                    "starts_at": row.opt_i64("starts_at").ok().flatten(),
+                    "ends_at": row.opt_i64("ends_at").ok().flatten(),
+                    "once_per_days": row.i64("once_per_days").unwrap_or(4)
+                }))
+                .into_response(),
+                Ok(None) => Json(serde_json::json!({
+                    "enabled": false, "subject": "", "body_text": "",
+                    "starts_at": null, "ends_at": null, "once_per_days": 4
+                }))
+                .into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.put("/api/settings/auto-reply", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct AutoReplyInput {
+                mailbox_id: String,
+                enabled: bool,
+                subject: String,
+                body_text: String,
+                #[serde(default)]
+                starts_at: Option<i64>,
+                #[serde(default)]
+                ends_at: Option<i64>,
+                #[serde(default = "default_reply_window")]
+                once_per_days: i64,
+            }
+            fn default_reply_window() -> i64 { 4 }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let input: AutoReplyInput = match req.json() {
+                Ok(input) => input,
+                Err(_) => return settings_validation_response("auto_reply", "invalid JSON payload"),
+            };
+            if input.subject.len() > 200 || input.body_text.len() > 5_000 {
+                return settings_validation_response("body_text", "subject or message is too long");
+            }
+            if ![1, 4, 7, 14].contains(&input.once_per_days) {
+                return settings_validation_response("once_per_days", "must be 1, 4, 7, or 14");
+            }
+            if input.starts_at.zip(input.ends_at).is_some_and(|(starts, ends)| starts >= ends) {
+                return settings_validation_response("ends_at", "must be later than the start time");
+            }
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
+                Ok(scope) => scope,
+                Err(error) => return error.into_response(),
+            };
+            if !scope.contains(&input.mailbox_id) {
+                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+            }
+            let now = s.clock.now_unix();
+            match s.db.execute(
+                "INSERT INTO auto_replies (mailbox_id, enabled, subject, body_text, starts_at, ends_at, once_per_days, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                 ON CONFLICT(mailbox_id) DO UPDATE SET enabled = excluded.enabled, subject = excluded.subject,
+                   body_text = excluded.body_text, starts_at = excluded.starts_at, ends_at = excluded.ends_at,
+                   once_per_days = excluded.once_per_days, updated_at = excluded.updated_at",
+                &[
+                    gol::db::SqlValue::from(input.mailbox_id.as_str()),
+                    gol::db::SqlValue::from(input.enabled),
+                    gol::db::SqlValue::from(input.subject.trim()),
+                    gol::db::SqlValue::from(input.body_text.trim()),
+                    gol::db::SqlValue::from(input.starts_at),
+                    gol::db::SqlValue::from(input.ends_at),
+                    gol::db::SqlValue::from(input.once_per_days),
+                    gol::db::SqlValue::from(now),
+                ],
+            ).await {
+                Ok(_) => {
+                    audit_request(&s, &req, Some(&user.id), "settings.auto_reply.update", Some(("mailbox", &input.mailbox_id)), serde_json::json!({ "enabled": input.enabled })).await;
+                    Json(serde_json::json!({ "saved": true })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.get("/api/settings/aliases", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct MailboxQuery { mailbox_id: String }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let query: MailboxQuery = match req.query() {
+                Ok(query) => query,
+                Err(_) => return settings_validation_response("mailbox_id", "is required"),
+            };
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly).await {
+                Ok(scope) => scope,
+                Err(error) => return error.into_response(),
+            };
+            if !scope.contains(&query.mailbox_id) {
+                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+            }
+            match s.db.query(
+                "SELECT id, address, display_name FROM mailbox_aliases WHERE mailbox_id = ? ORDER BY address",
+                &[gol::db::SqlValue::from(query.mailbox_id.as_str())],
+            ).await {
+                Ok(rows) => Json(serde_json::json!({ "aliases": rows.into_iter().map(|row| serde_json::json!({
+                    "id": row.text("id").unwrap_or_default(),
+                    "address": row.text("address").unwrap_or_default(),
+                    "display_name": row.text("display_name").unwrap_or_default()
+                })).collect::<Vec<_>>() })).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/settings/aliases", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct AliasInput { mailbox_id: String, address: String, #[serde(default)] display_name: String }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let input: AliasInput = match req.json() {
+                Ok(input) => input,
+                Err(_) => return settings_validation_response("alias", "invalid JSON payload"),
+            };
+            let address = input.address.trim().to_ascii_lowercase();
+            if !gol::validation::is_valid_email(&address) || input.display_name.len() > 80 {
+                return settings_validation_response("address", "must be a valid email address");
+            }
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
+                Ok(scope) => scope,
+                Err(error) => return error.into_response(),
+            };
+            if !scope.contains(&input.mailbox_id) {
+                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+            }
+            if let Ok(Some(_)) = s.db.query_one(
+                "SELECT id FROM mailbox_aliases WHERE address = ?",
+                &[gol::db::SqlValue::from(address.as_str())],
+            ).await {
+                return settings_validation_response("address", "is already in use");
+            }
+            let id = match password::generate_opaque_token("als") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            match s.db.execute(
+                "INSERT INTO mailbox_aliases (id, mailbox_id, address, display_name, created_at) VALUES (?, ?, ?, ?, ?)",
+                &[
+                    gol::db::SqlValue::from(id.as_str()),
+                    gol::db::SqlValue::from(input.mailbox_id.as_str()),
+                    gol::db::SqlValue::from(address.as_str()),
+                    gol::db::SqlValue::from(input.display_name.trim()),
+                    gol::db::SqlValue::from(s.clock.now_unix()),
+                ],
+            ).await {
+                Ok(_) => {
+                    audit_request(&s, &req, Some(&user.id), "settings.alias.create", Some(("alias", &id)), serde_json::json!({})).await;
+                    let mut response = Json(serde_json::json!({ "id": id, "address": address, "display_name": input.display_name.trim() })).into_response();
+                    *response.status_mut() = StatusCode::CREATED;
+                    response
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/settings/aliases/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match s.db.execute(
+                "DELETE FROM mailbox_aliases WHERE id = ? AND mailbox_id IN (SELECT mailbox_id FROM mailbox_members WHERE user_id = ? AND permission = 'full_access')",
+                &[gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(user.id.as_str())],
+            ).await {
+                Ok(0) => GolError::NotFound("alias not found".to_owned()).into_response(),
+                Ok(_) => Json(serde_json::json!({ "deleted": true })).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    // API key CRUD. Secrets are returned only from the create response.
+    let s = Arc::clone(&state);
+    let router = router.get("/api/settings/api-keys", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            match s.db.query(
+                "SELECT id, name, key_prefix, scopes, mailbox_ids, created_at, last_used_at, expires_at
+                 FROM api_keys WHERE user_id = ? AND kind = 'personal' AND revoked_at IS NULL
+                 ORDER BY created_at DESC",
+                &[gol::db::SqlValue::from(user.id.as_str())],
+            ).await {
+                Ok(rows) => {
+                    let keys: Vec<serde_json::Value> = rows.into_iter().map(|row| serde_json::json!({
+                        "id": row.text("id").unwrap_or_default(),
+                        "name": row.text("name").unwrap_or_default(),
+                        "prefix": row.text("key_prefix").unwrap_or_default(),
+                        "scopes": row.text("scopes").unwrap_or_default().split(',').filter(|scope| !scope.is_empty()).collect::<Vec<_>>(),
+                        "mailbox_ids": row.opt_text("mailbox_ids").ok().flatten().map(|ids| ids.split(',').filter(|id| !id.is_empty()).map(str::to_owned).collect::<Vec<_>>()),
+                        "created_at": row.i64("created_at").unwrap_or_default(),
+                        "last_used_at": row.opt_i64("last_used_at").ok().flatten(),
+                        "expires_at": row.opt_i64("expires_at").ok().flatten()
+                    })).collect();
+                    Json(serde_json::json!({ "keys": keys })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/settings/api-keys", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct CreateKey {
+                name: String,
+                scopes: Vec<String>,
+                #[serde(default)]
+                mailbox_ids: Option<Vec<String>>,
+                #[serde(default)]
+                expires_in_days: Option<i64>,
+            }
+            const VALID_SCOPES: &[&str] = &[
+                "messages:read", "messages:write", "send", "contacts", "calendar", "drive", "jmap",
+            ];
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let input: CreateKey = match req.json() {
+                Ok(input) => input,
+                Err(_) => return settings_validation_response("key", "invalid JSON payload"),
+            };
+            let name = input.name.trim();
+            if name.is_empty() || name.len() > 80 {
+                return settings_validation_response("name", "must be between 1 and 80 characters");
+            }
+            let scopes: BTreeSet<&str> = input.scopes.iter().map(String::as_str).collect();
+            if scopes.is_empty() || scopes.iter().any(|scope| !VALID_SCOPES.contains(scope)) {
+                return settings_validation_response("scopes", "select one or more supported scopes");
+            }
+            if input.expires_in_days.is_some_and(|days| ![30, 90, 365].contains(&days)) {
+                return settings_validation_response("expires_in_days", "must be 30, 90, or 365");
+            }
+            let accessible = match crate::repo::list_accessible_mailboxes(s.db.as_ref(), &user.id).await {
+                Ok(mailboxes) => mailboxes,
+                Err(error) => return error.into_response(),
+            };
+            let requested_mailbox_ids = input.mailbox_ids;
+            let mailbox_ids = requested_mailbox_ids.clone().map(|ids| {
+                ids.into_iter().filter(|id| accessible.iter().any(|mailbox| mailbox.id == *id)).collect::<BTreeSet<_>>()
+            });
+            if requested_mailbox_ids.as_ref().is_some_and(|requested| {
+                mailbox_ids.as_ref().map_or(0, BTreeSet::len) != requested.len()
+            })
+            {
+                return settings_validation_response("mailbox_ids", "contains a mailbox you cannot access");
+            }
+            let raw = match password::generate_opaque_token("mg") {
+                Ok(raw) => raw,
+                Err(error) => return error.into_response(),
+            };
+            let random = raw.trim_start_matches("mg_");
+            let Some(prefix) = random.get(..8) else {
+                return GolError::Internal("could not generate API key".to_owned()).into_response();
+            };
+            let Some(secret) = random.get(8..40) else {
+                return GolError::Internal("could not generate API key".to_owned()).into_response();
+            };
+            let token = format!("mg_{prefix}_{secret}");
+            let token_hash = password::hash_token_sha256(&token);
+            let id = match password::generate_opaque_token("key") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            let scope_text = scopes.into_iter().collect::<Vec<_>>().join(",");
+            let mailbox_text = mailbox_ids.as_ref().map(|ids| ids.iter().map(String::as_str).collect::<Vec<_>>().join(","));
+            let expires_at = input.expires_in_days.map(|days| s.clock.now_unix().saturating_add(days * 86_400));
+            match s.db.execute(
+                "INSERT INTO api_keys (id, user_id, name, key_hash, key_prefix, kind, scopes, mailbox_ids, created_at, expires_at)
+                 VALUES (?, ?, ?, ?, ?, 'personal', ?, ?, ?, ?)",
+                &[
+                    gol::db::SqlValue::from(id.as_str()),
+                    gol::db::SqlValue::from(user.id.as_str()),
+                    gol::db::SqlValue::from(name),
+                    gol::db::SqlValue::from(token_hash.as_str()),
+                    gol::db::SqlValue::from(prefix),
+                    gol::db::SqlValue::from(scope_text.as_str()),
+                    gol::db::SqlValue::from(mailbox_text.clone()),
+                    gol::db::SqlValue::from(s.clock.now_unix()),
+                    gol::db::SqlValue::from(expires_at),
+                ],
+            ).await {
+                Ok(_) => {
+                    audit_request(&s, &req, Some(&user.id), "settings.api_key.create", Some(("api_key", &id)), serde_json::json!({ "scopes": scope_text })).await;
+                    let mut response = Json(serde_json::json!({
+                        "id": id, "name": name, "prefix": prefix, "token": token,
+                        "scopes": scope_text.split(',').collect::<Vec<_>>(),
+                        "mailbox_ids": mailbox_text,
+                        "expires_at": expires_at
+                    })).into_response();
+                    *response.status_mut() = StatusCode::CREATED;
+                    response
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/settings/api-keys/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match s.db.execute(
+                "UPDATE api_keys SET revoked_at = ? WHERE id = ? AND user_id = ? AND kind = 'personal' AND revoked_at IS NULL",
+                &[
+                    gol::db::SqlValue::from(s.clock.now_unix()),
+                    gol::db::SqlValue::from(id.as_str()),
+                    gol::db::SqlValue::from(user.id.as_str()),
+                ],
+            ).await {
+                Ok(0) => GolError::NotFound("API key not found".to_owned()).into_response(),
+                Ok(_) => {
+                    audit_request(&s, &req, Some(&user.id), "settings.api_key.revoke", Some(("api_key", &id)), serde_json::json!({})).await;
+                    Json(serde_json::json!({ "revoked": true })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/settings/app-passwords", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            match s
+                .db
+                .query(
+                    "SELECT id, name, key_prefix, created_at, last_used_at
+                 FROM api_keys WHERE user_id = ? AND kind = 'device' AND revoked_at IS NULL
+                 ORDER BY created_at DESC",
+                    &[gol::db::SqlValue::from(user.id.as_str())],
+                )
+                .await
+            {
+                Ok(rows) => {
+                    let keys: Vec<serde_json::Value> = rows
+                        .into_iter()
+                        .map(|row| {
+                            serde_json::json!({
+                                "id": row.text("id").unwrap_or_default(),
+                                "label": row.text("name").unwrap_or_default(),
+                                "prefix": row.text("key_prefix").unwrap_or_default(),
+                                "created_at": row.i64("created_at").unwrap_or_default(),
+                                "last_used_at": row.opt_i64("last_used_at").ok().flatten()
+                            })
+                        })
+                        .collect();
+                    Json(serde_json::json!({ "app_passwords": keys })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/settings/app-passwords", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct CreateAppPassword {
+                label: String,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let input: CreateAppPassword = match req.json() {
+                Ok(input) => input,
+                Err(_) => return settings_validation_response("label", "invalid JSON payload"),
+            };
+            let label = input.label.trim();
+            if label.is_empty() || label.len() > 80 {
+                return settings_validation_response("label", "must be between 1 and 80 characters");
+            }
+            let raw = match password::generate_opaque_token("mg") {
+                Ok(raw) => raw,
+                Err(error) => return error.into_response(),
+            };
+            let random = raw.trim_start_matches("mg_");
+            let Some(prefix) = random.get(..8) else {
+                return GolError::Internal("could not generate app password".to_owned()).into_response();
+            };
+            let Some(secret) = random.get(8..40) else {
+                return GolError::Internal("could not generate app password".to_owned()).into_response();
+            };
+            let secret = format!("mg_{prefix}_{secret}");
+            let token_hash = password::hash_token_sha256(&secret);
+            let id = match password::generate_opaque_token("device") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            let now = s.clock.now_unix();
+            if let Err(error) = s.db.execute(
+                "INSERT INTO api_keys (id, user_id, name, key_hash, key_prefix, kind, scopes, mailbox_ids, created_at)
+                 VALUES (?, ?, ?, ?, ?, 'device', 'jmap', NULL, ?)",
+                &[
+                    gol::db::SqlValue::from(id.as_str()),
+                    gol::db::SqlValue::from(user.id.as_str()),
+                    gol::db::SqlValue::from(label),
+                    gol::db::SqlValue::from(token_hash.as_str()),
+                    gol::db::SqlValue::from(prefix),
+                    gol::db::SqlValue::from(now),
+                ],
+            ).await {
+                return error.into_response();
+            }
+            let origin = s.allowed_origins.first().cloned().unwrap_or_else(|| "https://localhost".to_owned());
+            let server = format!("{}/.well-known/jmap", origin.trim_end_matches('/'));
+            let qr_data = serde_json::json!({ "server": server, "username": user.email, "password": secret }).to_string();
+            let qr_svg = match qr_svg(&qr_data) {
+                Ok(svg) => svg,
+                Err(error) => return error.into_response(),
+            };
+            audit_request(&s, &req, Some(&user.id), "settings.app_password.create", Some(("api_key", &id)), serde_json::json!({})).await;
+            let mut response = Json(serde_json::json!({
+                "id": id, "label": label, "password": secret, "server": server,
+                "username": user.email, "qr_svg": qr_svg
+            })).into_response();
+            *response.status_mut() = StatusCode::CREATED;
+            response
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/settings/app-passwords/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match s.db.execute(
+                "UPDATE api_keys SET revoked_at = ? WHERE id = ? AND user_id = ? AND kind = 'device' AND revoked_at IS NULL",
+                &[
+                    gol::db::SqlValue::from(s.clock.now_unix()),
+                    gol::db::SqlValue::from(id.as_str()),
+                    gol::db::SqlValue::from(user.id.as_str()),
+                ],
+            ).await {
+                Ok(0) => GolError::NotFound("app password not found".to_owned()).into_response(),
+                Ok(_) => {
+                    audit_request(&s, &req, Some(&user.id), "settings.app_password.revoke", Some(("api_key", &id)), serde_json::json!({})).await;
+                    Json(serde_json::json!({ "revoked": true })).into_response()
                 }
                 Err(error) => error.into_response(),
             }
@@ -1338,7 +2358,17 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             )
             .await;
             match page {
-                Ok(page) => Json(page).into_response(),
+                Ok(mut page) => {
+                    if let Ok(preferences) = get_prefs(s.db.as_ref(), &user.id).await {
+                        if preferences.conversation_view {
+                            collapse_conversation_messages(&mut page.items);
+                        }
+                        if !preferences.latest_first {
+                            page.items.reverse();
+                        }
+                    }
+                    Json(page).into_response()
+                }
                 Err(e) => e.into_response(),
             }
         }
@@ -1562,7 +2592,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(id) => id.to_owned(),
                 Err(e) => return e.into_response(),
             };
-            let allow_images = req.query::<DetailQuery>().unwrap_or_default().images == Some(1);
+            let requested_images = req.query::<DetailQuery>().unwrap_or_default().images == Some(1);
+            let remote_content = get_prefs(s.db.as_ref(), &user.id)
+                .await
+                .map(|prefs| prefs.remote_content)
+                .unwrap_or_else(|_| "ask".to_owned());
+            let allow_images =
+                remote_content == "always" || (requested_images && remote_content == "ask");
             let scope =
                 match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
                     .await
@@ -2381,10 +3417,72 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .iter()
                 .map(|id| format!("mailbox:{id}"))
                 .collect();
-            match s.events.recent_for_topics(&topics, eq.since).await {
-                Ok(events) => Json(serde_json::json!({ "events": events })).into_response(),
-                Err(e) => e.into_response(),
+            let mut events = match s.events.recent_for_topics(&topics, eq.since).await {
+                Ok(events) => events,
+                Err(error) => return error.into_response(),
+            };
+            if !scope.mailbox_ids().is_empty() {
+                let placeholders = std::iter::repeat_n("?", scope.mailbox_ids().len())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mut params: Vec<gol::db::SqlValue> = scope
+                    .mailbox_ids()
+                    .iter()
+                    .map(|id| gol::db::SqlValue::from(id.as_str()))
+                    .collect();
+                params.push(gol::db::SqlValue::from(eq.since));
+                match s
+                    .db
+                    .query(
+                        &format!(
+                            "SELECT mailbox_id, event_type, payload_json, timestamp
+                             FROM realtime_events WHERE mailbox_id IN ({placeholders}) AND timestamp >= ?
+                             ORDER BY timestamp, id"
+                        ),
+                        &params,
+                    )
+                    .await
+                {
+                    Ok(rows) => {
+                        for row in rows {
+                            let payload_json = match row.text("payload_json") {
+                                Ok(payload) => payload,
+                                Err(error) => return error.into_response(),
+                            };
+                            let payload = match serde_json::from_str(&payload_json) {
+                                Ok(payload) => payload,
+                                Err(error) => {
+                                    return GolError::Internal(format!(
+                                        "stored realtime event is invalid: {error}"
+                                    ))
+                                    .into_response();
+                                }
+                            };
+                            let mailbox_id = match row.text("mailbox_id") {
+                                Ok(mailbox_id) => mailbox_id,
+                                Err(error) => return error.into_response(),
+                            };
+                            let event_type = match row.text("event_type") {
+                                Ok(event_type) => event_type,
+                                Err(error) => return error.into_response(),
+                            };
+                            let timestamp = match row.i64("timestamp") {
+                                Ok(timestamp) => timestamp,
+                                Err(error) => return error.into_response(),
+                            };
+                            events.push(RealtimeEvent {
+                                topic: format!("mailbox:{mailbox_id}"),
+                                event_type,
+                                payload,
+                                timestamp,
+                            });
+                        }
+                    }
+                    Err(error) => return error.into_response(),
+                }
             }
+            events.sort_by_key(|event| event.timestamp);
+            Json(serde_json::json!({ "events": events })).into_response()
         }
     })?;
 
@@ -2428,6 +3526,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .filter(|m| send_scope.contains(&m.id))
                 .cloned()
                 .collect();
+            let aliases = match list_compose_aliases(s.db.as_ref(), &sendable).await {
+                Ok(aliases) => aliases,
+                Err(error) => return error.into_response(),
+            };
             let folders = list_folders(s.db.as_ref(), &read_scope)
                 .await
                 .unwrap_or_default();
@@ -2470,7 +3572,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .map(|preferences| preferences.shortcuts_enabled)
                     .unwrap_or(true),
             };
-            Html(render_compose_page(&ctx, &sendable, &prefill, None)).into_response()
+            Html(render_compose_page(
+                &ctx, &sendable, &aliases, &prefill, None,
+            ))
+            .into_response()
         }
     })?;
 
@@ -2511,6 +3616,35 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(sc) => sc,
                 Err(e) => return e.into_response(),
             };
+            let alias_id = form
+                .mailbox_id
+                .strip_prefix("alias:")
+                .map(ToOwned::to_owned);
+            let mailbox_id = if let Some(alias_id) = alias_id.as_deref() {
+                match s
+                    .db
+                    .query_one(
+                        "SELECT mailbox_id FROM mailbox_aliases WHERE id = ?",
+                        &[gol::db::SqlValue::from(alias_id)],
+                    )
+                    .await
+                {
+                    Ok(Some(row)) => match row.text("mailbox_id") {
+                        Ok(id) if send_scope.contains(&id) => id,
+                        _ => {
+                            return GolError::NotFound("mailbox alias not found".to_owned())
+                                .into_response();
+                        }
+                    },
+                    Ok(None) => {
+                        return GolError::NotFound("mailbox alias not found".to_owned())
+                            .into_response();
+                    }
+                    Err(error) => return error.into_response(),
+                }
+            } else {
+                form.mailbox_id.clone()
+            };
             let split_csv = |raw: &str| -> Vec<String> {
                 raw.split(',')
                     .map(str::trim)
@@ -2519,7 +3653,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .collect()
             };
             let input = SendInput {
-                mailbox_id: form.mailbox_id.clone(),
+                mailbox_id: mailbox_id.clone(),
                 to: split_csv(&form.to),
                 cc: split_csv(&form.cc),
                 bcc: split_csv(&form.bcc),
@@ -2530,16 +3664,29 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 references: None,
                 draft_id: None,
             };
-            match send_message(
-                s.db.as_ref(),
-                s.store.as_ref(),
-                s.mail_transport.as_ref(),
-                &send_scope,
-                &input,
-                s.clock.now_unix(),
-            )
-            .await
-            {
+            let send_result = if let Some(alias_id) = alias_id.as_deref() {
+                send_message_from_alias(
+                    s.db.as_ref(),
+                    s.store.as_ref(),
+                    s.mail_transport.as_ref(),
+                    &send_scope,
+                    &input,
+                    alias_id,
+                    s.clock.now_unix(),
+                )
+                .await
+            } else {
+                send_message(
+                    s.db.as_ref(),
+                    s.store.as_ref(),
+                    s.mail_transport.as_ref(),
+                    &send_scope,
+                    &input,
+                    s.clock.now_unix(),
+                )
+                .await
+            };
+            match send_result {
                 Ok(_) => Redirect::see_other("/inbox?folder=sent").into_response(),
                 Err(e) => {
                     let mailboxes = list_accessible_mailboxes(s.db.as_ref(), &user.id)
@@ -2550,12 +3697,17 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         .filter(|m| send_scope.contains(&m.id))
                         .cloned()
                         .collect();
+                    let aliases = match list_compose_aliases(s.db.as_ref(), &sendable).await {
+                        Ok(aliases) => aliases,
+                        Err(error) => return error.into_response(),
+                    };
                     let folders = list_folders(s.db.as_ref(), &send_scope)
                         .await
                         .unwrap_or_default();
                     let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
                     let prefill = ComposePrefill {
-                        mailbox_id: form.mailbox_id,
+                        mailbox_id: mailbox_id.clone(),
+                        alias_id,
                         to: form.to,
                         cc: form.cc,
                         bcc: form.bcc,
@@ -2578,6 +3730,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     let mut resp = Html(render_compose_page(
                         &ctx,
                         &sendable,
+                        &aliases,
                         &prefill,
                         Some(&e.public_message()),
                     ))
@@ -3258,6 +4411,253 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
+    let s = Arc::clone(&state);
+    let router = router.post("/api/settings/password", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct ChangePassword {
+                current_password: String,
+                new_password: String,
+                confirm_password: String,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let input: ChangePassword = match req.json() {
+                Ok(input) => input,
+                Err(_) => return settings_validation_response("password", "invalid JSON payload"),
+            };
+            if input.new_password.chars().count() < 12 {
+                return settings_validation_response(
+                    "new_password",
+                    "must contain at least 12 characters",
+                );
+            }
+            if input.new_password != input.confirm_password {
+                return settings_validation_response(
+                    "confirm_password",
+                    "does not match the new password",
+                );
+            }
+            let auth = match s
+                .db
+                .query_one(
+                    "SELECT password_hash FROM users WHERE id = ?",
+                    &[gol::db::SqlValue::from(user.id.as_str())],
+                )
+                .await
+            {
+                Ok(Some(row)) => match row.text("password_hash") {
+                    Ok(hash) => hash,
+                    Err(error) => return error.into_response(),
+                },
+                Ok(None) => return GolError::NotFound("user not found".to_owned()).into_response(),
+                Err(error) => return error.into_response(),
+            };
+            match password::verify_password(&input.current_password, &auth) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return GolError::Unauthorized("current password is incorrect".to_owned())
+                        .into_response();
+                }
+                Err(error) => return error.into_response(),
+            }
+            let hash = match password::hash_password(&input.new_password, 12) {
+                Ok(hash) => hash,
+                Err(error) => return error.into_response(),
+            };
+            if let Err(error) =
+                s.db.execute(
+                    "UPDATE users SET password_hash = ? WHERE id = ?",
+                    &[
+                        gol::db::SqlValue::from(hash.as_str()),
+                        gol::db::SqlValue::from(user.id.as_str()),
+                    ],
+                )
+                .await
+            {
+                return error.into_response();
+            }
+            let current_token = req.cookie(DEFAULT_SESSION_COOKIE).unwrap_or_default();
+            let current_hash = password::hash_token_sha256(&current_token);
+            if let Err(error) =
+                s.db.execute(
+                    "DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?",
+                    &[
+                        gol::db::SqlValue::from(user.id.as_str()),
+                        gol::db::SqlValue::from(current_hash.as_str()),
+                    ],
+                )
+                .await
+            {
+                return error.into_response();
+            }
+            audit_request(
+                &s,
+                &req,
+                Some(&user.id),
+                "settings.password.change",
+                Some(("user", &user.id)),
+                serde_json::json!({}),
+            )
+            .await;
+            Json(serde_json::json!({ "changed": true, "other_sessions_revoked": true }))
+                .into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/settings/sessions", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let current_hash = req
+                .cookie(DEFAULT_SESSION_COOKIE)
+                .map(|token| password::hash_token_sha256(&token));
+            let rows = match s
+                .db
+                .query(
+                    "SELECT id, user_agent, ip, created_at, last_seen_at, token_hash
+                 FROM sessions WHERE user_id = ? ORDER BY last_seen_at DESC",
+                    &[gol::db::SqlValue::from(user.id.as_str())],
+                )
+                .await
+            {
+                Ok(rows) => rows,
+                Err(error) => return error.into_response(),
+            };
+            let sessions: Vec<serde_json::Value> = rows.into_iter().map(|row| {
+                let agent = row.opt_text("user_agent").ok().flatten().unwrap_or_default();
+                let device = if agent.contains("Firefox") { "Firefox" }
+                    else if agent.contains("Edg/") { "Edge" }
+                    else if agent.contains("Chrome") { "Chrome" }
+                    else if agent.contains("Safari") { "Safari" }
+                    else { "Unknown browser" };
+                let platform = if agent.contains("Windows") { "Windows" }
+                    else if agent.contains("Macintosh") || agent.contains("Mac OS") { "macOS" }
+                    else if agent.contains("Android") { "Android" }
+                    else if agent.contains("iPhone") || agent.contains("iPad") { "iOS" }
+                    else if agent.contains("Linux") { "Linux" }
+                    else { "Unknown device" };
+                serde_json::json!({
+                    "id": row.text("id").unwrap_or_default(),
+                    "device": format!("{device} · {platform}"),
+                    "user_agent": agent,
+                    "ip": row.opt_text("ip").ok().flatten(),
+                    "created_at": row.i64("created_at").unwrap_or_default(),
+                    "last_seen_at": row.opt_i64("last_seen_at").ok().flatten(),
+                    "is_current": current_hash.as_deref() == row.text("token_hash").ok().as_deref()
+                })
+            }).collect();
+            Json(serde_json::json!({ "sessions": sessions })).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/settings/sessions/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match s
+                .db
+                .execute(
+                    "DELETE FROM sessions WHERE id = ? AND user_id = ?",
+                    &[
+                        gol::db::SqlValue::from(id.as_str()),
+                        gol::db::SqlValue::from(user.id.as_str()),
+                    ],
+                )
+                .await
+            {
+                Ok(0) => GolError::NotFound("session not found".to_owned()).into_response(),
+                Ok(_) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&user.id),
+                        "settings.session.revoke",
+                        Some(("session", &id)),
+                        serde_json::json!({}),
+                    )
+                    .await;
+                    Json(serde_json::json!({ "revoked": true })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/settings/sessions/revoke-others", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let Some(token) = req.cookie(DEFAULT_SESSION_COOKIE) else {
+                return GolError::Unauthorized("cookie session required".to_owned())
+                    .into_response();
+            };
+            let hash = password::hash_token_sha256(&token);
+            match s
+                .db
+                .execute(
+                    "DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?",
+                    &[
+                        gol::db::SqlValue::from(user.id.as_str()),
+                        gol::db::SqlValue::from(hash.as_str()),
+                    ],
+                )
+                .await
+            {
+                Ok(count) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&user.id),
+                        "settings.sessions.revoke_others",
+                        Some(("user", &user.id)),
+                        serde_json::json!({ "count": count }),
+                    )
+                    .await;
+                    Json(serde_json::json!({ "revoked": count })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/mfa/status", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            match s.db.query_one(
+                "SELECT enabled FROM user_mfa WHERE user_id = ?",
+                &[gol::db::SqlValue::from(user.id.as_str())],
+            ).await {
+                Ok(row) => Json(serde_json::json!({ "enabled": row.is_some_and(|row| row.bool("enabled").unwrap_or(false)) })).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
     // POST /api/mfa/totp/enroll
     let s = Arc::clone(&state);
     let router = router.post("/api/mfa/totp/enroll", move |req| {
@@ -3268,7 +4668,19 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(e) => return e.into_response(),
             };
             match enroll_totp(s.db.as_ref(), &user.id, &user.email, s.clock.now_unix()).await {
-                Ok(enr) => Json(enr).into_response(),
+                Ok(enr) => {
+                    let qr = match qr_svg(&enr.otpauth_uri) {
+                        Ok(qr) => qr,
+                        Err(error) => return error.into_response(),
+                    };
+                    Json(serde_json::json!({
+                        "secret_b32": enr.secret_b32,
+                        "otpauth_uri": enr.otpauth_uri,
+                        "recovery_codes": enr.recovery_codes,
+                        "qr_svg": qr
+                    }))
+                    .into_response()
+                }
                 Err(e) => e.into_response(),
             }
         }
@@ -3297,6 +4709,109 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(true) => Json(serde_json::json!({ "enabled": true })).into_response(),
                 Ok(false) => GolError::Unauthorized("invalid totp code".to_owned()).into_response(),
                 Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/mfa/totp/disable", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct CodeBody {
+                code: String,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let body: CodeBody = match req.json() {
+                Ok(body) => body,
+                Err(_) => {
+                    return settings_validation_response("code", "verification code is required");
+                }
+            };
+            match verify_mfa_or_recovery(s.db.as_ref(), &user.id, &body.code, s.clock.now_unix())
+                .await
+            {
+                Ok(true) => {
+                    if let Err(error) =
+                        s.db.execute(
+                            "DELETE FROM user_mfa WHERE user_id = ?",
+                            &[gol::db::SqlValue::from(user.id.as_str())],
+                        )
+                        .await
+                    {
+                        return error.into_response();
+                    }
+                    if let Err(error) =
+                        s.db.execute(
+                            "DELETE FROM mfa_recovery_codes WHERE user_id = ?",
+                            &[gol::db::SqlValue::from(user.id.as_str())],
+                        )
+                        .await
+                    {
+                        return error.into_response();
+                    }
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&user.id),
+                        "settings.mfa.disable",
+                        Some(("user", &user.id)),
+                        serde_json::json!({}),
+                    )
+                    .await;
+                    Json(serde_json::json!({ "enabled": false })).into_response()
+                }
+                Ok(false) => {
+                    GolError::Unauthorized("invalid verification code".to_owned()).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/mfa/totp/recovery-codes", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct CodeBody {
+                code: String,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let body: CodeBody = match req.json() {
+                Ok(body) => body,
+                Err(_) => {
+                    return settings_validation_response("code", "verification code is required");
+                }
+            };
+            match verify_mfa_or_recovery(s.db.as_ref(), &user.id, &body.code, s.clock.now_unix())
+                .await
+            {
+                Ok(true) => match regenerate_recovery_codes(s.db.as_ref(), &user.id).await {
+                    Ok(codes) => {
+                        audit_request(
+                            &s,
+                            &req,
+                            Some(&user.id),
+                            "settings.mfa.recovery_codes.regenerate",
+                            Some(("user", &user.id)),
+                            serde_json::json!({}),
+                        )
+                        .await;
+                        Json(serde_json::json!({ "recovery_codes": codes })).into_response()
+                    }
+                    Err(error) => error.into_response(),
+                },
+                Ok(false) => {
+                    GolError::Unauthorized("invalid verification code".to_owned()).into_response()
+                }
+                Err(error) => error.into_response(),
             }
         }
     })?;
@@ -3398,6 +4913,77 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             match list_passkeys(s.db.as_ref(), &user.id).await {
                 Ok(creds) => Json(serde_json::json!({ "credentials": creds })).into_response(),
                 Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.put("/api/passkeys/:credential_id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct RenamePasskey {
+                label: String,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let credential_id = match req.path_params().require("credential_id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let body: RenamePasskey = match req.json() {
+                Ok(body) => body,
+                Err(_) => return settings_validation_response("label", "invalid JSON payload"),
+            };
+            let label = body.label.trim();
+            if label.is_empty() || label.len() > 80 {
+                return settings_validation_response(
+                    "label",
+                    "must be between 1 and 80 characters",
+                );
+            }
+            match s.db.execute(
+                "UPDATE passkey_credentials SET label = ? WHERE credential_id = ? AND user_id = ?",
+                &[
+                    gol::db::SqlValue::from(label),
+                    gol::db::SqlValue::from(credential_id.as_str()),
+                    gol::db::SqlValue::from(user.id.as_str()),
+                ],
+            ).await {
+                Ok(0) => GolError::NotFound("passkey not found".to_owned()).into_response(),
+                Ok(_) => Json(serde_json::json!({ "renamed": true })).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/passkeys/:credential_id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let credential_id = match req.path_params().require("credential_id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match s
+                .db
+                .execute(
+                    "DELETE FROM passkey_credentials WHERE credential_id = ? AND user_id = ?",
+                    &[
+                        gol::db::SqlValue::from(credential_id.as_str()),
+                        gol::db::SqlValue::from(user.id.as_str()),
+                    ],
+                )
+                .await
+            {
+                Ok(0) => GolError::NotFound("passkey not found".to_owned()).into_response(),
+                Ok(_) => Json(serde_json::json!({ "deleted": true })).into_response(),
+                Err(error) => error.into_response(),
             }
         }
     })?;

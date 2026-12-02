@@ -405,6 +405,64 @@ pub async fn send_message(
     input: &SendInput,
     now_unix: i64,
 ) -> Result<SendResult> {
+    send_message_inner(db, store, transport, send_scope, input, None, now_unix).await
+}
+
+/// Sends a message using a verified mailbox alias as the From identity.
+pub async fn send_message_from_alias(
+    db: &dyn Database,
+    store: &dyn ObjectStore,
+    transport: &dyn MailTransport,
+    send_scope: &MailboxScope,
+    input: &SendInput,
+    alias_id: &str,
+    now_unix: i64,
+) -> Result<SendResult> {
+    let Some(alias) = db
+        .query_one(
+            "SELECT mailbox_id, address, display_name FROM mailbox_aliases WHERE id = ?",
+            &[SqlValue::from(alias_id)],
+        )
+        .await?
+    else {
+        return Err(GolError::NotFound("mailbox alias not found".to_owned()));
+    };
+    if alias.text("mailbox_id")? != input.mailbox_id || !send_scope.contains(&input.mailbox_id) {
+        return Err(GolError::Forbidden(
+            "send permission denied for mailbox alias".to_owned(),
+        ));
+    }
+    let mut identity = load_mailbox_identity(db, &input.mailbox_id).await?;
+    identity.address = alias.text("address")?;
+    let alias_name = alias.text("display_name")?;
+    if !alias_name.is_empty() {
+        identity.display_name = alias_name;
+    }
+    identity.domain = identity
+        .address
+        .split_once('@')
+        .map_or_else(|| "localhost".to_owned(), |(_, domain)| domain.to_owned());
+    send_message_inner(
+        db,
+        store,
+        transport,
+        send_scope,
+        input,
+        Some(identity),
+        now_unix,
+    )
+    .await
+}
+
+async fn send_message_inner(
+    db: &dyn Database,
+    store: &dyn ObjectStore,
+    transport: &dyn MailTransport,
+    send_scope: &MailboxScope,
+    input: &SendInput,
+    identity_override: Option<MailboxIdentity>,
+    now_unix: i64,
+) -> Result<SendResult> {
     input.validate()?;
     if !send_scope.contains(&input.mailbox_id) {
         return Err(GolError::Forbidden(
@@ -412,7 +470,10 @@ pub async fn send_message(
         ));
     }
 
-    let identity = load_mailbox_identity(db, &input.mailbox_id).await?;
+    let identity = match identity_override {
+        Some(identity) => identity,
+        None => load_mailbox_identity(db, &input.mailbox_id).await?,
+    };
     let sent_folder = find_folder_id(db, &input.mailbox_id, "sent").await?;
     let msg_id = generate_opaque_token("msg")?;
     let rfc_message_id = generate_rfc_message_id(&identity.domain)?;

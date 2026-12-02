@@ -227,6 +227,45 @@ pub async fn verify_mfa_or_recovery(
     Ok(updated > 0)
 }
 
+/// Replaces enabled-account recovery codes and returns the new codes once.
+pub async fn regenerate_recovery_codes(db: &dyn Database, user_id: &str) -> Result<Vec<String>> {
+    let Some(row) = db
+        .query_one(
+            "SELECT enabled FROM user_mfa WHERE user_id = ?",
+            &[SqlValue::from(user_id)],
+        )
+        .await?
+    else {
+        return Err(GolError::Conflict("TOTP is not enabled".to_owned()));
+    };
+    if !row.bool("enabled")? {
+        return Err(GolError::Conflict("TOTP is not enabled".to_owned()));
+    }
+    db.execute(
+        "DELETE FROM mfa_recovery_codes WHERE user_id = ?",
+        &[SqlValue::from(user_id)],
+    )
+    .await?;
+    let mut codes = Vec::with_capacity(8);
+    for _ in 0..8 {
+        let generated = generate_opaque_token("rec")?;
+        let code = generated[..14].to_owned();
+        let id = generate_opaque_token("rcid")?;
+        let hash = hash_token_sha256(&code);
+        db.execute(
+            "INSERT INTO mfa_recovery_codes (id, user_id, code_hash, used_at) VALUES (?, ?, ?, NULL)",
+            &[
+                SqlValue::from(id.as_str()),
+                SqlValue::from(user_id),
+                SqlValue::from(hash.as_str()),
+            ],
+        )
+        .await?;
+        codes.push(code);
+    }
+    Ok(codes)
+}
+
 /// Issued WebAuthn/Passkey challenge.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PasskeyChallenge {

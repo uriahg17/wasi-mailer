@@ -1162,7 +1162,325 @@
     initCrmContacts();
     initDrive();
     initAdmin();
+    initSettings();
   }
+
+  async function settingsJson(url, options = {}) {
+    const response = await fetch(url, {
+      ...options,
+      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
+    });
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(body.message || body.error || "Request failed");
+    return body;
+  }
+
+  function renderSettingsRows(container, rows) {
+    if (!container) return;
+    container.innerHTML = rows.length ? rows.join("") : '<p class="settings-empty">Nothing here yet.</p>';
+  }
+
+  let desktopNotificationTimer = null;
+  let desktopNotificationCursor = Math.floor(Date.now() / 1000);
+  const seenDesktopEvents = new Set();
+
+  function stopDesktopNotifications() {
+    if (desktopNotificationTimer !== null) {
+      clearInterval(desktopNotificationTimer);
+      desktopNotificationTimer = null;
+    }
+  }
+
+  function startDesktopNotifications() {
+    if (desktopNotificationTimer !== null || !("Notification" in window) || Notification.permission !== "granted") return;
+    const poll = async () => {
+      try {
+        const response = await fetch(`/api/events?since=${desktopNotificationCursor}`);
+        if (!response.ok) return;
+        const data = await response.json();
+        for (const event of data.events || []) {
+          desktopNotificationCursor = Math.max(desktopNotificationCursor, Number(event.timestamp) || 0);
+          if (event.event_type !== "message.received") continue;
+          const id = event.payload?.id || "";
+          const key = `${event.topic}:${id}:${event.timestamp}`;
+          if (seenDesktopEvents.has(key)) continue;
+          seenDesktopEvents.add(key);
+          if (seenDesktopEvents.size > 256) seenDesktopEvents.delete(seenDesktopEvents.values().next().value);
+          const notification = new Notification(event.payload?.sender || "New message", {
+            body: event.payload?.subject || "You received a new message.",
+            tag: id || key,
+          });
+          if (id) notification.onclick = () => { window.focus(); pjaxNavigate("/messages/" + encodeURIComponent(id)); };
+        }
+      } catch {}
+    };
+    poll();
+    desktopNotificationTimer = setInterval(poll, 10000);
+  }
+
+  async function initSettings() {
+    const section = location.pathname.split("/").filter(Boolean)[1];
+    if (!section || !["account", "inbox", "security", "api-keys", "app-passwords"].includes(section)) return;
+    if (section === "account") {
+      const profile = await settingsJson("/api/settings/profile").catch(() => null);
+      const preferences = await settingsJson("/api/settings/preferences").catch(() => null);
+      const name = document.getElementById("settings-display-name");
+      const recovery = document.getElementById("settings-reset-email");
+      const preview = document.getElementById("settings-avatar-preview");
+      if (name && profile?.display_name) name.value = profile.display_name;
+      if (recovery) recovery.value = profile?.reset_email || "";
+      if (preview && profile?.avatar_key) {
+        preview.src = "/api/profile/avatar/" + encodeURIComponent(document.body.dataset.userId || "");
+        preview.hidden = false;
+      }
+      const zone = document.getElementById("settings-time-zone");
+      if (zone) {
+        const zones = typeof Intl.supportedValuesOf === "function" ? Intl.supportedValuesOf("timeZone") : ["UTC", "America/Los_Angeles", "America/New_York", "Europe/London", "Europe/Paris", "Asia/Tokyo"];
+        const defaultZone = preferences?.time_zone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+        if (!zones.includes(defaultZone)) zones.unshift(defaultZone);
+        zone.innerHTML = zones.map((value) => `<option value="${esc(value)}">${esc(value.replaceAll("_", " "))}</option>`).join("");
+        zone.value = defaultZone;
+      }
+    } else if (section === "inbox") {
+      const prefs = await settingsJson("/api/settings/preferences").catch(() => null);
+      if (prefs) {
+        for (const [key, id] of [["theme", "settings-theme"], ["density", "settings-density"], ["reading_layout", "settings-layout"], ["remote_content", "settings-remote-content"], ["undo_send_seconds", "settings-undo-send"], ["trash_retention_days", "settings-trash-retention"]]) {
+          const input = document.getElementById(id);
+          if (input) input.value = String(prefs[key]);
+        }
+        for (const key of ["conversation_view", "latest_first", "shortcuts_enabled", "notifications_enabled", "track_opens_default"]) {
+          const input = document.querySelector(`#settings-preferences-form [name="${key}"]`);
+          if (input) input.checked = !!prefs[key];
+        }
+      }
+      await loadAutoReplySettings();
+      await loadAliasSettings();
+    } else if (section === "security") {
+      await loadSessionSettings();
+      await loadMfaStatus();
+      await loadAppPasswords();
+    } else if (section === "api-keys") {
+      await loadApiKeys();
+    } else if (section === "app-passwords") {
+      await loadAppPasswords();
+    }
+  }
+
+  async function loadAutoReplySettings() {
+    const select = document.getElementById("settings-mailbox");
+    if (!select?.value) return;
+    const reply = await settingsJson("/api/settings/auto-reply?mailbox_id=" + encodeURIComponent(select.value)).catch(() => null);
+    if (!reply) return;
+    const form = document.getElementById("settings-auto-reply-form");
+    if (!form) return;
+    for (const key of ["enabled", "subject", "body_text", "once_per_days"]) {
+      const input = form.elements.namedItem(key);
+      if (!input) continue;
+      if (input.type === "checkbox") input.checked = !!reply[key];
+      else input.value = reply[key] ?? "";
+    }
+    for (const key of ["starts_at", "ends_at"]) {
+      const input = form.elements.namedItem(key);
+      if (input) input.value = reply[key] ? new Date(reply[key] * 1000).toISOString().slice(0, 16) : "";
+    }
+  }
+
+  async function loadAliasSettings() {
+    const mailbox = document.getElementById("settings-mailbox")?.value;
+    const container = document.getElementById("settings-alias-list");
+    if (!mailbox || !container) return;
+    const data = await settingsJson("/api/settings/aliases?mailbox_id=" + encodeURIComponent(mailbox)).catch(() => null);
+    renderSettingsRows(container, (data?.aliases || []).map((alias) =>
+      `<div class="settings-list-row"><span>${esc(alias.address)}<small>${esc(alias.display_name || "")}</small></span><button class="pill-btn danger" type="button" data-delete-alias="${esc(alias.id)}">Remove</button></div>`
+    ));
+  }
+
+  async function loadApiKeys() {
+    const container = document.getElementById("settings-api-key-list");
+    const data = await settingsJson("/api/settings/api-keys").catch(() => null);
+    renderSettingsRows(container, (data?.keys || []).map((key) =>
+      `<div class="settings-list-row"><span>${esc(key.name)}<small>${esc(key.prefix)} · ${(key.scopes || []).map(esc).join(", ")}</small></span><button class="pill-btn danger" type="button" data-revoke-api-key="${esc(key.id)}">Revoke</button></div>`
+    ));
+  }
+
+  async function loadAppPasswords() {
+    const container = document.getElementById("settings-app-password-list");
+    const data = await settingsJson("/api/settings/app-passwords").catch(() => null);
+    renderSettingsRows(container, (data?.app_passwords || []).map((key) =>
+      `<div class="settings-list-row"><span>${esc(key.label)}<small>${esc(key.prefix)} · JMAP</small></span><button class="pill-btn danger" type="button" data-revoke-device-key="${esc(key.id)}">Revoke</button></div>`
+    ));
+  }
+
+  async function loadSessionSettings() {
+    const container = document.getElementById("settings-session-list");
+    const data = await settingsJson("/api/settings/sessions").catch(() => null);
+    renderSettingsRows(container, (data?.sessions || []).map((session) =>
+      `<div class="settings-list-row"><span>${esc(session.device)}${session.is_current ? " <b>This device</b>" : ""}<small>${esc(session.ip || "IP unavailable")} · ${esc(session.user_agent || "")}</small></span>${session.is_current ? "" : `<button class="pill-btn danger" type="button" data-revoke-session="${esc(session.id)}">Revoke</button>`}</div>`
+    ));
+  }
+
+  async function loadMfaStatus() {
+    const data = await settingsJson("/api/mfa/status").catch(() => null);
+    const label = document.getElementById("settings-totp-status");
+    if (label && data) label.textContent = data.enabled ? "Enabled" : "Not enabled";
+  }
+
+  document.addEventListener("submit", (event) => {
+    const form = event.target;
+    if (!(form instanceof HTMLFormElement)) return;
+    const setStatus = (id, text) => { const node = document.getElementById(id); if (node) node.textContent = text; };
+    if (form.id === "settings-profile-form") {
+      event.preventDefault();
+      const data = new FormData(form);
+      Promise.all([
+        settingsJson("/api/settings/profile", { method: "PUT", body: JSON.stringify({ display_name: data.get("display_name"), reset_email: data.get("reset_email") }) }),
+        settingsJson("/api/settings/preferences", { method: "PUT", body: JSON.stringify({ time_zone: data.get("time_zone") }) }),
+      ]).then(() => setStatus("settings-profile-status", "Saved")).catch((error) => setStatus("settings-profile-status", error.message));
+    } else if (form.id === "settings-preferences-form") {
+      event.preventDefault();
+      const data = new FormData(form);
+      const patch = {
+        theme: data.get("theme"), density: data.get("density"), reading_layout: data.get("reading_layout"),
+        remote_content: data.get("remote_content"), undo_send_seconds: Number(data.get("undo_send_seconds")),
+        trash_retention_days: Number(data.get("trash_retention_days")),
+      };
+      for (const key of ["conversation_view", "latest_first", "shortcuts_enabled", "notifications_enabled", "track_opens_default"]) patch[key] = form.elements.namedItem(key).checked;
+      settingsJson("/api/settings/preferences", { method: "PUT", body: JSON.stringify(patch) })
+        .then((prefs) => {
+          localStorage.setItem("mg_theme", prefs.theme);
+          document.body.dataset.shortcuts = prefs.shortcuts_enabled ? "on" : "off";
+          if (prefs.notifications_enabled && "Notification" in window && Notification.permission === "default") Notification.requestPermission().then(startDesktopNotifications);
+          else if (prefs.notifications_enabled) startDesktopNotifications();
+          else stopDesktopNotifications();
+          applyTheme();
+          setStatus("settings-inbox-status", "Saved");
+        }).catch((error) => setStatus("settings-inbox-status", error.message));
+    } else if (form.id === "settings-auto-reply-form") {
+      event.preventDefault();
+      const data = new FormData(form);
+      settingsJson("/api/settings/auto-reply", { method: "PUT", body: JSON.stringify({
+        mailbox_id: document.getElementById("settings-mailbox")?.value, enabled: data.has("enabled"),
+        subject: data.get("subject"), body_text: data.get("body_text"), once_per_days: Number(data.get("once_per_days")),
+        starts_at: data.get("starts_at") ? Math.floor(new Date(data.get("starts_at")).getTime() / 1000) : null,
+        ends_at: data.get("ends_at") ? Math.floor(new Date(data.get("ends_at")).getTime() / 1000) : null,
+      }) }).then(() => setStatus("settings-auto-reply-status", "Saved")).catch((error) => setStatus("settings-auto-reply-status", error.message));
+    } else if (form.id === "settings-alias-form") {
+      event.preventDefault();
+      const data = new FormData(form);
+      settingsJson("/api/settings/aliases", { method: "POST", body: JSON.stringify({
+        mailbox_id: document.getElementById("settings-mailbox")?.value, address: data.get("address"), display_name: data.get("display_name"),
+      }) }).then(() => { form.reset(); loadAliasSettings(); }).catch((error) => toast(error.message));
+    } else if (form.id === "settings-api-key-form") {
+      event.preventDefault();
+      const data = new FormData(form);
+      settingsJson("/api/settings/api-keys", { method: "POST", body: JSON.stringify({
+        name: data.get("name"), scopes: data.getAll("scope"), mailbox_ids: data.getAll("mailbox_ids"), expires_in_days: data.get("expires_in_days") ? Number(data.get("expires_in_days")) : null,
+      }) }).then((key) => {
+        document.getElementById("api-key-once").textContent = key.token;
+        document.getElementById("api-key-modal")?.classList.add("open");
+        form.reset(); loadApiKeys();
+      }).catch((error) => setStatus("settings-api-key-status", error.message));
+    } else if (form.id === "settings-app-password-form") {
+      event.preventDefault();
+      settingsJson("/api/settings/app-passwords", { method: "POST", body: JSON.stringify({ label: new FormData(form).get("label") }) })
+        .then((key) => {
+          document.getElementById("app-password-once").textContent = key.password;
+          document.getElementById("app-password-server").textContent = key.server;
+          document.getElementById("app-password-username").textContent = key.username;
+          document.getElementById("app-password-qr").innerHTML = key.qr_svg;
+          document.getElementById("app-password-modal")?.classList.add("open");
+          form.reset(); loadAppPasswords();
+        }).catch((error) => toast(error.message));
+    } else if (form.id === "settings-password-form") {
+      event.preventDefault();
+      settingsJson("/api/settings/password", { method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(form))) })
+        .then(() => { form.reset(); setStatus("settings-password-status", "Password updated; other sessions were signed out."); })
+        .catch((error) => setStatus("settings-password-status", error.message));
+    } else if (form.id === "totp-confirm-form") {
+      event.preventDefault();
+      settingsJson("/api/mfa/totp/verify", { method: "POST", body: JSON.stringify({ code: new FormData(form).get("code") }) })
+        .then(() => { document.getElementById("totp-modal")?.classList.remove("open"); loadMfaStatus(); })
+        .catch((error) => toast(error.message));
+    }
+  });
+
+  document.addEventListener("change", (event) => {
+    if (event.target.id === "settings-mailbox") { loadAutoReplySettings(); loadAliasSettings(); }
+    if (event.target.id === "settings-avatar") {
+      const file = event.target.files?.[0];
+      if (!file) return;
+      fetch("/api/profile/avatar", { method: "POST", headers: { "Content-Type": file.type }, body: file })
+        .then((response) => response.ok ? response.json() : response.json().then((body) => Promise.reject(new Error(body.message || body.error))))
+        .then(() => {
+          const preview = document.getElementById("settings-avatar-preview");
+          if (preview) { preview.src = "/api/profile/avatar/" + encodeURIComponent(document.body.dataset.userId || "") + "?v=" + Date.now(); preview.hidden = false; }
+        }).catch((error) => toast(error.message));
+    }
+  });
+
+  document.addEventListener("click", (event) => {
+    const target = event.target.closest("button");
+    if (!target) return;
+    if (target.dataset.closeModal) document.getElementById(target.dataset.closeModal)?.classList.remove("open");
+    if (target.id === "settings-avatar-remove") settingsJson("/api/profile/avatar", { method: "DELETE" }).then(() => {
+      const preview = document.getElementById("settings-avatar-preview");
+      if (preview) preview.hidden = true;
+    }).catch((error) => toast(error.message));
+    if (target.id === "settings-totp-enroll") settingsJson("/api/mfa/totp/enroll", { method: "POST", body: "{}" }).then((data) => {
+      document.getElementById("totp-qr").innerHTML = data.qr_svg;
+      document.getElementById("totp-secret").textContent = data.secret_b32;
+      document.getElementById("totp-recovery-codes").textContent = (data.recovery_codes || []).join(" · ");
+      document.getElementById("totp-modal")?.classList.add("open");
+    }).catch((error) => toast(error.message));
+    if (target.id === "settings-totp-disable") {
+      const code = prompt("Enter your authenticator or recovery code to disable MFA");
+      if (code) settingsJson("/api/mfa/totp/disable", { method: "POST", body: JSON.stringify({ code }) }).then(loadMfaStatus).catch((error) => toast(error.message));
+    }
+    if (target.id === "settings-totp-recovery") {
+      const code = prompt("Enter your authenticator or recovery code");
+      if (code) settingsJson("/api/mfa/totp/recovery-codes", { method: "POST", body: JSON.stringify({ code }) }).then((data) => {
+        document.getElementById("recovery-codes").textContent = data.recovery_codes.join(" · ");
+        document.getElementById("recovery-modal")?.classList.add("open");
+      }).catch((error) => toast(error.message));
+    }
+    if (target.id === "settings-revoke-sessions") settingsJson("/api/settings/sessions/revoke-others", { method: "DELETE" }).then(loadSessionSettings).catch((error) => toast(error.message));
+    if (target.id === "settings-passkey-add") {
+      if (!navigator.credentials?.create) return toast("Passkeys are unavailable in this browser");
+      (async () => {
+        const challenge = await settingsJson("/api/passkeys/challenge", { method: "POST", body: "{}" });
+        const decode = (value) => Uint8Array.from(atob(value.replace(/-/g, "+").replace(/_/g, "/")), (char) => char.charCodeAt(0));
+        const credential = await navigator.credentials.create({ publicKey: {
+          challenge: decode(challenge.challenge), rp: { name: "mail-gol", id: location.hostname },
+          user: { id: new TextEncoder().encode(document.body.dataset.userId || "user"), name: document.body.dataset.userEmail || "user", displayName: document.body.dataset.userName || "User" },
+          pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
+          authenticatorSelection: { residentKey: "preferred", userVerification: "preferred" },
+          timeout: 60000, attestation: "none",
+        } });
+        const encode = (value) => btoa(String.fromCharCode(...new Uint8Array(value))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+        await settingsJson("/api/passkeys/register", { method: "POST", body: JSON.stringify({
+          challenge: challenge.challenge, credential_id: credential.id, label: prompt("Name this passkey") || "Passkey", public_key_cose: encode(credential.response.attestationObject),
+        }) });
+        location.reload();
+      })().catch((error) => toast(error.message));
+    }
+    if (target.dataset.deletePasskey) settingsJson("/api/passkeys/" + encodeURIComponent(target.dataset.deletePasskey), { method: "DELETE" }).then(() => location.reload()).catch((error) => toast(error.message));
+    if (target.dataset.renamePasskey) {
+      const label = prompt("Passkey name");
+      if (label) settingsJson("/api/passkeys/" + encodeURIComponent(target.dataset.renamePasskey), { method: "PUT", body: JSON.stringify({ label }) }).then(() => location.reload()).catch((error) => toast(error.message));
+    }
+    const deletes = [
+      ["revokeApiKey", "/api/settings/api-keys/", loadApiKeys],
+      ["revokeDeviceKey", "/api/settings/app-passwords/", loadAppPasswords],
+      ["revokeSession", "/api/settings/sessions/", loadSessionSettings],
+      ["deleteAlias", "/api/settings/aliases/", loadAliasSettings],
+    ];
+    for (const [key, endpoint, refresh] of deletes) {
+      if (target.dataset[key]) settingsJson(endpoint + encodeURIComponent(target.dataset[key]), { method: "DELETE" }).then(refresh).catch((error) => toast(error.message));
+    }
+    if (target.id === "api-key-copy") navigator.clipboard?.writeText(document.getElementById("api-key-once")?.textContent || "").then(() => toast("Copied"));
+    if (target.id === "app-password-copy") navigator.clipboard?.writeText(document.getElementById("app-password-once")?.textContent || "").then(() => toast("Copied"));
+    if (target.id === "recovery-copy") navigator.clipboard?.writeText(document.getElementById("recovery-codes")?.textContent || "").then(() => toast("Copied"));
+  });
 
   async function updateMailBadges() {
     const mailboxId = document.body.dataset.mailboxId;
@@ -1893,6 +2211,7 @@
         document.body.dataset.shortcuts = enabled ? "on" : "off";
         localStorage.setItem("mg_shortcuts_enabled", enabled ? "1" : "0");
       }
+      if (preferences?.notifications_enabled) startDesktopNotifications();
     })
     .catch(() => {});
 })();

@@ -26,7 +26,7 @@ pub mod shell;
 
 pub use admin::{render_admin_page, render_admin_section_page};
 pub use calendar::render_calendar_page;
-pub use compose::{ComposePrefill, render_compose_page};
+pub use compose::{ComposeAlias, ComposePrefill, render_compose_page};
 pub use contacts::render_contacts_page;
 pub use drive::render_drive_page;
 pub use mail::{render_inbox_page, render_message_page, render_search_page};

@@ -20,6 +20,7 @@ pub mod search;
 pub mod secret_box;
 pub mod seed;
 pub mod threading;
+pub mod trash;
 pub mod views;
 
 #[cfg(feature = "workers")]

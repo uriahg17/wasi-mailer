@@ -89,7 +89,8 @@ pub async fn search_messages_scoped(
         "SELECT m.id, m.mailbox_id, m.folder_id, f.slug AS folder_slug, m.thread_id,
                 m.sender_name, m.sender_address, m.subject, m.snippet,
                 m.is_read, m.is_starred, m.snoozed_until, m.received_at,
-                (SELECT COUNT(*) FROM attachments a WHERE a.message_id = m.id) AS attachment_count
+                (SELECT COUNT(*) FROM attachments a WHERE a.message_id = m.id) AS attachment_count,
+                (SELECT COUNT(*) FROM messages mt WHERE mt.mailbox_id = m.mailbox_id AND mt.thread_id = m.thread_id) AS thread_count
          FROM messages_fts fts
          JOIN messages m ON m.id = fts.message_id
          JOIN folders f ON f.id = m.folder_id
@@ -110,6 +111,7 @@ pub async fn search_messages_scoped(
             folder_id: row.text("folder_id")?,
             folder_slug: row.text("folder_slug")?,
             thread_id: row.text("thread_id")?,
+            thread_count: u64::try_from(row.i64("thread_count")?).unwrap_or(1),
             sender_name: row.text("sender_name")?,
             sender_address: row.text("sender_address")?,
             subject: row.text("subject")?,

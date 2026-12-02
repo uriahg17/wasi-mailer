@@ -2,7 +2,7 @@
 
 use gol::db::Migration;
 
-/// Embedded forward-only migrations (`0001`–`0012`) for `mail-gol`.
+/// Embedded forward-only migrations (`0001`–`0013`) for `mail-gol`.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: "0001",
@@ -1439,6 +1439,86 @@ CREATE TABLE IF NOT EXISTS ai_usage (
     created_at BIGINT NOT NULL,
     INDEX idx_ai_usage_created (created_at DESC),
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+);
+",
+        ),
+    },
+    Migration {
+        version: "0013",
+        name: "settings_contracts",
+        sqlite_sql: r"
+ALTER TABLE api_keys ADD COLUMN kind TEXT NOT NULL DEFAULT 'personal';
+ALTER TABLE api_keys ADD COLUMN scopes TEXT NOT NULL DEFAULT '';
+ALTER TABLE api_keys ADD COLUMN mailbox_ids TEXT;
+CREATE INDEX IF NOT EXISTS idx_api_keys_kind ON api_keys(user_id, kind, created_at DESC);
+
+ALTER TABLE auto_replies ADD COLUMN once_per_days INTEGER NOT NULL DEFAULT 4;
+ALTER TABLE auto_reply_deliveries ADD COLUMN sender_address TEXT;
+ALTER TABLE auto_reply_deliveries ADD COLUMN last_sent_at INTEGER NOT NULL DEFAULT 0;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_auto_reply_sender ON auto_reply_deliveries(mailbox_id, sender_address);
+",
+        postgres_sql: Some(
+            r"
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'personal';
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS scopes TEXT NOT NULL DEFAULT '';
+ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS mailbox_ids TEXT;
+CREATE INDEX IF NOT EXISTS idx_api_keys_kind ON api_keys(user_id, kind, created_at DESC);
+
+ALTER TABLE auto_replies ADD COLUMN IF NOT EXISTS once_per_days INTEGER NOT NULL DEFAULT 4;
+ALTER TABLE auto_reply_deliveries ADD COLUMN IF NOT EXISTS sender_address TEXT;
+ALTER TABLE auto_reply_deliveries ADD COLUMN IF NOT EXISTS last_sent_at BIGINT NOT NULL DEFAULT 0;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_auto_reply_sender ON auto_reply_deliveries(mailbox_id, sender_address);
+",
+        ),
+        mysql_sql: Some(
+            r"
+ALTER TABLE api_keys ADD COLUMN kind VARCHAR(32) NOT NULL DEFAULT 'personal';
+ALTER TABLE api_keys ADD COLUMN scopes VARCHAR(512) NOT NULL DEFAULT '';
+ALTER TABLE api_keys ADD COLUMN mailbox_ids TEXT NULL;
+CREATE INDEX idx_api_keys_kind ON api_keys(user_id, kind, created_at DESC);
+
+ALTER TABLE auto_replies ADD COLUMN once_per_days INT NOT NULL DEFAULT 4;
+ALTER TABLE auto_reply_deliveries ADD COLUMN sender_address VARCHAR(255) NULL;
+ALTER TABLE auto_reply_deliveries ADD COLUMN last_sent_at BIGINT NOT NULL DEFAULT 0;
+CREATE UNIQUE INDEX idx_auto_reply_sender ON auto_reply_deliveries(mailbox_id, sender_address);
+",
+        ),
+    },
+    Migration {
+        version: "0014",
+        name: "realtime_notifications",
+        sqlite_sql: r"
+CREATE TABLE IF NOT EXISTS realtime_events (
+    id TEXT PRIMARY KEY NOT NULL,
+    mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    timestamp INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_realtime_events_mailbox_time ON realtime_events(mailbox_id, timestamp);
+",
+        postgres_sql: Some(
+            r"
+CREATE TABLE IF NOT EXISTS realtime_events (
+    id TEXT PRIMARY KEY NOT NULL,
+    mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    timestamp BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_realtime_events_mailbox_time ON realtime_events(mailbox_id, timestamp);
+",
+        ),
+        mysql_sql: Some(
+            r"
+CREATE TABLE IF NOT EXISTS realtime_events (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    mailbox_id VARCHAR(64) NOT NULL,
+    event_type VARCHAR(128) NOT NULL,
+    payload_json LONGTEXT NOT NULL,
+    timestamp BIGINT NOT NULL,
+    INDEX idx_realtime_events_mailbox_time (mailbox_id, timestamp),
+    FOREIGN KEY (mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE
 );
 ",
         ),

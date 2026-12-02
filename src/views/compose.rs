@@ -10,6 +10,8 @@ use html_escape::encode_text;
 pub struct ComposePrefill {
     /// Selected From mailbox ID.
     pub mailbox_id: String,
+    /// Selected alias ID, if composing from a mailbox alias.
+    pub alias_id: Option<String>,
     /// To recipients.
     pub to: String,
     /// Cc recipients.
@@ -24,11 +26,25 @@ pub struct ComposePrefill {
     pub in_reply_to: Option<String>,
 }
 
+/// Alias available as a sender identity during composition.
+#[derive(Debug, Clone)]
+pub struct ComposeAlias {
+    /// Alias identifier.
+    pub id: String,
+    /// Owning mailbox identifier.
+    pub mailbox_id: String,
+    /// Sender address.
+    pub address: String,
+    /// Optional sender display name.
+    pub display_name: String,
+}
+
 /// Renders the Compose editor.
 #[must_use]
 pub fn render_compose_page(
     ctx: &ShellContext<'_>,
     sendable_mailboxes: &[MailboxSummary],
+    aliases: &[ComposeAlias],
     prefill: &ComposePrefill,
     error: Option<&str>,
 ) -> String {
@@ -41,7 +57,7 @@ pub fn render_compose_page(
     };
     let mut from_opts = String::new();
     for mb in sendable_mailboxes {
-        let sel = if mb.id == prefill.mailbox_id {
+        let sel = if mb.id == prefill.mailbox_id && prefill.alias_id.is_none() {
             " selected"
         } else {
             ""
@@ -50,6 +66,24 @@ pub fn render_compose_page(
             r#"<option value="{}"{sel}>{}</option>"#,
             encode_text(&mb.id),
             encode_text(&mb.address)
+        ));
+    }
+    for alias in aliases {
+        let sel = if prefill.alias_id.as_deref() == Some(alias.id.as_str()) {
+            " selected"
+        } else {
+            ""
+        };
+        let name = if alias.display_name.is_empty() {
+            alias.address.clone()
+        } else {
+            format!("{} <{}>", alias.display_name, alias.address)
+        };
+        from_opts.push_str(&format!(
+            r#"<option value="alias:{}" data-mailbox-id="{}"{sel}>{}</option>"#,
+            encode_text(&alias.id),
+            encode_text(&alias.mailbox_id),
+            encode_text(&name)
         ));
     }
     let reply_input = prefill

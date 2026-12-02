@@ -31,6 +31,7 @@ hex = "0.4"
 hmac = "0.12"
 html-escape = "0.2"
 http = "1.4"
+qrcodegen = "1.8"
 mail-builder = { version = "0.4", default-features = false }
 mail-parser = { version = "0.11", default-features = false }
 serde = { version = "1", features = ["derive"] }

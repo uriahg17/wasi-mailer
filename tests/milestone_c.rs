@@ -7,10 +7,14 @@ use std::sync::Arc;
 use bytes::Bytes;
 use gol::db::sqlite::SqliteDatabase;
 use gol::db::{Database, SqlValue, run_migrations};
+use gol::mail::MemoryMailTransport;
 use gol::queue::{MemoryQueue, QueueProducer};
 use gol::storage::{MemoryObjectStore, ObjectStore};
 use mail_gol::access::{MailboxPermission, resolve_mailbox_scope};
-use mail_gol::inbound::{INBOUND_QUEUE_NAME, InboundConsumer, InboundJob, ingest_raw_email};
+use mail_gol::inbound::{
+    INBOUND_QUEUE_NAME, InboundConsumer, InboundJob, ingest_raw_email,
+    process_inbound_job_with_transport,
+};
 use mail_gol::repo::{MailView, get_attachment, get_message_detail, list_messages};
 use mail_gol::schema::MIGRATIONS;
 use mail_gol::seed::seed_demo_data;
@@ -55,6 +59,97 @@ async fn setup() -> (Arc<SqliteDatabase>, Arc<MemoryObjectStore>, MemoryQueue) {
     let _ = run_migrations(db.as_ref(), MIGRATIONS).await;
     let _ = seed_demo_data(db.as_ref(), store.as_ref()).await;
     (db, store, MemoryQueue::new())
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "fixture failures need contextual test diagnostics"
+)]
+async fn auto_reply_sends_once_per_window_and_skips_automated_mail() {
+    let (db, store, _) = setup().await;
+    let transport = MemoryMailTransport::new();
+    db.execute(
+        "INSERT INTO auto_replies
+         (mailbox_id, enabled, subject, body_text, once_per_days, updated_at)
+         VALUES ('mb_alice', 1, 'Out of office', 'I will reply soon.', 4, 1764675000)",
+        &[],
+    )
+    .await
+    .expect("enable auto-reply");
+
+    async fn deliver(
+        db: &SqliteDatabase,
+        store: &MemoryObjectStore,
+        transport: &MemoryMailTransport,
+        id: &str,
+        sender: &str,
+        extra_headers: &str,
+    ) {
+        let raw = format!(
+            "From: Sender <{sender}>\r\nTo: alice@example.test\r\nSubject: message {id}\r\nMessage-ID: <{id}@sender.test>\r\n{extra_headers}\r\nbody\r\n"
+        );
+        let raw_storage_key = format!("inbound/settings-auto-reply-{id}.eml");
+        store
+            .put(&raw_storage_key, Bytes::from(raw), Some("message/rfc822"))
+            .await
+            .expect("store inbound message");
+        let job = InboundJob {
+            idempotency_key: format!("settings-auto-reply-{id}"),
+            envelope_from: sender.to_owned(),
+            envelope_to: "alice@example.test".to_owned(),
+            raw_storage_key,
+            received_at: 1_764_675_000,
+        };
+        process_inbound_job_with_transport(db, store, &job, Some(transport))
+            .await
+            .expect("process inbound message");
+    }
+
+    deliver(
+        db.as_ref(),
+        store.as_ref(),
+        &transport,
+        "first",
+        "sender@outside.test",
+        "",
+    )
+    .await;
+    deliver(
+        db.as_ref(),
+        store.as_ref(),
+        &transport,
+        "second",
+        "sender@outside.test",
+        "",
+    )
+    .await;
+    assert_eq!(
+        transport.sent_messages().expect("sent mail").len(),
+        1,
+        "one sender should receive at most one reply during the repeat window"
+    );
+
+    for (id, sender, header) in [
+        (
+            "list",
+            "list-member@outside.test",
+            "List-Id: <updates.example.test>\r\n",
+        ),
+        ("bulk", "bulk-member@outside.test", "Precedence: bulk\r\n"),
+        (
+            "auto",
+            "automated@outside.test",
+            "Auto-Submitted: auto-generated\r\n",
+        ),
+    ] {
+        deliver(db.as_ref(), store.as_ref(), &transport, id, sender, header).await;
+    }
+    assert_eq!(
+        transport.sent_messages().expect("sent mail").len(),
+        1,
+        "list, bulk, and auto-submitted messages must not trigger replies"
+    );
 }
 
 #[tokio::test]

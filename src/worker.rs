@@ -4,7 +4,8 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use gol::db::d1::D1Adapter;
-use gol::mail::MemoryMailTransport;
+use gol::error::{GolError, Result};
+use gol::mail::{MailTransport, OutboundEmail, SendReceipt};
 use gol::queue::{QueueOutcome, WorkersQueueProducer};
 use gol::rate_limit::MemoryRateLimiter;
 use gol::realtime::MemoryEventBus;
@@ -12,8 +13,37 @@ use gol::runtime::workers::handle_worker_request;
 use gol::storage::r2::R2Store;
 use worker::MessageExt;
 
-use crate::inbound::{InboundJob, ingest_raw_email, process_inbound_job};
+use crate::inbound::{InboundJob, ingest_raw_email, process_inbound_job_with_transport};
 use crate::routes::{AppState, Clock, build_router};
+
+struct WorkersMailTransport(worker::SendEmail);
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl MailTransport for WorkersMailTransport {
+    async fn send(&self, email: OutboundEmail) -> Result<SendReceipt> {
+        let raw_mime = String::from_utf8_lossy(&email.raw_mime);
+        let mut provider_message_id = None;
+        for recipient in &email.envelope_to {
+            let message = worker::EmailMessage::new(&email.envelope_from, recipient, &raw_mime)
+                .map_err(|error| {
+                    GolError::Internal(format!("create worker email failed: {error:?}"))
+                })?;
+            let receipt = self.0.send(&message).await.map_err(|error| {
+                GolError::Internal(format!("send worker email failed: {error:?}"))
+            })?;
+            provider_message_id = Some(receipt.message_id());
+        }
+        let Some(provider_message_id) = provider_message_id else {
+            return Err(GolError::BadRequest(
+                "outbound email must have at least one recipient".to_owned(),
+            ));
+        };
+        Ok(SendReceipt {
+            provider_message_id,
+        })
+    }
+}
 
 struct WorkersClock;
 
@@ -37,10 +67,11 @@ pub async fn fetch(
         .ok()
         .map(|value| value.to_string())
         .or_else(|| env.var("APP_SECRET").ok().map(|value| value.to_string()));
+    let mail_transport = Arc::new(WorkersMailTransport(env.send_email("OUTBOUND_EMAIL")?));
     let state = Arc::new(AppState {
         db: Arc::new(D1Adapter::new(d1)),
         store: Arc::new(R2Store::new(bucket)),
-        mail_transport: Arc::new(MemoryMailTransport::new()),
+        mail_transport,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(WorkersClock),
@@ -89,6 +120,7 @@ pub async fn queue(
 ) -> worker::Result<()> {
     let db = D1Adapter::new(env.d1("DB")?);
     let store = R2Store::new(env.bucket("BUCKET")?);
+    let mail_transport = WorkersMailTransport(env.send_email("OUTBOUND_EMAIL")?);
 
     for msg in batch.messages()? {
         let payload_str = msg
@@ -100,7 +132,7 @@ pub async fn queue(
             msg.ack();
             continue;
         };
-        match process_inbound_job(&db, &store, &job).await {
+        match process_inbound_job_with_transport(&db, &store, &job, Some(&mail_transport)).await {
             Ok(QueueOutcome::Ack | QueueOutcome::DeadLetter { .. }) => msg.ack(),
             Ok(QueueOutcome::Retry { .. }) | Err(_) => msg.retry(),
         }
