@@ -22,9 +22,12 @@ wasip2 = ["gol/wasip2"]
 
 [dependencies]
 ammonia = "4"
+aes-gcm = "0.10"
 async-trait = "0.1"
+base64 = "0.22"
 bytes = "1.11"
 gol = { path = "../gol", default-features = false }
+hex = "0.4"
 hmac = "0.12"
 html-escape = "0.2"
 http = "1.4"
@@ -33,6 +36,7 @@ mail-parser = { version = "0.11", default-features = false }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha1 = "0.10"
+sha2 = "0.10"
 subtle = "2"
 tracing = "0.1"
 

@@ -2,6 +2,7 @@
 
 use bytes::Bytes;
 use gol::authz::require;
+use gol::db::SqlDialect;
 use gol::db::{Database, SqlValue};
 use gol::error::{GolError, Result};
 use gol::queue::MemoryQueue;
@@ -36,6 +37,58 @@ pub struct BackupDocument {
     pub domain_branding: Vec<BackupBranding>,
     /// Contacts rows.
     pub contacts: Vec<BackupContact>,
+    /// Application setting rows.
+    #[serde(default)]
+    pub app_settings: Vec<BackupAppSetting>,
+    /// Security and administrative activity rows.
+    #[serde(default)]
+    pub audit_logs: Vec<BackupAuditLog>,
+    /// Per-user preference rows.
+    #[serde(default)]
+    pub user_preferences: Vec<BackupUserPreferences>,
+}
+
+/// Serialized application setting row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupAppSetting {
+    /// Setting key.
+    pub key: String,
+    /// Setting value.
+    pub value: String,
+    /// Update timestamp.
+    pub updated_at: i64,
+}
+
+/// Serialized audit event row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupAuditLog {
+    /// Audit event ID.
+    pub id: String,
+    /// Optional actor user ID.
+    pub actor_user_id: Option<String>,
+    /// Action key.
+    pub action: String,
+    /// Optional target type.
+    pub target_type: Option<String>,
+    /// Optional target ID.
+    pub target_id: Option<String>,
+    /// JSON event metadata.
+    pub meta_json: String,
+    /// Optional source IP.
+    pub ip: Option<String>,
+    /// Creation timestamp.
+    pub created_at: i64,
+}
+
+/// Serialized user-preference row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupUserPreferences {
+    /// User ID.
+    pub user_id: String,
+    /// JSON preference document.
+    pub prefs_json: String,
+    /// Update timestamp.
+    pub updated_at: i64,
 }
 
 /// Serialized domain row.
@@ -337,6 +390,59 @@ pub async fn export_backup(
         });
     }
 
+    let mut app_settings = Vec::new();
+    let app_settings_query = match db.dialect() {
+        SqlDialect::Mysql => {
+            "SELECT `key` AS setting_key, `value` AS setting_value, updated_at FROM app_settings ORDER BY `key`"
+        }
+        SqlDialect::Sqlite | SqlDialect::Postgres => {
+            "SELECT key AS setting_key, value AS setting_value, updated_at FROM app_settings ORDER BY key"
+        }
+    };
+    for r in db.query(app_settings_query, &[]).await? {
+        app_settings.push(BackupAppSetting {
+            key: r.text("setting_key")?,
+            value: r.text("setting_value")?,
+            updated_at: r.i64("updated_at")?,
+        });
+    }
+
+    let mut audit_logs = Vec::new();
+    for r in db
+        .query(
+            "SELECT id, actor_user_id, action, target_type, target_id, meta_json, ip, created_at
+             FROM audit_logs ORDER BY created_at ASC, id ASC",
+            &[],
+        )
+        .await?
+    {
+        audit_logs.push(BackupAuditLog {
+            id: r.text("id")?,
+            actor_user_id: r.opt_text("actor_user_id")?,
+            action: r.text("action")?,
+            target_type: r.opt_text("target_type")?,
+            target_id: r.opt_text("target_id")?,
+            meta_json: r.text("meta_json")?,
+            ip: r.opt_text("ip")?,
+            created_at: r.i64("created_at")?,
+        });
+    }
+
+    let mut user_preferences = Vec::new();
+    for r in db
+        .query(
+            "SELECT user_id, prefs_json, updated_at FROM user_preferences ORDER BY user_id",
+            &[],
+        )
+        .await?
+    {
+        user_preferences.push(BackupUserPreferences {
+            user_id: r.text("user_id")?,
+            prefs_json: r.text("prefs_json")?,
+            updated_at: r.i64("updated_at")?,
+        });
+    }
+
     Ok(BackupDocument {
         format_version: 1,
         exported_at: now_unix,
@@ -348,6 +454,9 @@ pub async fn export_backup(
         messages,
         domain_branding,
         contacts,
+        app_settings,
+        audit_logs,
+        user_preferences,
     })
 }
 
@@ -495,6 +604,83 @@ pub async fn restore_backup(
                 SqlValue::from(c.email.clone()),
                 SqlValue::from(c.created_at),
                 SqlValue::from(c.updated_at),
+            ],
+        )
+        .await?;
+        restored += 1;
+    }
+
+    for setting in &doc.app_settings {
+        let insert = match db.dialect() {
+            SqlDialect::Mysql => {
+                "INSERT IGNORE INTO app_settings (`key`, `value`, updated_at) VALUES (?, ?, ?)"
+            }
+            SqlDialect::Sqlite => {
+                "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)"
+            }
+            SqlDialect::Postgres => {
+                "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT (key) DO NOTHING"
+            }
+        };
+        db.execute(
+            insert,
+            &[
+                SqlValue::from(setting.key.as_str()),
+                SqlValue::from(setting.value.as_str()),
+                SqlValue::from(setting.updated_at),
+            ],
+        )
+        .await?;
+        restored += 1;
+    }
+
+    for event in &doc.audit_logs {
+        let insert = match db.dialect() {
+            SqlDialect::Mysql => {
+                "INSERT IGNORE INTO audit_logs (id, actor_user_id, action, target_type, target_id, meta_json, ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            }
+            SqlDialect::Sqlite => {
+                "INSERT OR IGNORE INTO audit_logs (id, actor_user_id, action, target_type, target_id, meta_json, ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)"
+            }
+            SqlDialect::Postgres => {
+                "INSERT INTO audit_logs (id, actor_user_id, action, target_type, target_id, meta_json, ip, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT (id) DO NOTHING"
+            }
+        };
+        db.execute(
+            insert,
+            &[
+                SqlValue::from(event.id.as_str()),
+                SqlValue::from(event.actor_user_id.clone()),
+                SqlValue::from(event.action.as_str()),
+                SqlValue::from(event.target_type.clone()),
+                SqlValue::from(event.target_id.clone()),
+                SqlValue::from(event.meta_json.as_str()),
+                SqlValue::from(event.ip.clone()),
+                SqlValue::from(event.created_at),
+            ],
+        )
+        .await?;
+        restored += 1;
+    }
+
+    for preferences in &doc.user_preferences {
+        let insert = match db.dialect() {
+            SqlDialect::Mysql => {
+                "INSERT IGNORE INTO user_preferences (user_id, prefs_json, updated_at) VALUES (?, ?, ?)"
+            }
+            SqlDialect::Sqlite => {
+                "INSERT OR IGNORE INTO user_preferences (user_id, prefs_json, updated_at) VALUES (?, ?, ?)"
+            }
+            SqlDialect::Postgres => {
+                "INSERT INTO user_preferences (user_id, prefs_json, updated_at) VALUES (?, ?, ?) ON CONFLICT (user_id) DO NOTHING"
+            }
+        };
+        db.execute(
+            insert,
+            &[
+                SqlValue::from(preferences.user_id.as_str()),
+                SqlValue::from(preferences.prefs_json.as_str()),
+                SqlValue::from(preferences.updated_at),
             ],
         )
         .await?;

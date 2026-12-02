@@ -47,6 +47,7 @@ async fn setup_app() -> TestApp {
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(FixedClock(1_764_730_000)),
         secure_cookies: false,
+        secret_key: mail_gol::secret_box::key_from_secret(None),
         allowed_origins: vec!["http://localhost:8787".to_owned()],
     });
     let router = build_router(state).ok().unwrap_or_default();
@@ -66,7 +67,7 @@ async fn login(app: &TestApp, email: &str) -> String {
 
 #[test]
 fn all_migrations_ship_sqlite_postgres_and_mysql_dialects() {
-    assert_eq!(MIGRATIONS.len(), 8);
+    assert_eq!(MIGRATIONS.len(), 10);
     for m in MIGRATIONS {
         assert!(
             !m.sqlite_sql.trim().is_empty(),

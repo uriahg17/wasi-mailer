@@ -815,42 +815,108 @@
     inp.focus();
 
     let mailboxes = [];
+    let folders = [];
     try {
-      const r = await fetch("/api/mailboxes");
-      const d = await r.json();
-      mailboxes = d.mailboxes || [];
+      const [mailboxResponse, folderResponse] = await Promise.all([
+        fetch("/api/mailboxes"),
+        fetch("/api/folders"),
+      ]);
+      mailboxes = (await mailboxResponse.json()).mailboxes || [];
+      folders = (await folderResponse.json()).folders || [];
     } catch {
       mailboxes = [];
+      folders = [];
     }
-    const base = [
-      { label: "All Mailboxes", sub: "Unified inbox", href: "/inbox?folder=inbox" },
+    const navigation = [
+      { label: "Inbox", sub: "Navigation", href: "/inbox", hint: "g i" },
+      { label: "Starred", sub: "Navigation", href: "/starred", hint: "g s" },
+      { label: "Snoozed", sub: "Navigation", href: "/snoozed", hint: "g z" },
+      { label: "Scheduled", sub: "Navigation", href: "/scheduled", hint: "g x" },
+      { label: "Sent", sub: "Navigation", href: "/sent", hint: "" },
+      { label: "Drafts", sub: "Navigation", href: "/drafts", hint: "g d" },
+      { label: "Archive", sub: "Navigation", href: "/archived", hint: "g a" },
+      { label: "Spam", sub: "Navigation", href: "/spam", hint: "g !" },
+      { label: "Trash", sub: "Navigation", href: "/trash", hint: "g t" },
+      { label: "Contacts", sub: "Navigation", href: "/contacts", hint: "g c" },
+      { label: "Calendar", sub: "Navigation", href: "/calendar", hint: "g k" },
+      { label: "Drive", sub: "Navigation", href: "/drive", hint: "g f" },
+      { label: "Settings", sub: "Navigation", href: "/settings", hint: "g ," },
+      { label: "All mailboxes", sub: "Mailboxes", href: "/inbox", hint: "" },
+      ...folders
+        .filter((folder) => !folder.system_role)
+        .map((folder) => ({
+          label: folder.name,
+          sub: "Folders",
+          href: "/folders/" + encodeURIComponent(folder.slug) + "?mailbox_id=" + encodeURIComponent(folder.mailbox_id),
+          hint: "",
+        })),
+    ];
+    if (document.querySelector('.nav-link[href="/admin"]')) {
+      navigation.push(
+        ...[
+          ["Admin", "/admin"],
+          ["General settings", "/general"],
+          ["Branding", "/branding"],
+          ["Accounts", "/accounts"],
+          ["Domains", "/domains"],
+          ["Mailboxes", "/mailboxes"],
+          ["Routing", "/routing"],
+          ["Webhooks", "/webhooks"],
+          ["Spam filter", "/spam-filter"],
+          ["Backups", "/backups"],
+          ["Activity", "/activity"],
+          ["API keys", "/api-keys"],
+          ["AI agent", "/agent"],
+          ["Licenses", "/licenses"],
+        ].map(([label, href]) => ({ label, sub: "Admin", href, hint: "" }))
+      );
+    }
+    const actions = [
+      { label: "Compose message", sub: "Actions", href: "/compose", hint: "c" },
+      { label: "Search mail", sub: "Actions", href: "/search", hint: "/" },
+      { label: "Create folder", sub: "Actions", action: "create-folder", hint: "" },
+      { label: "Keyboard shortcuts", sub: "Actions", action: "shortcuts", hint: "?" },
+    ];
+    const mailboxItems = [
+      { label: "All Mailboxes", sub: "Mailboxes", href: "/inbox", hint: "" },
       ...mailboxes.map((mb) => ({
         label: mb.address,
-        sub: "Switch mailbox",
-        href: "/inbox?folder=inbox&mailbox_id=" + encodeURIComponent(mb.id),
+        sub: "Mailboxes",
+        href: "/inbox?mailbox_id=" + encodeURIComponent(mb.id),
+        hint: "",
       })),
-      { label: "Compose new message", sub: "Action", href: "/compose" },
-      { label: "Contacts", sub: "Workspace", href: "/contacts" },
-      { label: "Calendar", sub: "Workspace", href: "/calendar" },
-      { label: "Drive", sub: "Workspace", href: "/drive" },
-      { label: "Settings", sub: "Preferences", href: "/settings" },
     ];
     const render = () => {
-      const q = inp.value.trim().toLowerCase().replace(/^[@>]/, "");
+      const raw = inp.value.trim().toLowerCase();
+      const mailboxMode = raw.startsWith("@");
+      const actionMode = raw.startsWith(">");
+      const q = raw.replace(/^[@>]/, "").trim();
+      const base = mailboxMode ? mailboxItems : actionMode ? actions : [...navigation, ...actions, ...mailboxItems.slice(1)];
       paletteItems = base.filter((it) => (it.label + " " + it.sub).toLowerCase().includes(q));
       if (paletteIdx >= paletteItems.length) paletteIdx = 0;
-      res.innerHTML = paletteItems
-        .map(
-          (it, idx) =>
+      const groups = [];
+      paletteItems.forEach((item, idx) => {
+        const group = item.sub || "Navigation";
+        let section = groups.find((entry) => entry.name === group);
+        if (!section) {
+          section = { name: group, items: [] };
+          groups.push(section);
+        }
+        section.items.push({ ...item, idx });
+      });
+      res.innerHTML = groups
+        .map((group) =>
+          '<div class="palette-category"><div class="palette-category-label">' +
+          esc(group.name) +
+          "</div>" +
+          group.items.map((it) =>
             '<button type="button" class="modal-item' +
-            (idx === paletteIdx ? " focused" : "") +
-            '" data-pal-idx="' +
-            idx +
-            '"><span>' +
-            esc(it.label) +
-            '</span><span class="drive-file-meta">' +
-            esc(it.sub) +
-            "</span></button>"
+            (it.idx === paletteIdx ? " focused" : "") +
+            '" data-pal-idx="' + it.idx + '"><span>' + esc(it.label) + "</span>" +
+            (it.hint ? "<kbd>" + esc(it.hint) + "</kbd>" : "") +
+            "</button>"
+          ).join("") +
+          "</div>"
         )
         .join("");
     };
@@ -858,17 +924,84 @@
     inp.onkeydown = (e) => {
       if (e.key === "ArrowDown") { e.preventDefault(); paletteIdx = (paletteIdx + 1) % Math.max(1, paletteItems.length); render(); }
       else if (e.key === "ArrowUp") { e.preventDefault(); paletteIdx = (paletteIdx - 1 + paletteItems.length) % Math.max(1, paletteItems.length); render(); }
-      else if (e.key === "Enter" && paletteItems[paletteIdx]) { e.preventDefault(); m.classList.remove("open"); pjaxNavigate(paletteItems[paletteIdx].href); }
+      else if (e.key === "Enter" && paletteItems[paletteIdx]) { e.preventDefault(); runPaletteItem(paletteItems[paletteIdx]); }
       else if (e.key === "Escape") m.classList.remove("open");
     };
     res.onclick = (e) => {
       const b = e.target.closest("[data-pal-idx]");
-      if (b && paletteItems[Number(b.dataset.palIdx)]) {
-        m.classList.remove("open");
-        pjaxNavigate(paletteItems[Number(b.dataset.palIdx)].href);
-      }
+      if (b && paletteItems[Number(b.dataset.palIdx)]) runPaletteItem(paletteItems[Number(b.dataset.palIdx)]);
+    };
+    res.onmouseover = (e) => {
+      const b = e.target.closest("[data-pal-idx]");
+      if (!b) return;
+      const next = Number(b.dataset.palIdx);
+      if (next === paletteIdx) return;
+      res.querySelector('[data-pal-idx="' + paletteIdx + '"]')?.classList.remove("focused");
+      paletteIdx = next;
+      b.classList.add("focused");
     };
     render();
+  }
+
+  function runPaletteItem(item) {
+    document.getElementById("palette-modal")?.classList.remove("open");
+    if (item.action === "create-folder") {
+      document.getElementById("folder-create-modal")?.classList.add("open");
+    } else if (item.action === "shortcuts") {
+      openShortcuts();
+    } else if (item.href) {
+      pjaxNavigate(item.href);
+    }
+  }
+
+  function openShortcuts() {
+    const modal = document.getElementById("shortcuts-modal");
+    const toggle = document.getElementById("shortcuts-enabled");
+    const filter = document.getElementById("shortcuts-filter");
+    if (!modal) return;
+    if (toggle) toggle.checked = document.body.dataset.shortcuts !== "off";
+    if (filter) {
+      filter.value = "";
+      filter.oninput = () => {
+        const query = filter.value.trim().toLowerCase();
+        document.querySelectorAll(".shortcut-grid section").forEach((section) => {
+          const entries = Array.from(section.querySelectorAll("p"));
+          entries.forEach((entry) => {
+            entry.hidden = !entry.textContent.toLowerCase().includes(query);
+          });
+          section.hidden = entries.every((entry) => entry.hidden);
+        });
+      };
+      filter.focus();
+    }
+    modal.classList.add("open");
+  }
+
+  let pendingSnoozeIds = [];
+  function openSnoozeMenu(anchor, ids) {
+    document.querySelector(".snooze-menu")?.remove();
+    pendingSnoozeIds = ids;
+    const menu = document.createElement("div");
+    menu.className = "snooze-menu";
+    menu.innerHTML =
+      '<button data-snooze-seconds="10800">Later today</button>' +
+      '<button data-snooze-seconds="86400">Tomorrow morning</button>' +
+      '<button data-snooze-seconds="604800">Next week</button>' +
+      '<button data-snooze-custom>Pick date and time…</button>';
+    document.body.append(menu);
+    const anchorRect = anchor.getBoundingClientRect();
+    const menuRect = menu.getBoundingClientRect();
+    const left = Math.max(
+      8,
+      Math.min(anchorRect.right - menuRect.width, window.innerWidth - menuRect.width - 8)
+    );
+    const below = anchorRect.bottom + 6;
+    const top =
+      below + menuRect.height <= window.innerHeight - 8
+        ? below
+        : Math.max(8, anchorRect.top - menuRect.height - 6);
+    menu.style.left = `${left}px`;
+    menu.style.top = `${top}px`;
   }
 
   let searchGlobal = false;
@@ -961,10 +1094,31 @@
   function initPage() {
     formatTimestamps();
     syncBulkToolbar();
+    updateMailBadges();
     initFantasticalCalendar();
     initCrmContacts();
     initDrive();
     initAdmin();
+  }
+
+  async function updateMailBadges() {
+    const mailboxId = document.body.dataset.mailboxId;
+    const query = mailboxId ? "?mailbox_id=" + encodeURIComponent(mailboxId) : "";
+    try {
+      const response = await fetch("/api/messages/counts" + query);
+      if (!response.ok) return;
+      const counts = await response.json();
+      document.querySelectorAll("[data-view-count]").forEach((badge) => {
+        const value = counts[badge.dataset.viewCount];
+        badge.textContent = value > 0 ? String(value) : "";
+      });
+      document.querySelectorAll("[data-folder-count]").forEach((badge) => {
+        const value = counts.folders?.[badge.dataset.folderCount] || 0;
+        badge.textContent = value > 0 ? String(value) : "";
+      });
+    } catch {
+      return;
+    }
   }
 
   /* Global Delegated Event Listeners */
@@ -1114,6 +1268,11 @@
       openPalette();
       return;
     }
+    if (e.target.closest("[data-open-shortcuts]")) {
+      if (userPop) userPop.classList.remove("open");
+      openShortcuts();
+      return;
+    }
     if (e.target.closest("[data-open-search-local]")) {
       openSearchModal(false);
       return;
@@ -1164,6 +1323,131 @@
       return;
     }
 
+    const snoozePreset = e.target.closest("[data-snooze-seconds]");
+    const snoozeCustom = e.target.closest("[data-snooze-custom]");
+    if (snoozePreset || snoozeCustom) {
+      let until = Math.floor(Date.now() / 1000) + Number(snoozePreset?.dataset.snoozeSeconds || 0);
+      if (snoozeCustom) {
+        const value = prompt("Snooze until (YYYY-MM-DD HH:MM)");
+        if (!value) return;
+        const parsed = Date.parse(value.replace(" ", "T"));
+        if (!Number.isFinite(parsed)) { toast("Enter a valid date and time"); return; }
+        until = Math.floor(parsed / 1000);
+      }
+      const response = await fetch("/api/messages/bulk", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: pendingSnoozeIds, action: "snooze", until }),
+      });
+      document.querySelector(".snooze-menu")?.remove();
+      if (response.ok) {
+        toast("Snoozed " + pendingSnoozeIds.length + " message(s)");
+        pjaxNavigate(window.location.pathname + window.location.search, false);
+      } else toast("Unable to snooze messages");
+      return;
+    }
+
+    const folderOptions = e.target.closest("[data-folder-options]");
+    if (folderOptions) {
+      const row = folderOptions.closest("[data-folder-id]");
+      const name = row?.querySelector(".nav-label")?.textContent || "";
+      const nextName = prompt("Rename folder (leave blank to delete)", name);
+      if (nextName === null) return;
+      const id = folderOptions.dataset.folderOptions;
+      if (!nextName.trim()) {
+        if (!confirm("Delete this folder? Its messages will move to Inbox.")) return;
+        const response = await fetch("/api/folders/" + encodeURIComponent(id), { method: "DELETE" });
+        if (response.ok) pjaxNavigate("/inbox");
+        else toast("Unable to delete folder");
+        return;
+      }
+      const color = prompt("Folder color (#rrggbb)", row?.querySelector(".folder-dot")?.style.getPropertyValue("--folder-color") || "#94a3b8");
+      if (color === null) return;
+      const response = await fetch("/api/folders/" + encodeURIComponent(id), {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: nextName, color }),
+      });
+      if (response.ok) {
+        const updated = await response.json();
+        pjaxNavigate("/folders/" + encodeURIComponent(updated.slug) + "?mailbox_id=" + encodeURIComponent(updated.mailbox_id));
+      } else toast("Unable to update folder");
+      return;
+    }
+
+    const overflowToggle = e.target.closest("[data-reader-overflow]");
+    if (overflowToggle) {
+      overflowToggle.closest(".reader-overflow")?.classList.toggle("open");
+      return;
+    }
+    const originalButton = e.target.closest("[data-original-id]");
+    if (originalButton) {
+      const modal = document.getElementById("original-message-modal");
+      const content = document.getElementById("original-message-content");
+      if (modal && content) {
+        modal.classList.add("open");
+        content.textContent = "Loading original message…";
+        const response = await fetch("/api/messages/" + encodeURIComponent(originalButton.dataset.originalId) + "/original");
+        content.textContent = response.ok ? await response.text() : "Unable to load the original message.";
+      }
+      originalButton.closest(".reader-overflow")?.classList.remove("open");
+      return;
+    }
+    const authButton = e.target.closest("[data-auth-id]");
+    if (authButton) {
+      const response = await fetch("/api/messages/" + encodeURIComponent(authButton.dataset.authId) + "/authentication");
+      if (!response.ok) { toast("Unable to load authentication details"); return; }
+      const auth = await response.json();
+      let popover = document.getElementById("authentication-popover");
+      if (!popover) {
+        popover = document.createElement("div");
+        popover.id = "authentication-popover";
+        popover.className = "authentication-popover";
+        document.body.append(popover);
+      }
+      popover.innerHTML = ["spf", "dkim", "dmarc"].map((name) =>
+        '<span class="auth-chip auth-' + esc(auth[name] || "none") + '">' +
+        esc(name.toUpperCase()) + " " + esc(auth[name] || "none") + "</span>"
+      ).join("");
+      popover.classList.add("open");
+      authButton.closest(".reader-overflow")?.classList.remove("open");
+      return;
+    }
+    const readerNav = e.target.closest("[data-reader-nav]");
+    if (readerNav) {
+      const query = new URLSearchParams({
+        id: readerNav.dataset.messageId,
+        view: readerNav.dataset.view,
+        mailbox_id: document.body.dataset.mailboxId || "",
+      });
+      const response = await fetch("/api/messages/navigation?" + query.toString());
+      if (!response.ok) { toast("No message in that direction"); return; }
+      const navigation = await response.json();
+      const id = readerNav.dataset.readerNav === "previous" ? navigation.previous_id : navigation.next_id;
+      if (id) pjaxNavigate("/messages/" + encodeURIComponent(id));
+      return;
+    }
+
+    const emptyView = e.target.closest("[data-empty-view]");
+    if (emptyView) {
+      const view = emptyView.dataset.emptyView;
+      if (!confirm("Permanently delete all messages in " + view + "?")) return;
+      const response = await fetch("/api/messages/empty", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          view,
+          mailbox_id: document.body.dataset.mailboxId || null,
+        }),
+      });
+      if (response.ok) {
+        const result = await response.json();
+        toast("Deleted " + result.deleted + " message(s)");
+        pjaxNavigate(window.location.pathname + window.location.search, false);
+      } else toast("Unable to empty " + view);
+      return;
+    }
+
     // Live reader message open (Desktop: split pane; Tablet & Mobile: single-pane switch to reader)
     const liveLink = e.target.closest("[data-live-msg]");
     if (liveLink && document.getElementById("live-reader")) {
@@ -1197,14 +1481,16 @@
     if (rowAct) {
       const act = rowAct.dataset.rowAct;
       const id = rowAct.dataset.rowId;
-      if (act === "archive" || act === "trash") {
-        await fetch("/api/messages/" + encodeURIComponent(id) + "/move", {
+      if (act === "snooze") {
+        openSnoozeMenu(rowAct, [id]);
+      } else if (["archive", "trash", "spam", "not_spam", "inbox", "unsnooze"].includes(act)) {
+        await fetch("/api/messages/bulk", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ folder: act }),
+          body: JSON.stringify({ ids: [id], action: act }),
         });
         rowAct.closest(".msg-row")?.remove();
-        toast(act === "archive" ? "Archived" : "Moved to Trash");
+        toast(act === "archive" ? "Archived" : act === "spam" ? "Moved to Spam" : "Updated message");
       } else {
         await fetch("/api/messages/" + encodeURIComponent(id) + "/read", {
           method: "POST",
@@ -1220,14 +1506,16 @@
     if (msgAct) {
       const act = msgAct.dataset.msgAction;
       const id = msgAct.dataset.msgId;
-      if (act === "archive" || act === "trash") {
-        await fetch("/api/messages/" + encodeURIComponent(id) + "/move", {
+      if (act === "snooze") {
+        openSnoozeMenu(msgAct, [id]);
+      } else if (["archive", "trash", "spam", "not_spam", "inbox", "unsnooze"].includes(act)) {
+        await fetch("/api/messages/bulk", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ folder: act }),
+          body: JSON.stringify({ ids: [id], action: act }),
         });
-        toast(act === "archive" ? "Archived" : "Moved to Trash");
-        pjaxNavigate("/inbox");
+        toast(act === "archive" ? "Archived" : "Updated message");
+        pjaxNavigate(window.location.pathname + window.location.search);
       } else if (act === "toggle-read") {
         const nextRead = msgAct.dataset.isRead !== "1";
         await fetch("/api/messages/" + encodeURIComponent(id) + "/read", {
@@ -1246,29 +1534,13 @@
     if (bulkBtn) {
       const act = bulkBtn.dataset.bulkAct;
       const ids = Array.from(document.querySelectorAll(".row-check:checked")).map((c) => c.dataset.msgCheck);
-      await Promise.all(
-        ids.map((id) => {
-          if (act === "archive" || act === "trash") {
-            return fetch("/api/messages/" + encodeURIComponent(id) + "/move", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ folder: act }),
-            });
-          }
-          if (act === "read" || act === "unread") {
-            return fetch("/api/messages/" + encodeURIComponent(id) + "/read", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ is_read: act === "read" }),
-            });
-          }
-          return fetch("/api/messages/" + encodeURIComponent(id) + "/star", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ is_starred: true }),
-          });
-        })
-      );
+      if (act === "snooze") { openSnoozeMenu(bulkBtn, ids); return; }
+      const response = await fetch("/api/messages/bulk", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids, action: act }),
+      });
+      if (!response.ok) { toast("Unable to update selected messages"); return; }
       toast("Updated " + ids.length + " message(s)");
       pjaxNavigate(window.location.pathname + window.location.search, false);
       return;
@@ -1314,10 +1586,77 @@
       syncBulkToolbar();
     } else if (e.target.classList.contains("row-check")) {
       syncBulkToolbar();
+    } else if (e.target.matches("[data-bulk-move]") && e.target.value) {
+      const ids = Array.from(document.querySelectorAll(".row-check:checked")).map((c) => c.dataset.msgCheck);
+      fetch("/api/messages/bulk", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids, action: "move", folder_slug: e.target.value }),
+      }).then((response) => {
+        if (response.ok) pjaxNavigate(window.location.pathname + window.location.search, false);
+        else toast("Unable to move selected messages");
+      });
+      e.target.value = "";
     }
   });
 
+  let draggedFolder = null;
+  document.addEventListener("dragstart", (e) => {
+    const row = e.target.closest(".custom-folder-row");
+    if (!row) return;
+    draggedFolder = row;
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", row.dataset.folderId);
+  });
+  document.addEventListener("dragover", (e) => {
+    if (e.target.closest(".custom-folder-row")) e.preventDefault();
+  });
+  document.addEventListener("drop", async (e) => {
+    const target = e.target.closest(".custom-folder-row");
+    if (!target || !draggedFolder || target === draggedFolder) return;
+    e.preventDefault();
+    if (target.dataset.folderMailbox !== draggedFolder.dataset.folderMailbox) return;
+    target.parentElement.insertBefore(draggedFolder, target);
+    const mailboxId = target.dataset.folderMailbox;
+    const ids = Array.from(target.parentElement.querySelectorAll(".custom-folder-row"))
+      .filter((row) => row.dataset.folderMailbox === mailboxId)
+      .map((row) => row.dataset.folderId);
+    const response = await fetch("/api/folders/reorder", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ mailbox_id: mailboxId, ids }),
+    });
+    if (!response.ok) toast("Unable to reorder folders");
+    draggedFolder = null;
+  });
+
   document.addEventListener("submit", (e) => {
+    if (e.target.id === "folder-create-form") {
+      e.preventDefault();
+      (async () => {
+        let mailboxId = document.body.dataset.mailboxId;
+        if (!mailboxId) {
+          const data = await fetch("/api/mailboxes").then((response) => response.json());
+          mailboxId = data.mailboxes?.[0]?.id;
+        }
+        if (!mailboxId) { toast("No writable mailbox available"); return; }
+        const form = new FormData(e.target);
+        const response = await fetch("/api/folders", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            mailbox_id: mailboxId,
+            name: form.get("name"),
+            color: form.get("color"),
+          }),
+        });
+        if (!response.ok) { toast("Unable to create folder"); return; }
+        const folder = await response.json();
+        document.getElementById("folder-create-modal")?.classList.remove("open");
+        pjaxNavigate("/folders/" + encodeURIComponent(folder.slug) + "?mailbox_id=" + encodeURIComponent(mailboxId));
+      })();
+      return;
+    }
     if (e.target.id === "ai-chat-form") {
       e.preventDefault();
       const inp = document.getElementById("ai-prompt-input");
@@ -1330,17 +1669,13 @@
 
   document.addEventListener("keydown", (e) => {
     const tag = (document.activeElement?.tagName || "").toLowerCase();
-    const inInput = tag === "input" || tag === "textarea" || tag === "select";
-    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
-      e.preventDefault();
-      openPalette();
-    } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
-      e.preventDefault();
-      openSearchModal(e.shiftKey);
-    } else if (!inInput && e.key === "/") {
-      e.preventDefault();
-      openSearchModal(false);
-    } else if (e.key === "Escape") {
+    const inInput =
+      tag === "input" ||
+      tag === "textarea" ||
+      tag === "select" ||
+      document.activeElement?.isContentEditable;
+    const modifier = e.metaKey || e.ctrlKey;
+    if (e.key === "Escape") {
       const hadOverlay = document.querySelector(".modal-backdrop.open, .lightbox-backdrop.open");
       document.querySelectorAll(".modal-backdrop.open, .lightbox-backdrop.open").forEach((m) => m.classList.remove("open"));
       if (!hadOverlay) {
@@ -1359,6 +1694,122 @@
           document.body.classList.remove("reader-open");
         }
       }
+      pendingSnoozeIds = [];
+      document.querySelector(".snooze-menu")?.remove();
+      return;
+    }
+    if (document.body.dataset.shortcuts === "off") return;
+    if (modifier && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      openPalette();
+      return;
+    }
+    if (modifier && e.key === "Enter") {
+      const compose = document.querySelector("#compose-form");
+      if (compose) { e.preventDefault(); compose.requestSubmit(); }
+      return;
+    }
+    if (modifier && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      openSearchModal(e.shiftKey);
+      return;
+    }
+    if (inInput) return;
+    if (e.key === "?") {
+      e.preventDefault();
+      openShortcuts();
+      return;
+    }
+    if (e.key === "/") {
+      e.preventDefault();
+      openSearchModal(false);
+      return;
+    }
+    if (e.key === "g") {
+      e.preventDefault();
+      window.mailGolSequencePending = true;
+      clearTimeout(window.mailGolSequenceTimer);
+      let hint = document.getElementById("key-sequence-hint");
+      if (!hint) {
+        hint = document.createElement("span");
+        hint.id = "key-sequence-hint";
+        hint.className = "key-sequence-hint";
+        document.querySelector(".topbar")?.append(hint);
+      }
+      hint.textContent = "g…";
+      window.mailGolSequenceTimer = setTimeout(() => {
+        window.mailGolSequencePending = false;
+        hint?.remove();
+      }, 1000);
+      return;
+    }
+    if (window.mailGolSequencePending) {
+      e.preventDefault();
+      window.mailGolSequencePending = false;
+      clearTimeout(window.mailGolSequenceTimer);
+      document.getElementById("key-sequence-hint")?.remove();
+      const destinations = {
+        i: "/inbox", s: "/starred", z: "/snoozed", t: "/trash",
+        d: "/drafts", a: "/archived", "!": "/spam", x: "/scheduled",
+        c: "/contacts", k: "/calendar", f: "/drive", ",": "/settings",
+      };
+      const destination = destinations[e.key.toLowerCase()];
+      if (destination) pjaxNavigate(destination);
+      return;
+    }
+    const rows = Array.from(document.querySelectorAll(".msg-row"));
+    const currentRow = document.querySelector(".msg-row.keyboard-selected");
+    const moveSelection = (delta) => {
+      if (!rows.length) return null;
+      const current = rows.indexOf(currentRow);
+      const next = current < 0 ? (delta > 0 ? 0 : rows.length - 1) : (current + delta + rows.length) % rows.length;
+      rows.forEach((row) => row.classList.toggle("keyboard-selected", row === rows[next]));
+      rows[next].scrollIntoView({ block: "nearest" });
+      return rows[next];
+    };
+    const selected = currentRow || rows[0];
+    if (e.key === "j" || e.key === "k") {
+      e.preventDefault();
+      moveSelection(e.key === "j" ? 1 : -1);
+    } else if (e.key === "o" || e.key === "Enter") {
+      e.preventDefault();
+      selected?.querySelector("[data-live-msg]")?.click();
+    } else if (e.key === "x") {
+      const checkbox = selected?.querySelector(".row-check");
+      if (checkbox) { checkbox.checked = !checkbox.checked; syncBulkToolbar(); }
+    } else if (e.key === "s") {
+      selected?.querySelector("[data-star-btn]")?.click();
+    } else if (e.key === "e" || e.key === "#" || e.key === "!") {
+      const id = selected?.dataset.msgRow;
+      const action = e.key === "e" ? "archive" : e.key === "#" ? "trash" : "spam";
+      if (id) fetch("/api/messages/bulk", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: [id], action }),
+      }).then(() => selected.remove());
+    } else if (e.key === "r" || e.key === "a" || e.key === "f") {
+      const id = selected?.dataset.msgRow || document.querySelector("[data-msg-id]")?.dataset.msgId;
+      if (id) pjaxNavigate("/compose?reply_to=" + encodeURIComponent(id) + (e.key === "f" ? "&forward=1" : ""));
+    } else if (e.shiftKey && e.key.toLowerCase() === "u") {
+      if (selected?.dataset.msgRow) fetch("/api/messages/bulk", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: [selected.dataset.msgRow], action: "unread" }),
+      });
+    } else if (e.shiftKey && e.key.toLowerCase() === "i") {
+      if (selected?.dataset.msgRow) fetch("/api/messages/bulk", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ ids: [selected.dataset.msgRow], action: "read" }),
+      });
+    } else if (e.key === "u" || e.key === "b") {
+      if (document.body.classList.contains("reader-open")) {
+        document.body.classList.remove("reader-open");
+      } else if (window.location.pathname.startsWith("/messages/")) {
+        history.back();
+      } else {
+        pjaxNavigate("/inbox");
+      }
+    } else if (e.key.toLowerCase() === "c") {
+      pjaxNavigate("/compose");
     }
   });
 
@@ -1367,4 +1818,17 @@
   });
 
   initPage();
+  if (localStorage.getItem("mg_shortcuts_enabled") === "0") {
+    document.body.dataset.shortcuts = "off";
+  }
+  fetch("/api/settings/preferences")
+    .then((response) => response.ok ? response.json() : null)
+    .then((preferences) => {
+      const enabled = preferences?.shortcuts_enabled;
+      if (typeof enabled === "boolean") {
+        document.body.dataset.shortcuts = enabled ? "on" : "off";
+        localStorage.setItem("mg_shortcuts_enabled", enabled ? "1" : "0");
+      }
+    })
+    .catch(() => {});
 })();

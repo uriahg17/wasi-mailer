@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::access::MailboxScope;
-use crate::repo::{User, get_message_detail, list_folders, list_messages};
+use crate::repo::{User, get_message_detail, list_folders, list_messages_by_folder};
 
 /// JMAP Core capability URN.
 pub const JMAP_CORE_CAP: &str = "urn:ietf:params:jmap:core";
@@ -158,7 +158,7 @@ pub async fn execute_jmap(
                 } else {
                     Some(account_id)
                 };
-                let page = list_messages(
+                let page = list_messages_by_folder(
                     db,
                     scope,
                     folder,

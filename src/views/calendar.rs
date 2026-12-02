@@ -1,0 +1,95 @@
+//! Calendar views.
+
+use super::icons::*;
+use super::shell::{ShellContext, render_shell_page};
+use crate::pim::CalendarEvent;
+use html_escape::encode_text;
+
+/// Renders the V7 Fantastical Calendar (Natural-Language Quick-Add + Live Token Chips + Month Grid + Chronological Agenda).
+#[must_use]
+pub fn render_calendar_page(ctx: &ShellContext<'_>, events: &[CalendarEvent]) -> String {
+    let events_json = serde_json::to_string(events).unwrap_or_else(|_| "[]".to_owned());
+    let dot_cls = ["dot-blue", "dot-purple", "dot-green", "dot-amber"];
+    let mut agenda = String::new();
+    for (idx, e) in events.iter().enumerate() {
+        let dc = dot_cls[idx % dot_cls.len()];
+        let loc = e.location.as_deref().unwrap_or("");
+        agenda.push_str(&format!(
+            r#"<div class="agenda-item" data-event-id="{id}" data-start-ts="{start}">
+  <span class="agenda-item-dot {dc}"></span>
+  <span class="agenda-item-time" data-time-only="{start}"></span>
+  <div class="agenda-item-body">
+    <div class="agenda-item-title">{title}</div>
+    <div class="agenda-item-sub"><span data-ts="{start}"></span>{loc_sep}{loc}</div>
+  </div>
+  <button type="button" class="ico-btn sm danger" data-delete-event="{id}" title="Delete event" aria-label="Delete event">{ICO_TRASH}</button>
+</div>"#,
+            id = encode_text(&e.id),
+            start = e.starts_at,
+            title = encode_text(&e.title),
+            loc_sep = if loc.is_empty() { "" } else { " · " },
+            loc = encode_text(loc),
+        ));
+    }
+    if agenda.is_empty() {
+        agenda.push_str(r#"<div class="empty-reader"><strong>No upcoming events</strong><span>Type an event in the natural-language bar above</span></div>"#);
+    }
+
+    let content = format!(
+        r#"<main class="pane page-pane">
+  <div class="page-head">
+    <div class="page-head-left">
+      <h1 class="page-title">Calendar</h1>
+      <span class="count-pill">{cnt}</span>
+    </div>
+    <div class="page-head-right">
+      <a class="ico-btn" href="/api/calendar.ics" title="Export iCalendar (.ics)" aria-label="Export iCalendar">{ICO_DOWNLOAD}</a>
+      <button type="button" class="ico-btn accent-pill" id="cal-focus-nl" title="Quick add event" aria-label="Quick add event">{ICO_PLUS}</button>
+    </div>
+  </div>
+
+  <div class="fan-wrap">
+    <form class="fan-nl-bar" id="fan-nl-form">
+      <div class="fan-nl-input-row">
+        {ICO_CALENDAR}
+        <input class="fan-nl-input" id="fan-nl-input" type="text" placeholder='Try "Lunch with Dana tomorrow 12pm at Cafe" and press Enter…' autocomplete="off">
+        <button type="submit" class="ico-btn sm accent-pill" title="Add event" aria-label="Add event">{ICO_PLUS}</button>
+      </div>
+      <div class="fan-tokens" id="fan-tokens">
+        <span class="fan-tok title"><small>Title</small> <span id="tok-title">Quick event</span></span>
+        <span class="fan-tok person" id="tok-person-wrap" style="display:none"><small>Person</small> <span id="tok-person"></span></span>
+        <span class="fan-tok time"><small>When</small> <span id="tok-time">Tomorrow, 12:00 PM</span></span>
+        <span class="fan-tok loc" id="tok-loc-wrap" style="display:none"><small>Location</small> <span id="tok-loc"></span></span>
+      </div>
+    </form>
+
+    <div class="fan-split">
+      <section class="fan-month-col">
+        <div class="fan-month-head">
+          <h2 class="fan-month-title" id="cal-month-title">December 2025</h2>
+          <div style="display:inline-flex;align-items:center;gap:4px">
+            <button type="button" class="ico-btn sm" id="cal-prev" title="Previous month" aria-label="Previous month">{ICO_CHEV_L}</button>
+            <button type="button" class="seg-btn" id="cal-today">Today</button>
+            <button type="button" class="ico-btn sm" id="cal-next" title="Next month" aria-label="Next month">{ICO_CHEV_R}</button>
+          </div>
+        </div>
+        <div class="cal-weekdays"><span>Sun</span><span>Mon</span><span>Tue</span><span>Wed</span><span>Thu</span><span>Fri</span><span>Sat</span></div>
+        <div class="cal-month-grid" id="cal-month-grid"></div>
+      </section>
+
+      <aside class="fan-agenda-col">
+        <div style="display:flex;align-items:center;justify-content:space-between">
+          <span class="agenda-day-label" id="cal-agenda-label">Agenda</span>
+          <button type="button" class="text-link-btn" id="cal-show-all" style="display:none">Show all</button>
+        </div>
+        <div id="cal-agenda-list">{agenda}</div>
+      </aside>
+    </div>
+  </div>
+  <script type="application/json" id="cal-events-data">{events_json}</script>
+</main>"#,
+        cnt = events.len(),
+        events_json = encode_text(&events_json),
+    );
+    render_shell_page(ctx, "Calendar", &content)
+}

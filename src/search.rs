@@ -88,7 +88,7 @@ pub async fn search_messages_scoped(
     let list_sql = format!(
         "SELECT m.id, m.mailbox_id, m.folder_id, f.slug AS folder_slug, m.thread_id,
                 m.sender_name, m.sender_address, m.subject, m.snippet,
-                m.is_read, m.is_starred, m.received_at,
+                m.is_read, m.is_starred, m.snoozed_until, m.received_at,
                 (SELECT COUNT(*) FROM attachments a WHERE a.message_id = m.id) AS attachment_count
          FROM messages_fts fts
          JOIN messages m ON m.id = fts.message_id
@@ -116,6 +116,7 @@ pub async fn search_messages_scoped(
             snippet: row.text("snippet")?,
             is_read: row.bool("is_read")?,
             is_starred: row.bool("is_starred")?,
+            snoozed_until: row.opt_i64("snoozed_until")?,
             received_at: row.i64("received_at")?,
             attachment_count: u64::try_from(row.i64("attachment_count")?.max(0)).unwrap_or(0),
         });

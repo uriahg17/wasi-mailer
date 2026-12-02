@@ -44,6 +44,7 @@ async fn setup() -> TestApp {
         events: Arc::new(MemoryEventBus::new(64)),
         clock: Arc::new(FixedClock(1_764_670_500)),
         secure_cookies: false,
+        secret_key: mail_gol::secret_box::key_from_secret(None),
         allowed_origins: vec!["http://localhost".to_owned()],
     });
     TestApp::new(build_router(state).ok().unwrap_or_else(|| unreachable!()))

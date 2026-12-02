@@ -11,7 +11,7 @@ use gol::queue::{MemoryQueue, QueueProducer};
 use gol::storage::{MemoryObjectStore, ObjectStore};
 use mail_gol::access::{MailboxPermission, resolve_mailbox_scope};
 use mail_gol::inbound::{INBOUND_QUEUE_NAME, InboundConsumer, InboundJob, ingest_raw_email};
-use mail_gol::repo::{get_attachment, get_message_detail, list_messages};
+use mail_gol::repo::{MailView, get_attachment, get_message_detail, list_messages};
 use mail_gol::schema::MIGRATIONS;
 use mail_gol::seed::seed_demo_data;
 
@@ -96,7 +96,12 @@ async fn inbound_mime_parse_threading_attachments_and_idempotency() {
         .await
         .ok()
         .unwrap_or_default();
-    assert_eq!(report.acked, 2);
+    assert_eq!(
+        report.acked,
+        2,
+        "inbound queue report: {report:?}, dead letters: {:?}",
+        queue.dead_letters()
+    );
     assert_eq!(report.dead_lettered, 0);
 
     // Alice's inbox should have ONLY ONE new message (2 total in mb_alice inbox: seed + inbound)
@@ -107,9 +112,10 @@ async fn inbound_mime_parse_threading_attachments_and_idempotency() {
     let page = list_messages(
         db.as_ref(),
         &scope,
-        Some("inbox"),
+        &MailView::Inbox,
         Some("mb_alice"),
         gol::PageRequest::default(),
+        1_764_676_001,
     )
     .await
     .ok()
@@ -207,7 +213,12 @@ async fn routing_rules_move_star_mark_read_and_reject() {
         .await
         .ok()
         .unwrap_or_default();
-    assert_eq!(report.acked, 2);
+    assert_eq!(
+        report.acked,
+        2,
+        "routing queue report: {report:?}, dead letters: {:?}",
+        queue.dead_letters()
+    );
 
     let scope = resolve_mailbox_scope(db.as_ref(), "usr_alice", MailboxPermission::ReadOnly)
         .await
@@ -217,9 +228,10 @@ async fn routing_rules_move_star_mark_read_and_reject() {
     let archive = list_messages(
         db.as_ref(),
         &scope,
-        Some("archive"),
+        &MailView::Archived,
         Some("mb_alice"),
         gol::PageRequest::default(),
+        1_764_676_001,
     )
     .await
     .ok()
@@ -232,9 +244,10 @@ async fn routing_rules_move_star_mark_read_and_reject() {
     let inbox = list_messages(
         db.as_ref(),
         &scope,
-        Some("inbox"),
+        &MailView::Inbox,
         Some("mb_alice"),
         gol::PageRequest::default(),
+        1_764_676_001,
     )
     .await
     .ok()

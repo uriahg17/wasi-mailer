@@ -10,7 +10,7 @@ use gol::validation::{Validate, finish_validation, is_valid_email};
 use serde::{Deserialize, Serialize};
 
 use crate::access::{MailboxPermission, MailboxScope, UserRole};
-use crate::repo::User;
+use crate::repo::{User, ensure_system_folders};
 
 /// Fail-closed policy requiring `UserRole::Admin`.
 pub struct AdminOnlyPolicy;
@@ -159,26 +159,7 @@ pub async fn create_user_with_mailbox(
     )
     .await?;
 
-    for (slug, name, order) in [
-        ("inbox", "Inbox", 1_i64),
-        ("sent", "Sent", 2),
-        ("drafts", "Drafts", 3),
-        ("archive", "Archive", 4),
-        ("trash", "Trash", 5),
-    ] {
-        let fld_id = format!("fld_{mailbox_id}_{slug}");
-        db.execute(
-            "INSERT INTO folders (id, mailbox_id, slug, name, sort_order) VALUES (?, ?, ?, ?, ?)",
-            &[
-                SqlValue::from(fld_id.as_str()),
-                SqlValue::from(mailbox_id.as_str()),
-                SqlValue::from(slug),
-                SqlValue::from(name),
-                SqlValue::from(order),
-            ],
-        )
-        .await?;
-    }
+    ensure_system_folders(db, &mailbox_id).await?;
 
     Ok(CreatedUser {
         user: User {

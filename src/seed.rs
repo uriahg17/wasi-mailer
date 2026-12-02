@@ -1,4 +1,4 @@
-//! Deterministic Milestone A demo fixtures for local development and feature tests.
+//! Demo fixtures for local development and feature tests.
 
 use bytes::Bytes;
 use gol::auth::password::{PASSKEY_ONLY_SENTINEL, hash_password};
@@ -21,7 +21,7 @@ pub async fn seed_demo_data(db: &dyn Database, store: &dyn ObjectStore) -> Resul
         .query_one("SELECT id FROM domains WHERE id = 'dom_demo'", &[])
         .await?;
     if existing.is_some() {
-        return Ok(());
+        return seed_mail_view_demo_data(db, store).await;
     }
 
     let now: i64 = 1_764_670_000;
@@ -140,6 +140,9 @@ pub async fn seed_demo_data(db: &dyn Database, store: &dyn ObjectStore) -> Resul
             .await?;
         }
     }
+    for mb in ["mb_alice", "mb_bob", "mb_team"] {
+        crate::repo::ensure_system_folders(db, mb).await?;
+    }
 
     // Messages:
     // 1. Private message in Alice's inbox with XSS + tracking pixel + attachment
@@ -218,6 +221,167 @@ pub async fn seed_demo_data(db: &dyn Database, store: &dyn ObjectStore) -> Resul
     )
     .await?;
 
+    seed_mail_view_demo_data(db, store).await
+}
+
+async fn seed_mail_view_demo_data(db: &dyn Database, store: &dyn ObjectStore) -> Result<()> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+        });
+    for mailbox_id in ["mb_alice", "mb_bob", "mb_team"] {
+        crate::repo::ensure_system_folders(db, mailbox_id).await?;
+    }
+
+    let receipts = db
+        .query_one(
+            "SELECT id FROM folders WHERE mailbox_id = 'mb_alice' AND slug = 'receipts'",
+            &[],
+        )
+        .await?;
+    if receipts.is_none() {
+        db.execute(
+            "INSERT INTO folders (id, mailbox_id, slug, name, system_role, sort_order, color)
+             VALUES ('fld_mb_alice_receipts', 'mb_alice', 'receipts', 'Receipts', NULL, 100, '#22c55e')",
+            &[],
+        )
+        .await?;
+    } else {
+        db.execute(
+            "UPDATE folders SET color = '#22c55e' WHERE mailbox_id = 'mb_alice' AND slug = 'receipts'",
+            &[],
+        )
+        .await?;
+    }
+
+    let inbox = db
+        .query_one(
+            "SELECT id FROM folders WHERE mailbox_id = 'mb_alice' AND system_role = 'inbox'",
+            &[],
+        )
+        .await?
+        .ok_or_else(|| gol::error::GolError::Internal("Alice inbox folder missing".to_owned()))?
+        .text("id")?;
+    let spam = db
+        .query_one(
+            "SELECT id FROM folders WHERE mailbox_id = 'mb_alice' AND system_role = 'spam'",
+            &[],
+        )
+        .await?
+        .ok_or_else(|| gol::error::GolError::Internal("Alice spam folder missing".to_owned()))?
+        .text("id")?;
+    let receipts = db
+        .query_one(
+            "SELECT id FROM folders WHERE mailbox_id = 'mb_alice' AND slug = 'receipts'",
+            &[],
+        )
+        .await?
+        .ok_or_else(|| gol::error::GolError::Internal("Alice Receipts folder missing".to_owned()))?
+        .text("id")?;
+
+    for (id, folder_id, subject, body, auth, raw_key, received_at, snoozed_until) in [
+        (
+            "msg_alice_spam_1",
+            spam.as_str(),
+            "Special offer waiting",
+            "An unsolicited offer.",
+            r#"{"spf":"fail","dkim":"none","dmarc":"fail"}"#,
+            Some("seed/original/msg_alice_spam_1.eml"),
+            now + 40,
+            None,
+        ),
+        (
+            "msg_alice_spam_2",
+            spam.as_str(),
+            "Account verification required",
+            "Verify your account immediately.",
+            r#"{"spf":"pass","dkim":"pass","dmarc":"fail"}"#,
+            None,
+            now + 30,
+            None,
+        ),
+        (
+            "msg_alice_snoozed",
+            inbox.as_str(),
+            "Follow up tomorrow",
+            "A snoozed message for the demo.",
+            r#"{"spf":"pass","dkim":"pass","dmarc":"pass"}"#,
+            None,
+            now + 20,
+            Some(now + 86_400),
+        ),
+        (
+            "msg_alice_receipt",
+            receipts.as_str(),
+            "Receipt for your order",
+            "Your purchase receipt is attached.",
+            r#"{"spf":"pass","dkim":"pass","dmarc":"pass"}"#,
+            None,
+            now + 10,
+            None,
+        ),
+    ] {
+        if db
+            .query_one(
+                "SELECT id FROM messages WHERE id = ?",
+                &[SqlValue::from(id)],
+            )
+            .await?
+            .is_some()
+        {
+            continue;
+        }
+        if let Some(raw_key) = raw_key {
+            store
+                .put(
+                    raw_key,
+                    Bytes::from_static(
+                        b"From: Bulk Offers <offers@spam.test>\r\nTo: alice@example.test\r\nSubject: Special offer waiting\r\nX-Spam-Flag: YES\r\n\r\nAn unsolicited offer.\r\n",
+                    ),
+                    Some("message/rfc822"),
+                )
+                .await?;
+        }
+        db.execute(
+            "INSERT INTO messages
+                (id, mailbox_id, folder_id, thread_id, rfc_message_id, sender_name,
+                 sender_address, recipient_addresses, subject, snippet, body_text,
+                 body_html, is_read, is_starred, snoozed_until, trashed_at,
+                 spam_score, auth_results, raw_storage_key, received_at)
+             VALUES (?, 'mb_alice', ?, ?, ?, ?, ?, 'alice@example.test', ?, ?, ?, NULL,
+                     0, 0, ?, NULL, NULL, ?, ?, ?)",
+            &[
+                SqlValue::from(id),
+                SqlValue::from(folder_id),
+                SqlValue::from(format!("thread_{id}")),
+                SqlValue::from(format!("<{id}@example.test>")),
+                SqlValue::from("Demo Sender"),
+                SqlValue::from("demo@sender.test"),
+                SqlValue::from(subject),
+                SqlValue::from(body),
+                SqlValue::from(body),
+                SqlValue::from(snoozed_until),
+                SqlValue::from(auth),
+                SqlValue::from(raw_key),
+                SqlValue::from(received_at),
+            ],
+        )
+        .await?;
+    }
+    db.execute(
+        "UPDATE messages SET auth_results = ?
+         WHERE id IN ('msg_alice_1', 'msg_alice_2')",
+        &[SqlValue::from(
+            r#"{"spf":"pass","dkim":"pass","dmarc":"pass"}"#,
+        )],
+    )
+    .await?;
+    db.execute(
+        "UPDATE messages SET is_read = 1 WHERE id = 'msg_alice_snoozed'",
+        &[],
+    )
+    .await?;
     Ok(())
 }
 

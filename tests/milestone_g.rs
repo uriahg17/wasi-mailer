@@ -46,6 +46,7 @@ async fn setup_app() -> TestApp {
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(FixedClock(FIXED_NOW)),
         secure_cookies: false,
+        secret_key: mail_gol::secret_box::key_from_secret(None),
         allowed_origins: vec!["http://localhost:8787".to_owned()],
     });
     let router = build_router(state).ok().unwrap_or_default();
@@ -94,7 +95,8 @@ async fn jmap_session_and_mail_rpc_enforce_mailbox_scope() {
     assert_eq!(rpc.status(), StatusCode::OK);
     let rpc_json: Value = serde_json::from_slice(rpc.body()).unwrap_or_default();
     assert_eq!(rpc_json["methodResponses"][0][0], "Mailbox/get");
-    assert_eq!(rpc_json["methodResponses"][1][1]["total"], 1);
+    // JMAP folder membership includes snoozed mail; only the UI Inbox view hides it.
+    assert_eq!(rpc_json["methodResponses"][1][1]["total"], 2);
     assert_eq!(
         rpc_json["methodResponses"][2][1]["list"][0]["id"],
         "msg_alice_1"

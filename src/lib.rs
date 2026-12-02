@@ -2,6 +2,7 @@
 
 pub mod access;
 pub mod admin;
+pub mod audit;
 pub mod backup;
 pub mod drive;
 pub mod inbound;
@@ -9,12 +10,14 @@ pub mod jmap;
 pub mod mfa;
 pub mod outbound;
 pub mod pim;
+pub mod prefs;
 pub mod providers;
 pub mod repo;
 pub mod routes;
 pub mod sanitize;
 pub mod schema;
 pub mod search;
+pub mod secret_box;
 pub mod seed;
 pub mod threading;
 pub mod views;

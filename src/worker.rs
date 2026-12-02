@@ -32,6 +32,11 @@ pub async fn fetch(
 ) -> worker::Result<worker::Response> {
     let d1 = env.d1("DB")?;
     let bucket = env.bucket("BUCKET")?;
+    let app_secret = env
+        .secret("APP_SECRET")
+        .ok()
+        .map(|value| value.to_string())
+        .or_else(|| env.var("APP_SECRET").ok().map(|value| value.to_string()));
     let state = Arc::new(AppState {
         db: Arc::new(D1Adapter::new(d1)),
         store: Arc::new(R2Store::new(bucket)),
@@ -40,6 +45,7 @@ pub async fn fetch(
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(WorkersClock),
         secure_cookies: true,
+        secret_key: crate::secret_box::key_from_secret(app_secret.as_deref()),
         allowed_origins: Vec::new(),
     });
     let router = build_router(state)

@@ -1,0 +1,422 @@
+//! Mail list, search, and reader views.
+
+use super::icons::*;
+use super::shell::{ShellContext, avatar_tone, format_bytes, initials, render_shell_page};
+use crate::repo::{MailboxSummary, MessageDetail, MessageSummary};
+use html_escape::encode_text;
+
+fn render_message_rows(
+    messages: &[MessageSummary],
+    mailboxes: &[MailboxSummary],
+    show_mailbox_pill: bool,
+    empty_msg: &str,
+) -> String {
+    if messages.is_empty() {
+        return format!(
+            r#"<div class="empty-reader"><strong>{empty}</strong></div>"#,
+            empty = encode_text(empty_msg)
+        );
+    }
+    let mut rows = String::new();
+    for m in messages {
+        let unread_cls = if m.is_read { "" } else { " unread" };
+        let sender = if m.sender_name.is_empty() {
+            m.sender_address.as_str()
+        } else {
+            m.sender_name.as_str()
+        };
+        let acct_pill = if show_mailbox_pill {
+            mailboxes
+                .iter()
+                .find(|mb| mb.id == m.mailbox_id)
+                .map(|mb| {
+                    let short = mb.address.split('@').next().unwrap_or(&mb.address);
+                    format!(
+                        r#"<span class="msg-acct-dot">{}</span>"#,
+                        encode_text(short)
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let att_ico = if m.attachment_count > 0 {
+            format!(
+                r#"<span class="msg-att-ico" title="{} attachment(s)">{ICO_CLIP}<span>{}</span></span>"#,
+                m.attachment_count, m.attachment_count
+            )
+        } else {
+            String::new()
+        };
+        let star_cls = if m.is_starred {
+            "star-btn starred"
+        } else {
+            "star-btn"
+        };
+        let star_ico = if m.is_starred {
+            ICO_STAR_FILL
+        } else {
+            ICO_STAR
+        };
+        let read_act = if m.is_read { "unread" } else { "read" };
+        let read_ico = if m.is_read { ICO_MAIL } else { ICO_MAIL_OPEN };
+        let read_title = if m.is_read {
+            "Mark as unread"
+        } else {
+            "Mark as read"
+        };
+        rows.push_str(&format!(
+            r#"<div class="msg-row{unread_cls}" data-msg-row="{id}" data-unread="{is_unread}" data-starred="{is_starred}" data-has-att="{has_att}">
+  <label class="row-check-wrap" title="Select"><input type="checkbox" class="row-check" data-msg-check="{id}" aria-label="Select message"></label>
+  <button type="button" class="{star_cls}" data-star-btn="{id}" data-starred="{is_starred}" title="Star" aria-label="Star message">{star_ico}</button>
+  <a class="msg-link" href="/messages/{id}" data-live-msg="{id}" data-msg-subject="{subject}">
+    <span class="msg-sender-line"><span class="msg-sender">{sender}</span>{acct_pill}{att_ico}</span>
+    <span class="msg-subject">{subject}</span>
+    <span class="msg-snippet">{snippet}</span>
+  </a>
+  <span class="msg-right">
+    <span class="msg-time" data-ts="{ts}"></span>
+    <span class="msg-hover-actions">
+      <button type="button" class="ico-btn sm" data-row-act="archive" data-row-id="{id}" title="Archive" aria-label="Archive">{ICO_ARCHIVE}</button>
+      <button type="button" class="ico-btn sm danger" data-row-act="trash" data-row-id="{id}" title="Delete" aria-label="Delete">{ICO_TRASH}</button>
+      <button type="button" class="ico-btn sm" data-row-act="spam" data-row-id="{id}" title="Report spam" aria-label="Report spam">{ICO_SHIELD}</button>
+      <button type="button" class="ico-btn sm" data-row-act="snooze" data-row-id="{id}" title="Snooze" aria-label="Snooze">◷</button>
+      <button type="button" class="ico-btn sm" data-row-act="{read_act}" data-row-id="{id}" title="{read_title}" aria-label="{read_title}">{read_ico}</button>
+    </span>
+  </span>
+</div>"#,
+            id = encode_text(&m.id),
+            is_unread = if m.is_read { "0" } else { "1" },
+            is_starred = if m.is_starred { "1" } else { "0" },
+            has_att = if m.attachment_count > 0 { "1" } else { "0" },
+            sender = encode_text(sender),
+            subject = encode_text(&m.subject),
+            snippet = encode_text(&m.snippet),
+            ts = m.received_at,
+        ));
+    }
+    rows
+}
+
+/// Renders the Linear/Mailflare-style 3-pane Inbox with pagination, filter popover,
+/// Gmail multi-select bulk actions, and Seamless Dark Canvas reading pane.
+#[must_use]
+pub fn render_inbox_page(
+    ctx: &ShellContext<'_>,
+    active_folder: &str,
+    messages: &[MessageSummary],
+    total: u64,
+    page: u32,
+) -> String {
+    let show_mb_pill = ctx.active_mailbox_id.is_none() && ctx.mailboxes.len() > 1;
+    let rows = render_message_rows(
+        messages,
+        ctx.mailboxes,
+        show_mb_pill,
+        "No messages in this folder.",
+    );
+    let folder_notice = match active_folder {
+        "spam" => {
+            r#"<div class="folder-notice warning"><span>Spam is automatically deleted after 30 days.</span><button type="button" data-empty-view="spam">Empty spam</button></div>"#
+        }
+        "trash" => {
+            r#"<div class="folder-notice warning"><span>Items in Trash are deleted after 30 days.</span><button type="button" data-empty-view="trash">Empty trash</button></div>"#
+        }
+        _ => "",
+    };
+    let title_cap = format!(
+        "{}{}",
+        active_folder
+            .chars()
+            .next()
+            .map(|c| c.to_ascii_uppercase())
+            .unwrap_or('I'),
+        &active_folder[1..active_folder.len()]
+    );
+    let per_page: u64 = 50;
+    let move_options = ctx
+        .folders
+        .iter()
+        .filter(|folder| folder.system_role.is_none())
+        .map(|folder| {
+            format!(
+                r#"<option value="{}">{}</option>"#,
+                encode_text(&folder.slug),
+                encode_text(&folder.name)
+            )
+        })
+        .collect::<String>();
+    let start = if total == 0 {
+        0
+    } else {
+        (u64::from(page.saturating_sub(1))) * per_page + 1
+    };
+    let end = (start + messages.len() as u64).saturating_sub(1).min(total);
+    let range_text = if total == 0 {
+        "0 of 0".to_owned()
+    } else {
+        format!("{start}–{end} of {total}")
+    };
+    let mb_q = ctx
+        .active_mailbox_id
+        .map(|id| format!("&amp;mailbox_id={}", encode_text(id)))
+        .unwrap_or_default();
+    let prev_btn = if page > 1 {
+        format!(
+            r#"<a class="ico-btn sm" href="/inbox?folder={f}&amp;page={p}{mb_q}" title="Previous page" aria-label="Previous page">{ICO_CHEV_L}</a>"#,
+            f = encode_text(active_folder),
+            p = page - 1
+        )
+    } else {
+        format!(
+            r#"<button type="button" class="ico-btn sm" disabled style="opacity:0.35" aria-label="Previous page">{ICO_CHEV_L}</button>"#
+        )
+    };
+    let next_btn = if end < total {
+        format!(
+            r#"<a class="ico-btn sm" href="/inbox?folder={f}&amp;page={p}{mb_q}" title="Next page" aria-label="Next page">{ICO_CHEV_R}</a>"#,
+            f = encode_text(active_folder),
+            p = page + 1
+        )
+    } else {
+        format!(
+            r#"<button type="button" class="ico-btn sm" disabled style="opacity:0.35" aria-label="Next page">{ICO_CHEV_R}</button>"#
+        )
+    };
+
+    let content = format!(
+        r#"<div class="inbox-split">
+  <section class="pane list-pane">
+    {folder_notice}
+    <div class="list-toolbar">
+      <label class="row-check-wrap" title="Select all">
+        <input type="checkbox" id="select-all-cb" aria-label="Select all messages">
+      </label>
+      <div class="toolbar-group" id="toolbar-default">
+        <h1 class="toolbar-title">{title}</h1>
+        <span class="pagination-meta">{range_text}</span>
+        <span class="toolbar-icons">
+          {prev_btn}
+          {next_btn}
+          <button type="button" class="ico-btn sm" id="inbox-filter-btn" title="Filter messages" aria-label="Filter messages">{ICO_FILTER}</button>
+        </span>
+      </div>
+      <div class="toolbar-group" id="toolbar-bulk" style="display:none">
+        <span class="bulk-count" id="bulk-count">0 selected</span>
+        <button type="button" class="ico-btn sm" data-bulk-act="archive" title="Archive selected" aria-label="Archive selected">{ICO_ARCHIVE}</button>
+        <button type="button" class="ico-btn sm danger" data-bulk-act="trash" title="Delete selected" aria-label="Delete selected">{ICO_TRASH}</button>
+        <button type="button" class="ico-btn sm" data-bulk-act="spam" title="Report spam" aria-label="Report spam">{ICO_SHIELD}</button>
+        <button type="button" class="ico-btn sm" data-bulk-act="snooze" title="Snooze selected" aria-label="Snooze selected">◷</button>
+        <select class="bulk-move-select" data-bulk-move aria-label="Move selected to folder"><option value="">Move to…</option>{move_options}</select>
+        <button type="button" class="ico-btn sm" data-bulk-act="read" title="Mark as read" aria-label="Mark as read">{ICO_MAIL_OPEN}</button>
+        <button type="button" class="ico-btn sm" data-bulk-act="unread" title="Mark as unread" aria-label="Mark as unread">{ICO_MAIL}</button>
+        <button type="button" class="ico-btn sm" data-bulk-act="star" title="Star selected" aria-label="Star selected">{ICO_STAR}</button>
+      </div>
+      <div class="filter-popover" id="inbox-filter-popover" role="menu">
+        <button type="button" class="filter-opt active" data-inbox-filter="all"><span>All messages</span></button>
+        <button type="button" class="filter-opt" data-inbox-filter="unread"><span>Unread only</span></button>
+        <button type="button" class="filter-opt" data-inbox-filter="starred"><span>Starred</span></button>
+        <button type="button" class="filter-opt" data-inbox-filter="attachments"><span>Has attachments</span></button>
+      </div>
+    </div>
+    <div class="msg-list" id="inbox-msg-list">{rows}</div>
+  </section>
+
+  <section class="pane reader-pane" id="live-reader" aria-label="Message preview">
+    <div class="empty-reader">
+      {ICO_MAIL_OPEN}
+      <strong>Select a conversation</strong>
+      <span>Press ⌘K to switch accounts · / to search · Sparkle icon for AI Assistant</span>
+    </div>
+  </section>
+</div>"#,
+        title = encode_text(&title_cap),
+    );
+    render_shell_page(ctx, &title_cap, &content)
+}
+
+/// Renders the Search page.
+#[must_use]
+pub fn render_search_page(
+    ctx: &ShellContext<'_>,
+    query: &str,
+    results: &[MessageSummary],
+    total: u64,
+) -> String {
+    let rows = render_message_rows(
+        results,
+        ctx.mailboxes,
+        true,
+        if query.trim().is_empty() {
+            "Enter keywords to search your mail."
+        } else {
+            "No matching messages found."
+        },
+    );
+    let content = format!(
+        r#"<main class="pane page-pane">
+  <div class="page-head">
+    <div class="page-head-left">
+      <h1 class="page-title">Search</h1>
+      <span class="count-pill">{total}</span>
+    </div>
+    <form method="get" action="/search" style="display:flex;gap:8px;flex:1;max-width:460px">
+      <input class="input" name="q" type="search" value="{q}" placeholder="Search messages…">
+      <button type="submit" class="ico-btn accent-pill" title="Search">{ICO_SEARCH}</button>
+    </form>
+  </div>
+  <div class="msg-list">{rows}</div>
+</main>"#,
+        q = encode_text(query),
+    );
+    render_shell_page(ctx, "Search", &content)
+}
+
+/// Renders a standalone message view using Seamless Dark Canvas + icon-only action toolbar.
+#[must_use]
+pub fn render_message_page(
+    ctx: &ShellContext<'_>,
+    detail: &MessageDetail,
+    images_loaded: bool,
+) -> String {
+    let s = &detail.summary;
+    let back_href = format!(
+        "/inbox?folder={}&amp;mailbox_id={}",
+        encode_text(&s.folder_slug),
+        encode_text(&s.mailbox_id)
+    );
+    let sender_name = if s.sender_name.is_empty() {
+        s.sender_address.as_str()
+    } else {
+        s.sender_name.as_str()
+    };
+    let init = encode_text(&initials(sender_name)).into_owned();
+    let tone = avatar_tone(sender_name);
+
+    let privacy_bar = if !images_loaded && detail.blocked_remote_images > 0 {
+        format!(
+            r#"<div class="privacy-inline">
+  {ICO_SHIELD}
+  <span><strong>{n}</strong> remote image(s) blocked for privacy.</span>
+  <span class="privacy-links">
+    <a class="text-link-btn" href="/messages/{id}?images=1">Load once</a>
+    <button type="button" class="text-link-btn" data-trust-sender="{sender}">Always trust</button>
+  </span>
+</div>"#,
+            n = detail.blocked_remote_images,
+            id = encode_text(&s.id),
+            sender = encode_text(&s.sender_address),
+        )
+    } else {
+        String::new()
+    };
+
+    let body_html = if let Some(html) = detail
+        .body_html_sanitized
+        .as_deref()
+        .filter(|h| !h.trim().is_empty())
+    {
+        format!(r#"<div class="email-body">{html}</div>"#)
+    } else {
+        let txt = if detail.body_text.trim().is_empty() {
+            s.snippet.as_str()
+        } else {
+            detail.body_text.as_str()
+        };
+        format!(
+            r#"<div class="email-body"><pre>{}</pre></div>"#,
+            encode_text(txt)
+        )
+    };
+
+    let mut att_html = String::new();
+    if !detail.attachments.is_empty() {
+        att_html.push_str(r#"<div class="att-strip">"#);
+        for a in &detail.attachments {
+            att_html.push_str(&format!(
+                r#"<div class="att-pill">
+  {ICO_CLIP}
+  <span>{name}</span>
+  <span class="att-pill-size">{size}</span>
+  <button type="button" class="ico-btn sm" data-preview-url="/api/attachments/{id}?disposition=inline" data-preview-name="{name}" data-preview-mime="{mime}" title="Preview">{ICO_EYE}</button>
+  <a class="ico-btn sm" href="/api/attachments/{id}" download title="Download">{ICO_DOWNLOAD}</a>
+</div>"#,
+                id = encode_text(&a.id),
+                name = encode_text(&a.filename),
+                size = format_bytes(u64::try_from(a.size_bytes).unwrap_or(0)),
+                mime = encode_text(&a.content_type),
+            ));
+        }
+        att_html.push_str("</div>");
+    }
+
+    let read_ico = if s.is_read { ICO_MAIL } else { ICO_MAIL_OPEN };
+    let status_banner = if s.folder_slug == "spam" {
+        format!(
+            r#"<div class="message-status-banner spam-banner">{ICO_SHIELD}<span>This message is in Spam.</span><button type="button" data-msg-action="not_spam" data-msg-id="{id}">Not spam</button></div>"#,
+            id = encode_text(&s.id)
+        )
+    } else if let Some(until) = s.snoozed_until {
+        format!(
+            r#"<div class="message-status-banner snooze-banner">◷<span>Snoozed until <time data-ts="{until}"></time></span><button type="button" data-msg-action="unsnooze" data-msg-id="{id}">Unsnooze</button></div>"#,
+            id = encode_text(&s.id)
+        )
+    } else {
+        String::new()
+    };
+    let content = format!(
+        r#"<main class="pane page-pane">
+  <div class="reader-toolbar">
+    <div class="reader-toolbar-left">
+      <a class="ico-btn sm" href="{back_href}" title="Back to folder" aria-label="Back">{ICO_CHEV_L}</a>
+      <span class="toolbar-sep"></span>
+      <button type="button" class="ico-btn sm" data-msg-action="archive" data-msg-id="{id}" title="Archive" aria-label="Archive">{ICO_ARCHIVE}</button>
+      <button type="button" class="ico-btn sm danger" data-msg-action="trash" data-msg-id="{id}" title="Delete" aria-label="Delete">{ICO_TRASH}</button>
+      <button type="button" class="ico-btn sm" data-msg-action="toggle-read" data-msg-id="{id}" data-is-read="{is_read}" title="Toggle read" aria-label="Toggle read">{read_ico}</button>
+      <span class="toolbar-sep"></span>
+      <a class="ico-btn sm" href="/compose?reply_to={id}" title="Reply" aria-label="Reply">{ICO_REPLY}</a>
+      <button type="button" class="ico-btn sm" data-reader-nav="previous" data-message-id="{id}" data-view="{folder}" title="Previous message" aria-label="Previous message">{ICO_CHEV_L}</button>
+      <button type="button" class="ico-btn sm" data-reader-nav="next" data-message-id="{id}" data-view="{folder}" title="Next message" aria-label="Next message">{ICO_CHEV_R}</button>
+    </div>
+    <div class="reader-toolbar-right">
+      <button type="button" class="ico-btn sm" id="ai-open-for-msg" data-msg-id="{id}" data-msg-subject="{subject}" title="Ask AI about this email">{ICO_SPARKLE}</button>
+      <div class="reader-overflow">
+        <button type="button" class="ico-btn sm" data-reader-overflow aria-label="More message actions" title="More actions">···</button>
+        <div class="reader-overflow-menu">
+          <button type="button" data-original-id="{id}">Show original</button>
+          <button type="button" data-auth-id="{id}">Authentication details</button>
+          <button type="button" data-msg-action="snooze" data-msg-id="{id}">Snooze</button>
+          <button type="button" data-msg-action="spam" data-msg-id="{id}">Report spam</button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div class="reader-scroll">
+    <h1 class="reader-subject">{subject}</h1>
+    {status_banner}
+    <div class="reader-sender-row">
+      <span class="avatar {tone}">{init}</span>
+      <div class="reader-sender-meta">
+        <div><span class="reader-sender-name">{sender_name}</span><span class="reader-sender-addr">&lt;{from_addr}&gt;</span></div>
+        <div class="reader-to-line">to {to_addrs}</div>
+      </div>
+      <div class="reader-date-actions">
+        <span data-ts="{ts}"></span>
+      </div>
+    </div>
+    {privacy_bar}
+    {body_html}
+    {att_html}
+  </div>
+</main>"#,
+        id = encode_text(&s.id),
+        folder = encode_text(&s.folder_slug),
+        is_read = if s.is_read { "1" } else { "0" },
+        subject = encode_text(&s.subject),
+        sender_name = encode_text(sender_name),
+        from_addr = encode_text(&s.sender_address),
+        to_addrs = encode_text(&detail.recipient_addresses),
+        ts = s.received_at,
+    );
+    render_shell_page(ctx, &s.subject, &content)
+}

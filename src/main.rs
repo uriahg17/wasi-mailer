@@ -40,6 +40,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(SystemClock),
         secure_cookies: false,
+        secret_key: mail_gol::secret_box::key_from_secret(
+            std::env::var("MAIL_GOL_APP_SECRET").ok().as_deref(),
+        ),
         allowed_origins: vec![format!("http://{addr}")],
     });
     let router = Arc::new(build_router(state)?);

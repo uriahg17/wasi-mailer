@@ -91,6 +91,46 @@ struct RoutingDecision {
     rejected: bool,
 }
 
+fn raw_header_value(raw: &[u8], name: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(raw);
+    let mut value: Option<String> = None;
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            break;
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            if let Some(current) = value.as_mut() {
+                current.push(' ');
+                current.push_str(line.trim());
+            }
+        } else if let Some((header, content)) = line.split_once(':') {
+            value = header
+                .trim()
+                .eq_ignore_ascii_case(name)
+                .then(|| content.trim().to_owned());
+        }
+    }
+    value
+}
+
+fn authentication_results(header: Option<&str>) -> serde_json::Value {
+    let header = header.unwrap_or("").to_ascii_lowercase();
+    let result = |method: &str| {
+        header
+            .split(';')
+            .flat_map(str::split_whitespace)
+            .find_map(|part| part.strip_prefix(&format!("{method}=")))
+            .filter(|status| matches!(*status, "pass" | "fail" | "softfail" | "neutral" | "none"))
+            .unwrap_or("none")
+    };
+    serde_json::json!({
+        "spf": result("spf"),
+        "dkim": result("dkim"),
+        "dmarc": result("dmarc"),
+    })
+}
+
 async fn evaluate_routing_rules(
     db: &dyn Database,
     domain_id: &str,
@@ -264,7 +304,7 @@ pub async fn process_inbound_job(
     let references = header_ids_as_string(parsed.references());
 
     // 5. Evaluate routing rules
-    let decision = evaluate_routing_rules(
+    let mut decision = evaluate_routing_rules(
         db,
         &domain_id,
         &mailbox_id,
@@ -273,6 +313,29 @@ pub async fn process_inbound_job(
         &subject,
     )
     .await?;
+
+    let raw_bytes = raw_obj.bytes.as_ref();
+    let spam_flag = raw_header_value(raw_bytes, "X-Spam-Flag")
+        .is_some_and(|value| value.eq_ignore_ascii_case("yes"));
+    let spam_status = raw_header_value(raw_bytes, "X-Spam-Status")
+        .is_some_and(|value| value.to_ascii_lowercase().starts_with("yes"));
+    let auth_results =
+        authentication_results(raw_header_value(raw_bytes, "Authentication-Results").as_deref());
+    let dmarc_failed = auth_results["dmarc"] == "fail";
+    if spam_flag || spam_status || dmarc_failed {
+        decision.folder_slug = "spam".to_owned();
+    }
+    let spam_score = raw_header_value(raw_bytes, "X-Spam-Score").and_then(|value| {
+        let value = value.trim();
+        value
+            .split_once('.')
+            .map_or(value, |(whole, _)| whole)
+            .parse::<i64>()
+            .ok()
+    });
+    let auth_results = serde_json::to_string(&auth_results).map_err(|error| {
+        GolError::Internal(format!("serialize authentication results failed: {error}"))
+    })?;
 
     if decision.rejected {
         record_event(db, job, "processed", Some("rejected by routing rule")).await?;
@@ -333,8 +396,9 @@ pub async fn process_inbound_job(
         "INSERT INTO messages
             (id, mailbox_id, folder_id, thread_id, rfc_message_id, sender_name, sender_address,
              recipient_addresses, cc_addresses, bcc_addresses, in_reply_to, references_header,
-             raw_storage_key, subject, snippet, body_text, body_html, is_read, is_starred, received_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             raw_storage_key, subject, snippet, body_text, body_html, is_read, is_starred,
+             snoozed_until, trashed_at, spam_score, auth_results, received_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', '', ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?)",
         &[
             SqlValue::from(msg_id.as_str()),
             SqlValue::from(mailbox_id.as_str()),
@@ -353,6 +417,8 @@ pub async fn process_inbound_job(
             SqlValue::from(body_html),
             SqlValue::from(decision.is_read),
             SqlValue::from(decision.is_starred),
+            SqlValue::from(spam_score),
+            SqlValue::from(auth_results.as_str()),
             SqlValue::from(job.received_at),
         ],
     )

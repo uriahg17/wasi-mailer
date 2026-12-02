@@ -2,7 +2,7 @@
 
 use gol::db::Migration;
 
-/// Embedded forward-only migrations (`0001`–`0008`) for `mail-gol`.
+/// Embedded forward-only migrations (`0001`–`0010`) for `mail-gol`.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: "0001",
@@ -688,6 +688,167 @@ CREATE TABLE IF NOT EXISTS drive_files (
     storage_key VARCHAR(512) NOT NULL,
     created_at BIGINT NOT NULL
 );
+",
+        ),
+    },
+    Migration {
+        version: "0009",
+        name: "settings_audit_prefs",
+        sqlite_sql: r"
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id TEXT PRIMARY KEY NOT NULL,
+    actor_user_id TEXT,
+    action TEXT NOT NULL,
+    target_type TEXT,
+    target_id TEXT,
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    ip TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS user_preferences (
+    user_id TEXT PRIMARY KEY NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    prefs_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+",
+        postgres_sql: Some(
+            r"
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY NOT NULL,
+    value TEXT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id TEXT PRIMARY KEY NOT NULL,
+    actor_user_id TEXT,
+    action TEXT NOT NULL,
+    target_type TEXT,
+    target_id TEXT,
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    ip TEXT,
+    created_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_logs_created_at ON audit_logs(created_at DESC);
+
+CREATE TABLE IF NOT EXISTS user_preferences (
+    user_id TEXT PRIMARY KEY NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    prefs_json TEXT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+",
+        ),
+        mysql_sql: Some(
+            r"
+CREATE TABLE IF NOT EXISTS app_settings (
+    `key` VARCHAR(255) PRIMARY KEY NOT NULL,
+    `value` TEXT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS audit_logs (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    actor_user_id VARCHAR(64),
+    action VARCHAR(255) NOT NULL,
+    target_type VARCHAR(255),
+    target_id VARCHAR(255),
+    meta_json TEXT NOT NULL DEFAULT '{}',
+    ip VARCHAR(255),
+    created_at BIGINT NOT NULL,
+    INDEX idx_audit_logs_created_at (created_at DESC)
+);
+
+CREATE TABLE IF NOT EXISTS user_preferences (
+    user_id VARCHAR(64) PRIMARY KEY NOT NULL,
+    prefs_json TEXT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+",
+        ),
+    },
+    Migration {
+        version: "0010",
+        name: "mail_views",
+        sqlite_sql: r"
+ALTER TABLE messages ADD COLUMN snoozed_until INTEGER;
+ALTER TABLE messages ADD COLUMN trashed_at INTEGER;
+ALTER TABLE messages ADD COLUMN spam_score INTEGER;
+ALTER TABLE messages ADD COLUMN auth_results TEXT;
+ALTER TABLE folders ADD COLUMN color TEXT;
+
+UPDATE folders SET system_role = 'inbox' WHERE slug = 'inbox' AND system_role IS NULL;
+UPDATE folders SET system_role = 'sent' WHERE slug = 'sent' AND system_role IS NULL;
+UPDATE folders SET system_role = 'drafts' WHERE slug = 'drafts' AND system_role IS NULL;
+UPDATE folders SET system_role = 'archive' WHERE slug = 'archive' AND system_role IS NULL;
+UPDATE folders SET system_role = 'trash' WHERE slug = 'trash' AND system_role IS NULL;
+
+INSERT INTO folders (id, mailbox_id, slug, name, system_role, sort_order)
+SELECT 'fld_' || mb.id || '_spam', mb.id, 'spam', 'Spam', 'spam', 6
+FROM mailboxes mb
+WHERE NOT EXISTS (SELECT 1 FROM folders f WHERE f.mailbox_id = mb.id AND f.slug = 'spam');
+
+INSERT INTO folders (id, mailbox_id, slug, name, system_role, sort_order)
+SELECT 'fld_' || mb.id || '_scheduled', mb.id, 'scheduled', 'Scheduled', 'scheduled', 7
+FROM mailboxes mb
+WHERE NOT EXISTS (SELECT 1 FROM folders f WHERE f.mailbox_id = mb.id AND f.slug = 'scheduled');
+",
+        postgres_sql: Some(
+            r"
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS snoozed_until BIGINT;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS trashed_at BIGINT;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS spam_score INTEGER;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS auth_results TEXT;
+ALTER TABLE folders ADD COLUMN IF NOT EXISTS color TEXT;
+
+UPDATE folders SET system_role = 'inbox' WHERE slug = 'inbox' AND system_role IS NULL;
+UPDATE folders SET system_role = 'sent' WHERE slug = 'sent' AND system_role IS NULL;
+UPDATE folders SET system_role = 'drafts' WHERE slug = 'drafts' AND system_role IS NULL;
+UPDATE folders SET system_role = 'archive' WHERE slug = 'archive' AND system_role IS NULL;
+UPDATE folders SET system_role = 'trash' WHERE slug = 'trash' AND system_role IS NULL;
+
+INSERT INTO folders (id, mailbox_id, slug, name, system_role, sort_order)
+SELECT 'fld_' || mb.id || '_spam', mb.id, 'spam', 'Spam', 'spam', 6
+FROM mailboxes mb
+WHERE NOT EXISTS (SELECT 1 FROM folders f WHERE f.mailbox_id = mb.id AND f.slug = 'spam');
+
+INSERT INTO folders (id, mailbox_id, slug, name, system_role, sort_order)
+SELECT 'fld_' || mb.id || '_scheduled', mb.id, 'scheduled', 'Scheduled', 'scheduled', 7
+FROM mailboxes mb
+WHERE NOT EXISTS (SELECT 1 FROM folders f WHERE f.mailbox_id = mb.id AND f.slug = 'scheduled');
+",
+        ),
+        mysql_sql: Some(
+            r"
+ALTER TABLE messages ADD COLUMN snoozed_until BIGINT NULL;
+ALTER TABLE messages ADD COLUMN trashed_at BIGINT NULL;
+ALTER TABLE messages ADD COLUMN spam_score INT NULL;
+ALTER TABLE messages ADD COLUMN auth_results TEXT NULL;
+ALTER TABLE folders ADD COLUMN color TEXT NULL;
+
+UPDATE folders SET system_role = 'inbox' WHERE slug = 'inbox' AND system_role IS NULL;
+UPDATE folders SET system_role = 'sent' WHERE slug = 'sent' AND system_role IS NULL;
+UPDATE folders SET system_role = 'drafts' WHERE slug = 'drafts' AND system_role IS NULL;
+UPDATE folders SET system_role = 'archive' WHERE slug = 'archive' AND system_role IS NULL;
+UPDATE folders SET system_role = 'trash' WHERE slug = 'trash' AND system_role IS NULL;
+
+INSERT INTO folders (id, mailbox_id, slug, name, system_role, sort_order)
+SELECT CONCAT('fld_', mb.id, '_spam'), mb.id, 'spam', 'Spam', 'spam', 6
+FROM mailboxes mb
+WHERE NOT EXISTS (SELECT 1 FROM folders f WHERE f.mailbox_id = mb.id AND f.slug = 'spam');
+
+INSERT INTO folders (id, mailbox_id, slug, name, system_role, sort_order)
+SELECT CONCAT('fld_', mb.id, '_scheduled'), mb.id, 'scheduled', 'Scheduled', 'scheduled', 7
+FROM mailboxes mb
+WHERE NOT EXISTS (SELECT 1 FROM folders f WHERE f.mailbox_id = mb.id AND f.slug = 'scheduled');
 ",
         ),
     },

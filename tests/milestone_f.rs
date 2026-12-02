@@ -43,6 +43,7 @@ async fn setup_app() -> TestApp {
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(FixedClock(1_764_710_000)),
         secure_cookies: false,
+        secret_key: mail_gol::secret_box::key_from_secret(None),
         allowed_origins: vec!["http://localhost:8787".to_owned()],
     });
     let router = build_router(state).ok().unwrap_or_default();
