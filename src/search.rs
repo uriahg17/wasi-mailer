@@ -26,21 +26,43 @@ pub fn sanitize_fts5_query(raw: &str) -> Option<String> {
     }
 }
 
-/// Runs a paginated full-text search restricted strictly to `scope`.
+/// Runs a paginated full-text search restricted strictly to `scope` (all authorized mailboxes).
 pub async fn search_messages(
     db: &dyn Database,
     scope: &MailboxScope,
     raw_query: &str,
     page: PageRequest,
 ) -> Result<Page<MessageSummary>> {
+    search_messages_scoped(db, scope, None, raw_query, page).await
+}
+
+/// Runs a paginated full-text search restricted to `scope`, optionally narrowed to a single
+/// authorized `mailbox_id` (used for `Cmd+F` current-account search vs `Cmd+Shift+F` global search).
+pub async fn search_messages_scoped(
+    db: &dyn Database,
+    scope: &MailboxScope,
+    mailbox_id: Option<&str>,
+    raw_query: &str,
+    page: PageRequest,
+) -> Result<Page<MessageSummary>> {
     let Some(fts_query) = sanitize_fts5_query(raw_query) else {
         return Ok(Page::new(Vec::new(), page, 0));
     };
-    if scope.mailbox_ids().is_empty() {
+
+    let target_ids: Vec<&str> = match mailbox_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(mb) => {
+            if !scope.contains(mb) {
+                return Ok(Page::new(Vec::new(), page, 0));
+            }
+            vec![mb]
+        }
+        None => scope.mailbox_ids().iter().map(String::as_str).collect(),
+    };
+    if target_ids.is_empty() {
         return Ok(Page::new(Vec::new(), page, 0));
     }
 
-    let placeholders = std::iter::repeat_n("?", scope.mailbox_ids().len())
+    let placeholders = std::iter::repeat_n("?", target_ids.len())
         .collect::<Vec<_>>()
         .join(", ");
 
@@ -50,10 +72,10 @@ pub async fn search_messages(
          JOIN messages m ON m.id = fts.message_id
          WHERE messages_fts MATCH ? AND m.mailbox_id IN ({placeholders})"
     );
-    let mut count_params = Vec::with_capacity(scope.mailbox_ids().len() + 1);
+    let mut count_params = Vec::with_capacity(target_ids.len() + 1);
     count_params.push(SqlValue::from(fts_query.as_str()));
-    for id in scope.mailbox_ids() {
-        count_params.push(SqlValue::from(id.as_str()));
+    for id in &target_ids {
+        count_params.push(SqlValue::from(*id));
     }
     let total_i64 = db
         .query_one(&count_sql, &count_params)

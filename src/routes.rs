@@ -39,15 +39,19 @@ use crate::pim::{
     delete_contact, list_calendar_events, list_contacts, render_icalendar, render_vcard,
 };
 use crate::repo::{
-    User, find_user_by_id, find_user_for_login, get_attachment, get_message_detail, list_folders,
-    list_messages,
+    User, find_user_by_id, find_user_for_login, get_attachment, get_message_detail_with_options,
+    is_safe_inline_mime, list_accessible_mailboxes, list_folders, list_messages,
+    move_message_to_folder, set_message_read, set_message_starred,
 };
-use crate::search::search_messages;
+use crate::search::search_messages_scoped;
 use crate::views::{
-    render_admin_page, render_calendar_page, render_compose_page, render_contacts_page,
-    render_drive_page, render_inbox_page, render_login_page, render_message_page,
-    render_search_page,
+    ComposePrefill, ShellContext, render_admin_page, render_calendar_page, render_compose_page,
+    render_contacts_page, render_drive_page, render_inbox_page, render_login_page,
+    render_message_page, render_search_page, render_settings_page,
 };
+
+const APP_CSS: &str = include_str!("../static/app.css");
+const APP_JS: &str = include_str!("../static/app.js");
 
 /// Clock provider for deterministic testing and portable timestamps.
 pub trait Clock: Send + Sync {
@@ -292,17 +296,98 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
-    // GET /api/messages/:id
+    // GET /static/app.css
+    let router = router.get("/static/app.css", |_req| async {
+        Binary {
+            content_type: "text/css; charset=utf-8".to_owned(),
+            body: bytes::Bytes::from_static(APP_CSS.as_bytes()),
+            content_disposition: None,
+        }
+        .into_response()
+    })?;
+
+    // GET /static/app.js
+    let router = router.get("/static/app.js", |_req| async {
+        Binary {
+            content_type: "application/javascript; charset=utf-8".to_owned(),
+            body: bytes::Bytes::from_static(APP_JS.as_bytes()),
+            content_disposition: None,
+        }
+        .into_response()
+    })?;
+
+    // GET /api/mailboxes (Account Switcher & Cmd+K Command Palette)
     let s = Arc::clone(&state);
-    let router = router.get("/api/messages/:id", move |req| {
+    let router = router.get("/api/mailboxes", move |req| {
         let s = Arc::clone(&s);
         async move {
             let user = match authenticate(&s, &req).await {
                 Ok(u) => u,
                 Err(e) => return e.into_response(),
             };
+            match list_accessible_mailboxes(s.db.as_ref(), &user.id).await {
+                Ok(mailboxes) => {
+                    Json(serde_json::json!({ "mailboxes": mailboxes })).into_response()
+                }
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // GET /api/messages/:id?images=1
+    let s = Arc::clone(&state);
+    let router = router.get("/api/messages/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Default, Deserialize)]
+            struct DetailQuery {
+                images: Option<u8>,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
             let msg_id = match req.path_params().require("id") {
                 Ok(id) => id.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            let allow_images = req.query::<DetailQuery>().unwrap_or_default().images == Some(1);
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
+                    .await
+                {
+                    Ok(sc) => sc,
+                    Err(e) => return e.into_response(),
+                };
+            match get_message_detail_with_options(s.db.as_ref(), &scope, &msg_id, allow_images)
+                .await
+            {
+                Ok(Some(detail)) => Json(detail).into_response(),
+                Ok(None) => GolError::NotFound("message not found".to_owned()).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // POST /api/messages/:id/read
+    let s = Arc::clone(&state);
+    let router = router.post("/api/messages/:id/read", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct ReadPayload {
+                is_read: bool,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let msg_id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            let payload: ReadPayload = match req.json() {
+                Ok(p) => p,
                 Err(e) => return e.into_response(),
             };
             let scope =
@@ -312,19 +397,96 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Ok(sc) => sc,
                     Err(e) => return e.into_response(),
                 };
-            match get_message_detail(s.db.as_ref(), &scope, &msg_id).await {
-                Ok(Some(detail)) => Json(detail).into_response(),
-                Ok(None) => GolError::NotFound("message not found".to_owned()).into_response(),
+            match set_message_read(s.db.as_ref(), &scope, &msg_id, payload.is_read).await {
+                Ok(true) => Json(serde_json::json!({ "updated": true })).into_response(),
+                Ok(false) => GolError::NotFound("message not found".to_owned()).into_response(),
                 Err(e) => e.into_response(),
             }
         }
     })?;
 
-    // GET /api/attachments/:id
+    // POST /api/messages/:id/star
+    let s = Arc::clone(&state);
+    let router = router.post("/api/messages/:id/star", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct StarPayload {
+                is_starred: bool,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let msg_id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            let payload: StarPayload = match req.json() {
+                Ok(p) => p,
+                Err(e) => return e.into_response(),
+            };
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
+                    .await
+                {
+                    Ok(sc) => sc,
+                    Err(e) => return e.into_response(),
+                };
+            match set_message_starred(s.db.as_ref(), &scope, &msg_id, payload.is_starred).await {
+                Ok(true) => Json(serde_json::json!({ "updated": true })).into_response(),
+                Ok(false) => GolError::NotFound("message not found".to_owned()).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // POST /api/messages/:id/move
+    let s = Arc::clone(&state);
+    let router = router.post("/api/messages/:id/move", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct MovePayload {
+                folder: String,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let msg_id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            let payload: MovePayload = match req.json() {
+                Ok(p) => p,
+                Err(e) => return e.into_response(),
+            };
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
+                    .await
+                {
+                    Ok(sc) => sc,
+                    Err(e) => return e.into_response(),
+                };
+            match move_message_to_folder(s.db.as_ref(), &scope, &msg_id, &payload.folder).await {
+                Ok(true) => Json(serde_json::json!({ "moved": true })).into_response(),
+                Ok(false) => GolError::NotFound("message or target folder not found".to_owned())
+                    .into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // GET /api/attachments/:id?disposition=inline|attachment
     let s = Arc::clone(&state);
     let router = router.get("/api/attachments/:id", move |req| {
         let s = Arc::clone(&s);
         async move {
+            #[derive(Default, Deserialize)]
+            struct DispQuery {
+                disposition: Option<String>,
+            }
             let user = match authenticate(&s, &req).await {
                 Ok(u) => u,
                 Err(e) => return e.into_response(),
@@ -333,6 +495,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(id) => id.to_owned(),
                 Err(e) => return e.into_response(),
             };
+            let want_inline = req
+                .query::<DispQuery>()
+                .unwrap_or_default()
+                .disposition
+                .as_deref()
+                == Some("inline");
             let scope =
                 match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
                     .await
@@ -349,10 +517,16 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             match s.store.get(&record.storage_key).await {
                 Ok(Some(data)) => {
                     let safe_name = record.meta.filename.replace(['"', '\r', '\n', '\\'], "_");
+                    let disp_kind = if want_inline && is_safe_inline_mime(&record.meta.content_type)
+                    {
+                        "inline"
+                    } else {
+                        "attachment"
+                    };
                     Binary {
                         content_type: record.meta.content_type,
                         body: data.bytes,
-                        content_disposition: Some(format!("attachment; filename=\"{safe_name}\"")),
+                        content_disposition: Some(format!("{disp_kind}; filename=\"{safe_name}\"")),
                     }
                     .into_response()
                 }
@@ -372,7 +546,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             if authenticate(&s, &req).await.is_ok() {
                 Redirect::found("/inbox").into_response()
             } else {
-                Html(render_login_page(None)).into_response()
+                let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
+                Html(render_login_page(None, branding.as_ref())).into_response()
             }
         }
     })?;
@@ -382,11 +557,15 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     let router = router.post("/login", move |req| {
         let s = Arc::clone(&s);
         async move {
+            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
             let payload: LoginPayload = match req.form() {
                 Ok(p) => p,
                 Err(_) => {
-                    let mut resp: Response =
-                        Html(render_login_page(Some("Invalid login form"))).into_response();
+                    let mut resp: Response = Html(render_login_page(
+                        Some("Invalid login form"),
+                        branding.as_ref(),
+                    ))
+                    .into_response();
                     *resp.status_mut() = StatusCode::BAD_REQUEST;
                     return resp;
                 }
@@ -398,8 +577,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     resp
                 }
                 Err(_) => {
-                    let mut resp: Response =
-                        Html(render_login_page(Some("Invalid email or password"))).into_response();
+                    let mut resp: Response = Html(render_login_page(
+                        Some("Invalid email or password"),
+                        branding.as_ref(),
+                    ))
+                    .into_response();
                     *resp.status_mut() = StatusCode::UNAUTHORIZED;
                     resp
                 }
@@ -433,6 +615,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             let q: MessageListQuery = req.query().unwrap_or_default();
             let folder = q.folder.as_deref().unwrap_or("inbox");
+            let page_num = q.page.unwrap_or(1).max(1);
             let scope =
                 match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
                     .await
@@ -440,31 +623,57 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Ok(sc) => sc,
                     Err(e) => return e.into_response(),
                 };
+            let mailboxes = list_accessible_mailboxes(s.db.as_ref(), &user.id)
+                .await
+                .unwrap_or_default();
             let folders = match list_folders(s.db.as_ref(), &scope).await {
                 Ok(f) => f,
                 Err(e) => return e.into_response(),
             };
+            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
             let page = match list_messages(
                 s.db.as_ref(),
                 &scope,
                 Some(folder),
                 q.mailbox_id.as_deref(),
-                PageRequest::default(),
+                PageRequest {
+                    page: page_num,
+                    per_page: 50,
+                },
             )
             .await
             {
                 Ok(p) => p,
                 Err(e) => return e.into_response(),
             };
-            Html(render_inbox_page(&user, &folders, folder, &page.items)).into_response()
+            let ctx = ShellContext {
+                user: &user,
+                mailboxes: &mailboxes,
+                folders: &folders,
+                active_mailbox_id: q.mailbox_id.as_deref(),
+                active_nav: folder,
+                branding: branding.as_ref(),
+            };
+            Html(render_inbox_page(
+                &ctx,
+                folder,
+                &page.items,
+                page.total,
+                page_num,
+            ))
+            .into_response()
         }
     })?;
 
-    // HTML Shell: GET /messages/:id
+    // HTML Shell: GET /messages/:id?images=1
     let s = Arc::clone(&state);
     let router = router.get("/messages/:id", move |req| {
         let s = Arc::clone(&s);
         async move {
+            #[derive(Default, Deserialize)]
+            struct MsgQ {
+                images: Option<u8>,
+            }
             let Ok(user) = authenticate(&s, &req).await else {
                 return Redirect::found("/").into_response();
             };
@@ -472,6 +681,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(id) => id.to_owned(),
                 Err(e) => return e.into_response(),
             };
+            let allow_images = req.query::<MsgQ>().unwrap_or_default().images == Some(1);
             let scope =
                 match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
                     .await
@@ -479,13 +689,27 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Ok(sc) => sc,
                     Err(e) => return e.into_response(),
                 };
+            let mailboxes = list_accessible_mailboxes(s.db.as_ref(), &user.id)
+                .await
+                .unwrap_or_default();
             let folders = match list_folders(s.db.as_ref(), &scope).await {
                 Ok(f) => f,
                 Err(e) => return e.into_response(),
             };
-            match get_message_detail(s.db.as_ref(), &scope, &msg_id).await {
+            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
+            match get_message_detail_with_options(s.db.as_ref(), &scope, &msg_id, allow_images)
+                .await
+            {
                 Ok(Some(detail)) => {
-                    Html(render_message_page(&user, &folders, &detail)).into_response()
+                    let ctx = ShellContext {
+                        user: &user,
+                        mailboxes: &mailboxes,
+                        folders: &folders,
+                        active_mailbox_id: Some(&detail.summary.mailbox_id),
+                        active_nav: &detail.summary.folder_slug,
+                        branding: branding.as_ref(),
+                    };
+                    Html(render_message_page(&ctx, &detail, allow_images)).into_response()
                 }
                 Ok(None) => GolError::NotFound("message not found".to_owned()).into_response(),
                 Err(e) => e.into_response(),
@@ -664,7 +888,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
-    // GET /api/search?q=...&page=1&per_page=25
+    // GET /api/search?q=...&mailbox_id=...&page=1&per_page=25
     let s = Arc::clone(&state);
     let router = router.get("/api/search", move |req| {
         let s = Arc::clone(&s);
@@ -673,6 +897,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             struct SearchQuery {
                 #[serde(default)]
                 q: String,
+                mailbox_id: Option<String>,
                 page: Option<u32>,
                 per_page: Option<u32>,
             }
@@ -692,7 +917,15 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 page: sq.page.unwrap_or(1).max(1),
                 per_page: sq.per_page.unwrap_or(25).clamp(1, 100),
             };
-            match search_messages(s.db.as_ref(), &scope, &sq.q, page_req).await {
+            match search_messages_scoped(
+                s.db.as_ref(),
+                &scope,
+                sq.mailbox_id.as_deref(),
+                &sq.q,
+                page_req,
+            )
+            .await
+            {
                 Ok(page) => Json(page).into_response(),
                 Err(e) => e.into_response(),
             }
@@ -738,10 +971,24 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     let router = router.get("/compose", move |req| {
         let s = Arc::clone(&s);
         async move {
+            #[derive(Default, Deserialize)]
+            struct ComposeQ {
+                mailbox_id: Option<String>,
+                to: Option<String>,
+                reply_to: Option<String>,
+            }
             let Ok(user) = authenticate(&s, &req).await else {
                 return Redirect::found("/").into_response();
             };
-            let scope = match resolve_mailbox_scope(
+            let cq: ComposeQ = req.query().unwrap_or_default();
+            let read_scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
+                    .await
+                {
+                    Ok(sc) => sc,
+                    Err(e) => return e.into_response(),
+                };
+            let send_scope = match resolve_mailbox_scope(
                 s.db.as_ref(),
                 &user.id,
                 MailboxPermission::SendOnBehalf,
@@ -751,16 +998,53 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(sc) => sc,
                 Err(e) => return e.into_response(),
             };
-            let folders = match list_folders(s.db.as_ref(), &scope).await {
-                Ok(f) => f,
-                Err(e) => return e.into_response(),
+            let mailboxes = list_accessible_mailboxes(s.db.as_ref(), &user.id)
+                .await
+                .unwrap_or_default();
+            let sendable: Vec<_> = mailboxes
+                .iter()
+                .filter(|m| send_scope.contains(&m.id))
+                .cloned()
+                .collect();
+            let folders = list_folders(s.db.as_ref(), &read_scope)
+                .await
+                .unwrap_or_default();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
+
+            let mut prefill = ComposePrefill {
+                mailbox_id: cq
+                    .mailbox_id
+                    .clone()
+                    .filter(|id| send_scope.contains(id))
+                    .or_else(|| sendable.first().map(|m| m.id.clone()))
+                    .unwrap_or_default(),
+                to: cq.to.unwrap_or_default(),
+                ..ComposePrefill::default()
             };
-            let default_mailbox = scope
-                .mailbox_ids()
-                .first()
-                .map(String::as_str)
-                .unwrap_or("");
-            Html(render_compose_page(&user, &folders, default_mailbox, None)).into_response()
+            if let Some(reply_id) = cq.reply_to
+                && let Ok(Some(orig)) =
+                    get_message_detail_with_options(s.db.as_ref(), &read_scope, &reply_id, false)
+                        .await
+            {
+                prefill.to = orig.summary.sender_address;
+                prefill.subject = if orig.summary.subject.to_ascii_lowercase().starts_with("re:") {
+                    orig.summary.subject
+                } else {
+                    format!("Re: {}", orig.summary.subject)
+                };
+                if send_scope.contains(&orig.summary.mailbox_id) {
+                    prefill.mailbox_id = orig.summary.mailbox_id;
+                }
+            }
+            let ctx = ShellContext {
+                user: &user,
+                mailboxes: &mailboxes,
+                folders: &folders,
+                active_mailbox_id: Some(&prefill.mailbox_id),
+                active_nav: "compose",
+                branding: branding.as_ref(),
+            };
+            Html(render_compose_page(&ctx, &sendable, &prefill, None)).into_response()
         }
     })?;
 
@@ -773,6 +1057,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             struct ComposeForm {
                 mailbox_id: String,
                 to: String,
+                #[serde(default)]
+                cc: String,
+                #[serde(default)]
+                bcc: String,
                 subject: String,
                 body_text: String,
                 #[serde(default)]
@@ -797,22 +1085,22 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(sc) => sc,
                 Err(e) => return e.into_response(),
             };
-            let to: Vec<String> = form
-                .to
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .collect();
+            let split_csv = |raw: &str| -> Vec<String> {
+                raw.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect()
+            };
             let input = SendInput {
                 mailbox_id: form.mailbox_id.clone(),
-                to,
-                cc: Vec::new(),
-                bcc: Vec::new(),
-                subject: form.subject,
-                body_text: form.body_text,
+                to: split_csv(&form.to),
+                cc: split_csv(&form.cc),
+                bcc: split_csv(&form.bcc),
+                subject: form.subject.clone(),
+                body_text: form.body_text.clone(),
                 body_html: None,
-                in_reply_to: form.in_reply_to.filter(|s| !s.trim().is_empty()),
+                in_reply_to: form.in_reply_to.clone().filter(|s| !s.trim().is_empty()),
                 references: None,
                 draft_id: None,
             };
@@ -828,13 +1116,39 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             {
                 Ok(_) => Redirect::see_other("/inbox?folder=sent").into_response(),
                 Err(e) => {
+                    let mailboxes = list_accessible_mailboxes(s.db.as_ref(), &user.id)
+                        .await
+                        .unwrap_or_default();
+                    let sendable: Vec<_> = mailboxes
+                        .iter()
+                        .filter(|m| send_scope.contains(&m.id))
+                        .cloned()
+                        .collect();
                     let folders = list_folders(s.db.as_ref(), &send_scope)
                         .await
                         .unwrap_or_default();
+                    let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
+                    let prefill = ComposePrefill {
+                        mailbox_id: form.mailbox_id,
+                        to: form.to,
+                        cc: form.cc,
+                        bcc: form.bcc,
+                        subject: form.subject,
+                        body_text: form.body_text,
+                        in_reply_to: form.in_reply_to,
+                    };
+                    let ctx = ShellContext {
+                        user: &user,
+                        mailboxes: &mailboxes,
+                        folders: &folders,
+                        active_mailbox_id: Some(&prefill.mailbox_id),
+                        active_nav: "compose",
+                        branding: branding.as_ref(),
+                    };
                     let mut resp = Html(render_compose_page(
-                        &user,
-                        &folders,
-                        &form.mailbox_id,
+                        &ctx,
+                        &sendable,
+                        &prefill,
                         Some(&e.public_message()),
                     ))
                     .into_response();
@@ -1517,11 +1831,15 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
-    // GET /api/drive/files/:id
+    // GET /api/drive/files/:id?disposition=inline|attachment
     let s = Arc::clone(&state);
     let router = router.get("/api/drive/files/:id", move |req| {
         let s = Arc::clone(&s);
         async move {
+            #[derive(Default, Deserialize)]
+            struct DispQuery {
+                disposition: Option<String>,
+            }
             let user = match authenticate(&s, &req).await {
                 Ok(u) => u,
                 Err(e) => return e.into_response(),
@@ -1530,16 +1848,27 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(v) => v.to_owned(),
                 Err(e) => return e.into_response(),
             };
+            let want_inline = req
+                .query::<DispQuery>()
+                .unwrap_or_default()
+                .disposition
+                .as_deref()
+                == Some("inline");
             match download_drive_file(s.db.as_ref(), s.store.as_ref(), &user.id, &id).await {
-                Ok(Some((meta, bytes))) => Binary {
-                    content_type: meta.content_type,
-                    body: bytes,
-                    content_disposition: Some(format!(
-                        "attachment; filename=\"{}\"",
-                        meta.filename
-                    )),
+                Ok(Some((meta, bytes))) => {
+                    let safe_name = meta.filename.replace(['"', '\r', '\n', '\\'], "_");
+                    let disp_kind = if want_inline && is_safe_inline_mime(&meta.content_type) {
+                        "inline"
+                    } else {
+                        "attachment"
+                    };
+                    Binary {
+                        content_type: meta.content_type,
+                        body: bytes,
+                        content_disposition: Some(format!("{disp_kind}; filename=\"{safe_name}\"")),
+                    }
+                    .into_response()
                 }
-                .into_response(),
                 Ok(None) => GolError::NotFound("drive file not found".to_owned()).into_response(),
                 Err(e) => e.into_response(),
             }
@@ -1640,7 +1969,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
-    // GET /search (SSR FTS5 search view)
+    // GET /search (SSR dual-scope search view)
     let s = Arc::clone(&state);
     let router = router.get("/search", move |req| {
         let s = Arc::clone(&s);
@@ -1648,6 +1977,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             #[derive(Default, Deserialize)]
             struct Q {
                 q: Option<String>,
+                mailbox_id: Option<String>,
             }
             let Ok(user) = authenticate(&s, &req).await else {
                 return Redirect::found("/login").into_response();
@@ -1659,16 +1989,22 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Ok(sc) => sc,
                     Err(e) => return e.into_response(),
                 };
+            let mailboxes = list_accessible_mailboxes(s.db.as_ref(), &user.id)
+                .await
+                .unwrap_or_default();
             let folders = list_folders(s.db.as_ref(), &scope)
                 .await
                 .unwrap_or_default();
-            let q = req.query::<Q>().unwrap_or_default().q.unwrap_or_default();
-            let results = if q.trim().is_empty() {
-                Vec::new()
+            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
+            let parsed = req.query::<Q>().unwrap_or_default();
+            let q = parsed.q.unwrap_or_default();
+            let (results, total) = if q.trim().is_empty() {
+                (Vec::new(), 0)
             } else {
-                search_messages(
+                search_messages_scoped(
                     s.db.as_ref(),
                     &scope,
+                    parsed.mailbox_id.as_deref(),
                     &q,
                     PageRequest {
                         page: 1,
@@ -1676,10 +2012,18 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     },
                 )
                 .await
-                .map(|p| p.items)
-                .unwrap_or_default()
+                .map(|p| (p.items, p.total))
+                .unwrap_or_else(|_| (Vec::new(), 0))
             };
-            Html(render_search_page(&user, &folders, &q, &results)).into_response()
+            let ctx = ShellContext {
+                user: &user,
+                mailboxes: &mailboxes,
+                folders: &folders,
+                active_mailbox_id: parsed.mailbox_id.as_deref(),
+                active_nav: "search",
+                branding: branding.as_ref(),
+            };
+            Html(render_search_page(&ctx, &q, &results, total)).into_response()
         }
     })?;
 
@@ -1698,17 +2042,29 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Ok(sc) => sc,
                     Err(e) => return e.into_response(),
                 };
+            let mailboxes = list_accessible_mailboxes(s.db.as_ref(), &user.id)
+                .await
+                .unwrap_or_default();
             let folders = list_folders(s.db.as_ref(), &scope)
                 .await
                 .unwrap_or_default();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
             let contacts = list_contacts(s.db.as_ref(), &user.id)
                 .await
                 .unwrap_or_default();
-            Html(render_contacts_page(&user, &folders, &contacts)).into_response()
+            let ctx = ShellContext {
+                user: &user,
+                mailboxes: &mailboxes,
+                folders: &folders,
+                active_mailbox_id: None,
+                active_nav: "contacts",
+                branding: branding.as_ref(),
+            };
+            Html(render_contacts_page(&ctx, &contacts)).into_response()
         }
     })?;
 
-    // POST /contacts (SSR form handler)
+    // POST /contacts (SSR form handler with phone & notes)
     let s = Arc::clone(&state);
     let router = router.post("/contacts", move |req| {
         let s = Arc::clone(&s);
@@ -1717,7 +2073,9 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             struct ContactForm {
                 full_name: String,
                 email: Option<String>,
+                phone: Option<String>,
                 organization: Option<String>,
+                notes: Option<String>,
             }
             let Ok(user) = authenticate(&s, &req).await else {
                 return Redirect::found("/login").into_response();
@@ -1725,10 +2083,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             if let Ok(form) = req.form::<ContactForm>() {
                 let input = ContactInput {
                     full_name: form.full_name,
-                    email: form.email,
-                    phone: None,
-                    organization: form.organization,
-                    notes: None,
+                    email: form.email.filter(|v| !v.trim().is_empty()),
+                    phone: form.phone.filter(|v| !v.trim().is_empty()),
+                    organization: form.organization.filter(|v| !v.trim().is_empty()),
+                    notes: form.notes.filter(|v| !v.trim().is_empty()),
                 };
                 let _ = create_contact(s.db.as_ref(), &user.id, &input, s.clock.now_unix()).await;
             }
@@ -1751,13 +2109,25 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Ok(sc) => sc,
                     Err(e) => return e.into_response(),
                 };
+            let mailboxes = list_accessible_mailboxes(s.db.as_ref(), &user.id)
+                .await
+                .unwrap_or_default();
             let folders = list_folders(s.db.as_ref(), &scope)
                 .await
                 .unwrap_or_default();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
             let events = list_calendar_events(s.db.as_ref(), &user.id, None, None)
                 .await
                 .unwrap_or_default();
-            Html(render_calendar_page(&user, &folders, &events)).into_response()
+            let ctx = ShellContext {
+                user: &user,
+                mailboxes: &mailboxes,
+                folders: &folders,
+                active_mailbox_id: None,
+                active_nav: "calendar",
+                branding: branding.as_ref(),
+            };
+            Html(render_calendar_page(&ctx, &events)).into_response()
         }
     })?;
 
@@ -1776,17 +2146,29 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Ok(sc) => sc,
                     Err(e) => return e.into_response(),
                 };
+            let mailboxes = list_accessible_mailboxes(s.db.as_ref(), &user.id)
+                .await
+                .unwrap_or_default();
             let folders = list_folders(s.db.as_ref(), &scope)
                 .await
                 .unwrap_or_default();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
             let files = list_drive_files(s.db.as_ref(), &user.id)
                 .await
                 .unwrap_or_default();
-            Html(render_drive_page(&user, &folders, &files)).into_response()
+            let ctx = ShellContext {
+                user: &user,
+                mailboxes: &mailboxes,
+                folders: &folders,
+                active_mailbox_id: None,
+                active_nav: "drive",
+                branding: branding.as_ref(),
+            };
+            Html(render_drive_page(&ctx, &files)).into_response()
         }
     })?;
 
-    // GET /admin (SSR admin view)
+    // GET /admin (SSR admin console)
     let s = Arc::clone(&state);
     let router = router.get("/admin", move |req| {
         let s = Arc::clone(&s);
@@ -1805,17 +2187,59 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Ok(sc) => sc,
                     Err(e) => return e.into_response(),
                 };
+            let mailboxes = list_accessible_mailboxes(s.db.as_ref(), &user.id)
+                .await
+                .unwrap_or_default();
             let folders = list_folders(s.db.as_ref(), &scope)
                 .await
                 .unwrap_or_default();
             let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
-            Html(render_admin_page(
-                &user,
-                &folders,
-                &users,
-                branding.as_ref(),
-            ))
-            .into_response()
+            let ctx = ShellContext {
+                user: &user,
+                mailboxes: &mailboxes,
+                folders: &folders,
+                active_mailbox_id: None,
+                active_nav: "admin",
+                branding: branding.as_ref(),
+            };
+            Html(render_admin_page(&ctx, &users, branding.as_ref())).into_response()
+        }
+    })?;
+
+    // GET /settings (SSR appearance, privacy, and security settings)
+    let s = Arc::clone(&state);
+    let router = router.get("/settings", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let Ok(user) = authenticate(&s, &req).await else {
+                return Redirect::found("/login").into_response();
+            };
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
+                    .await
+                {
+                    Ok(sc) => sc,
+                    Err(e) => return e.into_response(),
+                };
+            let mailboxes = list_accessible_mailboxes(s.db.as_ref(), &user.id)
+                .await
+                .unwrap_or_default();
+            let folders = list_folders(s.db.as_ref(), &scope)
+                .await
+                .unwrap_or_default();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
+            let passkeys = list_passkeys(s.db.as_ref(), &user.id)
+                .await
+                .unwrap_or_default();
+            let ctx = ShellContext {
+                user: &user,
+                mailboxes: &mailboxes,
+                folders: &folders,
+                active_mailbox_id: None,
+                active_nav: "settings",
+                branding: branding.as_ref(),
+            };
+            Html(render_settings_page(&ctx, &passkeys)).into_response()
         }
     })?;
 
@@ -1827,7 +2251,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             if authenticate(&s, &req).await.is_ok() {
                 return Redirect::found("/inbox").into_response();
             }
-            Html(render_login_page(None)).into_response()
+            let branding = get_domain_branding(s.db.as_ref(), "dom_example").await.ok();
+            Html(render_login_page(None, branding.as_ref())).into_response()
         }
     })?;
 

@@ -6,7 +6,7 @@ use gol::{Page, PageRequest};
 use serde::Serialize;
 
 use crate::access::{MailboxScope, UserRole};
-use crate::sanitize::sanitize_email_html;
+use crate::sanitize::sanitize_email_html_report;
 
 /// Authenticated user record.
 #[derive(Debug, Clone, Serialize)]
@@ -115,8 +115,58 @@ pub struct MessageDetail {
     pub body_text: String,
     /// Sanitized HTML body (tracking pixels blocked by default).
     pub body_html_sanitized: Option<String>,
+    /// Number of remote `http(s)` images blocked when remote images are disabled.
+    pub blocked_remote_images: usize,
     /// Attachment metadata list.
     pub attachments: Vec<AttachmentMeta>,
+}
+
+/// Accessible mailbox summary for Account Switcher and `Cmd+K` Command Palette.
+#[derive(Debug, Clone, Serialize)]
+pub struct MailboxSummary {
+    /// Mailbox ID.
+    pub id: String,
+    /// Email address.
+    pub address: String,
+    /// Display name.
+    pub display_name: String,
+    /// Whether this is a shared mailbox.
+    pub is_shared: bool,
+    /// Caller's permission level (`read_only`, `send_on_behalf`, `send_as`, `full_access`).
+    pub permission: String,
+    /// Unread count across Inbox for this mailbox.
+    pub unread_count: u64,
+}
+
+/// Returns `true` only for safe MIME types that may be previewed inline with `nosniff`.
+///
+/// Explicitly excludes `image/svg+xml`, `text/html`, and script types to prevent same-origin XSS.
+#[must_use]
+pub fn is_safe_inline_mime(content_type: &str) -> bool {
+    let base = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "image/png"
+            | "image/jpeg"
+            | "image/jpg"
+            | "image/webp"
+            | "image/gif"
+            | "application/pdf"
+            | "text/plain"
+            | "text/csv"
+            | "text/markdown"
+            | "application/json"
+            | "audio/mpeg"
+            | "audio/wav"
+            | "audio/ogg"
+            | "video/mp4"
+            | "video/webm"
+    )
 }
 
 /// Looks up a user by email for login.
@@ -286,11 +336,21 @@ pub async fn list_messages(
     Ok(Page::new(items, page_req, total))
 }
 
-/// Fetches a single message with sanitized HTML and attachment metadata if it belongs to `scope`.
+/// Fetches a message detail with remote images blocked by default.
 pub async fn get_message_detail(
     db: &dyn Database,
     scope: &MailboxScope,
     message_id: &str,
+) -> Result<Option<MessageDetail>> {
+    get_message_detail_with_options(db, scope, message_id, false).await
+}
+
+/// Fetches a message detail within `scope`, optionally allowing remote `http(s)` images.
+pub async fn get_message_detail_with_options(
+    db: &dyn Database,
+    scope: &MailboxScope,
+    message_id: &str,
+    allow_remote_images: bool,
 ) -> Result<Option<MessageDetail>> {
     if scope.mailbox_ids().is_empty() {
         return Ok(None);
@@ -330,9 +390,13 @@ pub async fn get_message_detail(
         });
     }
 
-    let body_html_sanitized = row
-        .opt_text("body_html")?
-        .map(|html| sanitize_email_html(&html, false));
+    let (body_html_sanitized, blocked_remote_images) = match row.opt_text("body_html")? {
+        Some(html) => {
+            let report = sanitize_email_html_report(&html, allow_remote_images);
+            (Some(report.html), report.blocked_remote_images)
+        }
+        None => (None, 0),
+    };
 
     let summary = MessageSummary {
         id: row.text("id")?,
@@ -355,8 +419,134 @@ pub async fn get_message_detail(
         recipient_addresses: row.text("recipient_addresses")?,
         body_text: row.text("body_text")?,
         body_html_sanitized,
+        blocked_remote_images,
         attachments,
     }))
+}
+
+/// Lists all mailboxes accessible to `user_id` with unread counts and permission level.
+pub async fn list_accessible_mailboxes(
+    db: &dyn Database,
+    user_id: &str,
+) -> Result<Vec<MailboxSummary>> {
+    let rows = db
+        .query(
+            "SELECT mb.id, mb.address, mb.display_name, mb.is_shared, mm.permission,
+                    (SELECT COUNT(*) FROM messages m
+                     JOIN folders f ON f.id = m.folder_id
+                     WHERE m.mailbox_id = mb.id AND f.slug = 'inbox' AND m.is_read = 0) AS unread_count
+             FROM mailboxes mb
+             JOIN mailbox_members mm ON mm.mailbox_id = mb.id
+             WHERE mm.user_id = ?
+             ORDER BY mb.is_shared ASC, mb.address ASC",
+            &[SqlValue::from(user_id)],
+        )
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for r in rows {
+        out.push(MailboxSummary {
+            id: r.text("id")?,
+            address: r.text("address")?,
+            display_name: r.text("display_name")?,
+            is_shared: r.bool("is_shared")?,
+            permission: r.text("permission")?,
+            unread_count: u64::try_from(r.i64("unread_count")?.max(0)).unwrap_or(0),
+        });
+    }
+    Ok(out)
+}
+
+/// Marks a message read or unread within `scope`.
+pub async fn set_message_read(
+    db: &dyn Database,
+    scope: &MailboxScope,
+    message_id: &str,
+    is_read: bool,
+) -> Result<bool> {
+    if scope.mailbox_ids().is_empty() {
+        return Ok(false);
+    }
+    let placeholders = in_placeholders(scope.mailbox_ids().len());
+    let sql =
+        format!("UPDATE messages SET is_read = ? WHERE id = ? AND mailbox_id IN ({placeholders})");
+    let mut params = Vec::with_capacity(scope.mailbox_ids().len() + 2);
+    params.push(SqlValue::from(is_read));
+    params.push(SqlValue::from(message_id));
+    for id in scope.mailbox_ids() {
+        params.push(SqlValue::from(id.as_str()));
+    }
+    Ok(db.execute(&sql, &params).await? > 0)
+}
+
+/// Stars or unstars a message within `scope`.
+pub async fn set_message_starred(
+    db: &dyn Database,
+    scope: &MailboxScope,
+    message_id: &str,
+    is_starred: bool,
+) -> Result<bool> {
+    if scope.mailbox_ids().is_empty() {
+        return Ok(false);
+    }
+    let placeholders = in_placeholders(scope.mailbox_ids().len());
+    let sql = format!(
+        "UPDATE messages SET is_starred = ? WHERE id = ? AND mailbox_id IN ({placeholders})"
+    );
+    let mut params = Vec::with_capacity(scope.mailbox_ids().len() + 2);
+    params.push(SqlValue::from(is_starred));
+    params.push(SqlValue::from(message_id));
+    for id in scope.mailbox_ids() {
+        params.push(SqlValue::from(id.as_str()));
+    }
+    Ok(db.execute(&sql, &params).await? > 0)
+}
+
+/// Moves a message to a target folder slug (e.g. `archive`, `trash`, `inbox`) within its own mailbox.
+pub async fn move_message_to_folder(
+    db: &dyn Database,
+    scope: &MailboxScope,
+    message_id: &str,
+    target_slug: &str,
+) -> Result<bool> {
+    if scope.mailbox_ids().is_empty() {
+        return Ok(false);
+    }
+    let placeholders = in_placeholders(scope.mailbox_ids().len());
+    let find_sql =
+        format!("SELECT mailbox_id FROM messages WHERE id = ? AND mailbox_id IN ({placeholders})");
+    let mut params = Vec::with_capacity(scope.mailbox_ids().len() + 1);
+    params.push(SqlValue::from(message_id));
+    for id in scope.mailbox_ids() {
+        params.push(SqlValue::from(id.as_str()));
+    }
+    let Some(row) = db.query_one(&find_sql, &params).await? else {
+        return Ok(false);
+    };
+    let mailbox_id = row.text("mailbox_id")?;
+    let Some(folder) = db
+        .query_one(
+            "SELECT id FROM folders WHERE mailbox_id = ? AND slug = ?",
+            &[
+                SqlValue::from(mailbox_id.as_str()),
+                SqlValue::from(target_slug),
+            ],
+        )
+        .await?
+    else {
+        return Ok(false);
+    };
+    let folder_id = folder.text("id")?;
+    let updated = db
+        .execute(
+            "UPDATE messages SET folder_id = ? WHERE id = ? AND mailbox_id = ?",
+            &[
+                SqlValue::from(folder_id.as_str()),
+                SqlValue::from(message_id),
+                SqlValue::from(mailbox_id.as_str()),
+            ],
+        )
+        .await?;
+    Ok(updated > 0)
 }
 
 /// Fetches an attachment record if its owning mailbox is in `scope`.
