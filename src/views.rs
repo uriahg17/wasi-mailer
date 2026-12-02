@@ -289,6 +289,67 @@ fn render_shell_page(ctx: &ShellContext<'_>, page_title: &str, content_html: &st
         format!("/compose?mailbox_id={}", encode_text(active_mb_id))
     };
 
+    let sidebar_inner = if let Some(admin_slug) = ctx.active_nav.strip_prefix("admin:") {
+        type AdminSidebarItem<'a> = (&'a str, &'a str, &'a str, &'a str);
+        let groups: &[(&str, &[AdminSidebarItem<'_>])] = &[
+            (
+                "Workspace",
+                &[
+                    ("admin", "/admin", "Overview", ICO_GRID),
+                    ("general", "/general", "General", ICO_SETTINGS),
+                    ("branding", "/branding", "Branding", ICO_PENCIL),
+                    ("agent", "/agent", "AI Agent", ICO_SPARKLE),
+                ],
+            ),
+            (
+                "Directory & Mail",
+                &[
+                    ("accounts", "/accounts", "Accounts", ICO_USERS),
+                    ("domains", "/domains", "Domains", ICO_SEND),
+                    ("mailboxes", "/mailboxes", "Mailboxes", ICO_MAIL),
+                    ("routing", "/routing", "Routing", ICO_FILTER),
+                    ("spam-filter", "/spam-filter", "Spam Filter", ICO_SHIELD),
+                ],
+            ),
+            (
+                "Operations",
+                &[
+                    ("webhooks", "/webhooks", "Webhooks", ICO_COPY),
+                    ("api-keys", "/api-keys", "API Keys", ICO_KB),
+                    ("backups", "/backups", "Backups", ICO_ARCHIVE),
+                    ("activity", "/activity", "Activity", ICO_LIST),
+                    ("licenses", "/licenses", "Licenses", ICO_CHECKLIST),
+                ],
+            ),
+        ];
+        let mut admin_nav = String::new();
+        for (group_name, items) in groups {
+            admin_nav.push_str(&format!(
+                r#"<div class="nav-section">{group_name}</div><ul class="nav-list">"#
+            ));
+            for (slug, href, label, ico) in *items {
+                let cls = if admin_slug == *slug { " active" } else { "" };
+                admin_nav.push_str(&format!(
+                    r#"<li><a class="nav-link{cls}" href="{href}" title="{label}">{ico}<span class="nav-label">{label}</span></a></li>"#
+                ));
+            }
+            admin_nav.push_str("</ul>");
+        }
+        format!(
+            r#"<a class="compose-pill" href="/inbox" title="Back to Mail">{ICO_CHEV_L}<span>Back to Mail</span></a>
+        <nav aria-label="Admin sections">{admin_nav}</nav>"#
+        )
+    } else {
+        format!(
+            r#"<a class="compose-pill" href="{compose_href}" title="Compose">{ICO_PENCIL}<span>Compose</span></a>
+        <nav aria-label="Mailboxes">
+          <ul class="nav-list">{folder_items}</ul>
+          <div class="nav-section">Workspace</div>
+          <ul class="nav-list">{ws_items}</ul>
+        </nav>"#
+        )
+    };
+
     let user_init = encode_text(&initials(&ctx.user.display_name)).into_owned();
     let user_name = encode_text(&ctx.user.display_name).into_owned();
     let user_email = encode_text(&ctx.user.email).into_owned();
@@ -344,12 +405,7 @@ fn render_shell_page(ctx: &ShellContext<'_>, page_title: &str, content_html: &st
       <div class="drawer-backdrop" id="drawer-backdrop" aria-hidden="true"></div>
       <div class="ai-backdrop" id="ai-backdrop" aria-hidden="true"></div>
       <aside class="sidebar">
-        <a class="compose-pill" href="{compose_href}" title="Compose">{ICO_PENCIL}<span>Compose</span></a>
-        <nav aria-label="Mailboxes">
-          <ul class="nav-list">{folder_items}</ul>
-          <div class="nav-section">Workspace</div>
-          <ul class="nav-list">{ws_items}</ul>
-        </nav>
+        {sidebar_inner}
         <div class="sidebar-foot">
           <button type="button" class="sidebar-acct-chip" data-open-palette title="Switch mailbox (⌘K)">
             <span class="sidebar-acct-label">{mb_label}</span>
@@ -1280,52 +1336,6 @@ pub fn render_admin_section_page(
     users: &[User],
     branding: Option<&DomainBranding>,
 ) -> String {
-    type AdminNavItem<'a> = (&'a str, &'a str, &'a str);
-    let nav_groups: &[(&str, &[AdminNavItem<'_>])] = &[
-        (
-            "Workspace",
-            &[
-                ("admin", "/admin", "Overview"),
-                ("general", "/general", "General"),
-                ("branding", "/branding", "Branding"),
-                ("agent", "/agent", "AI Agent"),
-            ],
-        ),
-        (
-            "Directory & Mail",
-            &[
-                ("accounts", "/accounts", "Accounts"),
-                ("domains", "/domains", "Domains"),
-                ("mailboxes", "/mailboxes", "Mailboxes"),
-                ("routing", "/routing", "Routing"),
-                ("spam-filter", "/spam-filter", "Spam Filter"),
-            ],
-        ),
-        (
-            "Operations",
-            &[
-                ("webhooks", "/webhooks", "Webhooks"),
-                ("api-keys", "/api-keys", "API Keys"),
-                ("backups", "/backups", "Backups"),
-                ("activity", "/activity", "Activity"),
-                ("licenses", "/licenses", "Licenses"),
-            ],
-        ),
-    ];
-
-    let mut rail_html = String::new();
-    for (group_name, items) in nav_groups {
-        rail_html.push_str(&format!(
-            r#"<div class="admin-rail-group">{group_name}</div>"#
-        ));
-        for (slug, href, label) in *items {
-            let cls = if section == *slug { " active" } else { "" };
-            rail_html.push_str(&format!(
-                r#"<a class="admin-rail-link{cls}" href="{href}">{label}</a>"#
-            ));
-        }
-    }
-
     let current_app = branding
         .map(|b| b.app_name.as_str())
         .filter(|s| !s.trim().is_empty())
@@ -1613,13 +1623,19 @@ pub fn render_admin_section_page(
       <a class="ico-btn" href="/api/admin/backup/export" title="Export JSON backup">{ICO_DOWNLOAD}</a>
     </div>
   </div>
-  <div class="admin-shell">
-    <nav class="admin-rail" aria-label="Admin sections">{rail_html}</nav>
-    <div class="admin-main">{section_body}</div>
-  </div>
+  <div class="admin-main">{section_body}</div>
 </main>"#
     );
-    render_shell_page(ctx, page_title, &content)
+    let admin_nav_key = format!("admin:{section}");
+    let admin_ctx = ShellContext {
+        user: ctx.user,
+        mailboxes: ctx.mailboxes,
+        active_mailbox_id: ctx.active_mailbox_id,
+        folders: ctx.folders,
+        active_nav: &admin_nav_key,
+        branding: ctx.branding,
+    };
+    render_shell_page(&admin_ctx, page_title, &content)
 }
 
 /// Renders the User Settings page.
