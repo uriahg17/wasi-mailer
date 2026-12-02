@@ -626,6 +626,7 @@ body.sidebar-mini .shortcuts-trigger .kbd { display: none; }
 .user-avatar-image[hidden] { display: none; }
 .user-avatar-image:not([hidden]) + span { visibility: hidden; }
 @media (max-width: 600px) {
+  #admin-create-user-form .admin-create-user-row { grid-template-columns: 1fr; }
   .settings-form-row { grid-template-columns: 1fr; gap: 10px; }
   .settings-inline { align-items: stretch; flex-direction: column; }
   .settings-scopes { grid-template-columns: 1fr; }
@@ -1806,6 +1807,11 @@ body.ai-expanded .ai-foot-inner {
 }
 .drive-list-row:last-child { border-bottom: none; }
 .drive-list-row:hover { background: var(--hover); }
+.admin-account-row { grid-template-columns: minmax(0, 1fr) auto; }
+.admin-account-identity { min-width: 0; }
+.admin-account-identity .crm-row-name,
+.admin-account-identity .crm-row-sub { display: block; }
+.admin-create-user-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .drive-mini-thumb {
   width: 28px;
   height: 28px;

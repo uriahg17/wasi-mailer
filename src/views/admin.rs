@@ -1,7 +1,7 @@
 //! Administration views.
 
 use super::icons::*;
-use super::shell::{ShellContext, avatar_tone, initials, render_shell_page};
+use super::shell::{ShellContext, render_shell_page};
 use crate::access::UserRole;
 use crate::admin::DomainBranding;
 use crate::general::GeneralSettings;
@@ -48,19 +48,15 @@ pub fn render_admin_section_page(
         ));
     }
     for u in users {
-        let init = encode_text(&initials(&u.display_name)).into_owned();
-        let tone = avatar_tone(&u.display_name);
         let role = if u.role == UserRole::Admin {
             "Admin"
         } else {
             "Member"
         };
         user_rows.push_str(&format!(
-            r#"<div class="drive-list-row" style="grid-template-columns:34px minmax(0,1fr) 80px">
-  <span class="avatar sm {tone}">{init}</span>
+            r#"<div class="drive-list-row admin-account-row">
   <a href="/accounts/{id}" style="min-width:0;text-decoration:none;color:inherit">
-    <div class="crm-row-name">{name}</div>
-    <div class="crm-row-sub">{email}</div>
+    <div class="admin-account-identity"><div class="crm-row-name">{name}</div><div class="crm-row-sub">{email}</div></div>
   </a>
   <span class="crm-org-pill" style="justify-self:end">{role}</span>
 </div>"#,
@@ -101,11 +97,11 @@ pub fn render_admin_section_page(
   <h2>Provision New Account</h2>
   <form id="admin-create-user-form" class="form-stack">
     <input type="hidden" name="domain_id" value="dom_demo">
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+    <div class="admin-create-user-row">
       <div><label class="field-label">Display Name</label><input class="input" name="display_name" required placeholder="Jane Doe"></div>
       <div><label class="field-label">Email Address</label><input class="input" name="email" type="email" required placeholder="jane@example.test"></div>
     </div>
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+    <div class="admin-create-user-row">
       <div><label class="field-label">Role</label><select class="input" name="role"><option value="member">Member</option><option value="admin">Admin</option></select></div>
       <div><label class="field-label">Initial Password (optional for passkey-only)</label><input class="input" name="password" type="password" placeholder="Leave blank for passkey-only"></div>
     </div>
@@ -146,7 +142,7 @@ pub fn render_admin_section_page(
     <input class="input" name="display_name" placeholder="Display name" required>
     <button class="pill-btn primary" type="submit">Create mailbox</button>
   </form>
-  <div id="admin-mailbox-list" class="drive-list settings-list"><p class="settings-empty">Loading mailboxes…</p></div>
+  <div id="admin-mailbox-list" class="settings-list"><p class="settings-empty">Loading mailboxes…</p></div>
 </section>"#,
                 account_options = account_options,
             ),

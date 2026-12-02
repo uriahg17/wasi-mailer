@@ -846,8 +846,8 @@
         if (!response.ok) return;
         const data = await response.json();
         accountList.innerHTML = data.accounts.map((account) =>
-          '<a class="drive-list-row" style="grid-template-columns:minmax(0,1fr) auto" href="/accounts/' + esc(account.id) + '">' +
-          '<span><strong>' + esc(account.display_name) + '</strong><small class="crm-row-sub">' + esc(account.email) + '</small></span>' +
+          '<a class="drive-list-row admin-account-row" href="/accounts/' + esc(account.id) + '">' +
+          '<span class="admin-account-identity"><strong class="crm-row-name">' + esc(account.display_name) + '</strong><small class="crm-row-sub">' + esc(account.email) + '</small></span>' +
           '<span class="crm-org-pill">' + esc(account.role) + (account.is_primary ? " · Primary" : "") +
           (account.deleted ? " · Deleted" : account.disabled ? " · Disabled" : "") + '</span></a>'
         ).join("") || '<p class="settings-empty">No accounts match these filters.</p>';
