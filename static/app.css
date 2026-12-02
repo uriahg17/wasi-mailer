@@ -1920,6 +1920,7 @@ body.ai-expanded .ai-foot-inner {
   transition: background 110ms ease, border-color 110ms ease;
 }
 .pill-btn:hover { background: var(--hover); }
+.pill-btn:disabled { opacity: .55; cursor: not-allowed; }
 .pill-btn.primary {
   background: var(--accent);
   border-color: var(--accent);

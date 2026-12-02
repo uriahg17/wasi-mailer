@@ -162,7 +162,7 @@ pub async fn retry_due(
     Ok(processed)
 }
 
-/// Enqueues scheduled retry records for the Workers `INBOUND_QUEUE` consumer.
+/// Enqueues scheduled retry records for the Workers `OUTBOUND_QUEUE` consumer.
 pub async fn enqueue_retries(
     db: &dyn Database,
     queue: &dyn QueueProducer,
@@ -190,7 +190,7 @@ pub async fn enqueue_retries(
         let bytes = serde_json::to_vec(&payload)
             .map_err(|error| GolError::Internal(format!("serialize webhook retry: {error}")))?;
         queue
-            .enqueue("inbound", Bytes::from(bytes), Some(&id))
+            .enqueue("outbound", Bytes::from(bytes), Some(&id))
             .await?;
         enqueued += 1;
     }

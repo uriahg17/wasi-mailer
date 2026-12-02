@@ -2218,6 +2218,8 @@
 
   let importJobsTimer = null;
   let desktopNotificationTimer = null;
+  let desktopNotificationSocket = null;
+  let desktopNotificationFallbackTimer = null;
   let desktopNotificationCursor = Math.floor(Date.now() / 1000);
   const seenDesktopEvents = new Set();
 
@@ -2226,33 +2228,83 @@
       clearInterval(desktopNotificationTimer);
       desktopNotificationTimer = null;
     }
+    if (desktopNotificationFallbackTimer !== null) {
+      clearTimeout(desktopNotificationFallbackTimer);
+      desktopNotificationFallbackTimer = null;
+    }
+    if (desktopNotificationSocket !== null) {
+      desktopNotificationSocket.close();
+      desktopNotificationSocket = null;
+    }
   }
 
   function startDesktopNotifications() {
-    if (desktopNotificationTimer !== null || !("Notification" in window) || Notification.permission !== "granted") return;
+    if (desktopNotificationTimer !== null || desktopNotificationSocket !== null || !("Notification" in window) || Notification.permission !== "granted") return;
+    const showEvent = (event) => {
+      desktopNotificationCursor = Math.max(desktopNotificationCursor, Number(event.timestamp) || 0);
+      if (event.event_type !== "message.received") return;
+      const id = event.payload?.id || "";
+      const key = `${event.topic}:${id}:${event.timestamp}`;
+      if (seenDesktopEvents.has(key)) return;
+      seenDesktopEvents.add(key);
+      if (seenDesktopEvents.size > 256) seenDesktopEvents.delete(seenDesktopEvents.values().next().value);
+      const notification = new Notification(event.payload?.sender || "New message", {
+        body: event.payload?.subject || "You received a new message.",
+        tag: id || key,
+      });
+      if (id) notification.onclick = () => { window.focus(); pjaxNavigate("/messages/" + encodeURIComponent(id)); };
+    };
     const poll = async () => {
       try {
         const response = await fetch(`/api/events?since=${desktopNotificationCursor}`);
         if (!response.ok) return;
         const data = await response.json();
-        for (const event of data.events || []) {
-          desktopNotificationCursor = Math.max(desktopNotificationCursor, Number(event.timestamp) || 0);
-          if (event.event_type !== "message.received") continue;
-          const id = event.payload?.id || "";
-          const key = `${event.topic}:${id}:${event.timestamp}`;
-          if (seenDesktopEvents.has(key)) continue;
-          seenDesktopEvents.add(key);
-          if (seenDesktopEvents.size > 256) seenDesktopEvents.delete(seenDesktopEvents.values().next().value);
-          const notification = new Notification(event.payload?.sender || "New message", {
-            body: event.payload?.subject || "You received a new message.",
-            tag: id || key,
-          });
-          if (id) notification.onclick = () => { window.focus(); pjaxNavigate("/messages/" + encodeURIComponent(id)); };
-        }
+        for (const event of data.events || []) showEvent(event);
       } catch {}
     };
-    poll();
-    desktopNotificationTimer = setInterval(poll, 10000);
+    const startPolling = () => {
+      if (desktopNotificationTimer !== null) return;
+      poll();
+      desktopNotificationTimer = setInterval(poll, 10000);
+    };
+    if (!("WebSocket" in window)) {
+      startPolling();
+      return;
+    }
+    const protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    try {
+      const socket = new WebSocket(`${protocol}//${location.host}/api/realtime/ws`);
+      desktopNotificationSocket = socket;
+      socket.onopen = () => {
+        if (desktopNotificationTimer !== null) {
+          clearInterval(desktopNotificationTimer);
+          desktopNotificationTimer = null;
+        }
+        if (desktopNotificationFallbackTimer !== null) {
+          clearTimeout(desktopNotificationFallbackTimer);
+          desktopNotificationFallbackTimer = null;
+        }
+      };
+      socket.onmessage = (event) => {
+        try {
+          showEvent(JSON.parse(event.data));
+        } catch {}
+      };
+      socket.onerror = () => socket.close();
+      socket.onclose = () => {
+        if (desktopNotificationSocket !== socket) return;
+        desktopNotificationSocket = null;
+        if (desktopNotificationFallbackTimer !== null) {
+          clearTimeout(desktopNotificationFallbackTimer);
+          desktopNotificationFallbackTimer = null;
+        }
+        startPolling();
+      };
+      desktopNotificationFallbackTimer = setTimeout(startPolling, 5000);
+    } catch {
+      desktopNotificationSocket = null;
+      startPolling();
+    }
   }
 
   async function initSettings() {

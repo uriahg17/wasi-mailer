@@ -131,6 +131,9 @@ pub struct AppState {
     pub transport_resolver: Arc<dyn MailTransportResolver>,
     /// Mockable HTTP client for external provider APIs.
     pub provider_http: Arc<dyn gol::http_client::HttpClient>,
+    /// Optional Workers environment fallback for Cloudflare control-plane operations.
+    #[cfg(target_arch = "wasm32")]
+    pub cloudflare_api_token: Option<String>,
     /// Rate limiter for auth and outbound send endpoints.
     pub rate_limiter: Arc<dyn RateLimiter>,
     /// Realtime mailbox event publisher.
@@ -881,7 +884,7 @@ async fn cloudflare_api_for_domain(
         .and_then(serde_json::Value::as_str)
         .filter(|token| !token.trim().is_empty())
         .map(ToOwned::to_owned)
-        .or({
+        .or_else(|| {
             #[cfg(not(target_arch = "wasm32"))]
             {
                 std::env::var("CLOUDFLARE_API_TOKEN")
@@ -890,7 +893,10 @@ async fn cloudflare_api_for_domain(
             }
             #[cfg(target_arch = "wasm32")]
             {
-                None
+                state
+                    .cloudflare_api_token
+                    .clone()
+                    .filter(|token| !token.trim().is_empty())
             }
         })
         .ok_or_else(|| GolError::BadRequest("Cloudflare API token is not configured".to_owned()))?;
@@ -902,6 +908,86 @@ async fn cloudflare_api_for_domain(
         .map_err(cloudflare_api_error)?
         .ok_or_else(|| GolError::NotFound("Cloudflare zone not found".to_owned()))?;
     Ok((api, zone))
+}
+
+async fn sync_cloudflare_address(state: &AppState, address: &str, enabled: bool) -> Result<()> {
+    let Some((_, domain_name)) = address.rsplit_once('@') else {
+        return Ok(());
+    };
+    let Some(domain) = state
+        .db
+        .query_one(
+            "SELECT id, receiving_provider FROM domains WHERE lower(name) = ?",
+            &[gol::db::SqlValue::from(domain_name.to_ascii_lowercase())],
+        )
+        .await?
+    else {
+        return Ok(());
+    };
+    if domain.text("receiving_provider")? != "cloudflare" {
+        return Ok(());
+    }
+    let domain_id = domain.text("id")?;
+    let (api, zone) = cloudflare_api_for_domain(state, &domain_id).await?;
+    let rules = api
+        .list_email_routing_rules(&zone.id)
+        .await
+        .map_err(cloudflare_api_error)?;
+    let matching = rules
+        .into_iter()
+        .filter(|rule| {
+            rule.matchers.iter().any(|matcher| {
+                matcher.get("field").and_then(serde_json::Value::as_str) == Some("to")
+                    && matcher.get("value").and_then(serde_json::Value::as_str) == Some(address)
+            })
+        })
+        .collect::<Vec<_>>();
+    if enabled {
+        if matching.is_empty() {
+            let worker = cloudflare_worker_name();
+            api.create_worker_rule(&zone.id, address, &worker)
+                .await
+                .map_err(cloudflare_api_error)?;
+        }
+    } else {
+        for rule in matching {
+            api.delete_email_routing_rule(&zone.id, &rule.id)
+                .await
+                .map_err(cloudflare_api_error)?;
+        }
+    }
+    Ok(())
+}
+
+async fn sync_cloudflare_catch_all(state: &AppState, domain_id: &str, enabled: bool) -> Result<()> {
+    let provider = state
+        .db
+        .query_one(
+            "SELECT receiving_provider FROM domains WHERE id = ?",
+            &[gol::db::SqlValue::from(domain_id)],
+        )
+        .await?
+        .ok_or_else(|| GolError::NotFound("domain not found".to_owned()))?;
+    if provider.text("receiving_provider")? != "cloudflare" {
+        return Ok(());
+    }
+    let (api, zone) = cloudflare_api_for_domain(state, domain_id).await?;
+    let worker = cloudflare_worker_name();
+    api.set_catch_all_worker(&zone.id, &worker, enabled)
+        .await
+        .map(|_| ())
+        .map_err(cloudflare_api_error)
+}
+
+fn cloudflare_worker_name() -> String {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::var("MAIL_GOL_EMAIL_WORKER").unwrap_or_else(|_| "mail-gol".to_owned())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        "mail-gol".to_owned()
+    }
 }
 
 async fn cloudflare_dns_plan(
@@ -1271,7 +1357,7 @@ async fn dispatch_import_job(state: Arc<AppState>, job_id: String) -> Result<()>
             .map_err(|error| GolError::Internal(format!("serialize import job failed: {error}")))?;
         state
             .queue
-            .enqueue("inbound", Bytes::from(bytes), None)
+            .enqueue("outbound", Bytes::from(bytes), None)
             .await?;
     }
     #[cfg(all(not(target_arch = "wasm32"), feature = "serve"))]
@@ -1311,7 +1397,7 @@ async fn dispatch_import_job(state: Arc<AppState>, job_id: String) -> Result<()>
             .map_err(|error| GolError::Internal(format!("serialize import job failed: {error}")))?;
         state
             .queue
-            .enqueue("inbound", Bytes::from(bytes), None)
+            .enqueue("outbound", Bytes::from(bytes), None)
             .await?;
     }
     Ok(())
@@ -1961,7 +2047,7 @@ async fn enqueue_outbound_message(state: &AppState, message_id: &str) -> Result<
         .map_err(|error| GolError::Internal(format!("serialize outbound job: {error}")))?;
         state
             .queue
-            .enqueue("inbound", Bytes::from(payload), Some(message_id))
+            .enqueue("outbound", Bytes::from(payload), Some(message_id))
             .await?;
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -3126,6 +3212,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 ],
             ).await {
                 Ok(_) => {
+                    if let Err(error) = sync_cloudflare_address(&s, &address, true).await {
+                        let _ = s.db.execute(
+                            "DELETE FROM mailbox_aliases WHERE id = ?",
+                            &[gol::db::SqlValue::from(id.as_str())],
+                        ).await;
+                        return error.into_response();
+                    }
                     audit_request(&s, &req, Some(&user.id), "settings.alias.create", Some(("alias", &id)), serde_json::json!({})).await;
                     let mut response = Json(serde_json::json!({ "id": id, "address": address, "display_name": input.display_name.trim() })).into_response();
                     *response.status_mut() = StatusCode::CREATED;
@@ -3147,6 +3240,24 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(id) => id.to_owned(),
                 Err(error) => return error.into_response(),
             };
+            let Some(alias) = (match s.db.query_one(
+                "SELECT address FROM mailbox_aliases WHERE id = ? AND mailbox_id IN (
+                    SELECT mailbox_id FROM mailbox_members WHERE user_id = ? AND permission = 'full_access'
+                )",
+                &[
+                    gol::db::SqlValue::from(id.as_str()),
+                    gol::db::SqlValue::from(user.id.as_str()),
+                ],
+            ).await {
+                Ok(alias) => alias,
+                Err(error) => return error.into_response(),
+            }) else {
+                return GolError::NotFound("alias not found".to_owned()).into_response();
+            };
+            let address = alias.text("address").unwrap_or_default();
+            if let Err(error) = sync_cloudflare_address(&s, &address, false).await {
+                return error.into_response();
+            }
             match s.db.execute(
                 "DELETE FROM mailbox_aliases WHERE id = ? AND mailbox_id IN (SELECT mailbox_id FROM mailbox_members WHERE user_id = ? AND permission = 'full_access')",
                 &[gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(user.id.as_str())],
@@ -6640,6 +6751,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 &[gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(owner_id.as_str()), gol::db::SqlValue::from(now)],
             ).await { return error.into_response(); }
             if let Err(error) = ensure_system_folders(s.db.as_ref(), &id).await { return error.into_response(); }
+            if let Err(error) = sync_cloudflare_address(&s, &address, true).await {
+                let _ = s.db.execute(
+                    "DELETE FROM mailboxes WHERE id = ?",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                ).await;
+                return error.into_response();
+            }
             audit_request(&s, &req, Some(&actor.id), "admin.mailbox.create", Some(("mailbox", &id)), serde_json::json!({ "address": address, "owner_id": owner_id })).await;
             let mut response = Json(serde_json::json!({ "id": id, "address": address })).into_response();
             *response.status_mut() = StatusCode::CREATED;
@@ -6670,7 +6788,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let Some(row) = (match s
                 .db
                 .query_one(
-                    "SELECT address FROM mailboxes WHERE id = ?",
+                    "SELECT address, domain_id, catch_all FROM mailboxes WHERE id = ?",
                     &[gol::db::SqlValue::from(id.as_str())],
                 )
                 .await
@@ -6683,6 +6801,33 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let address = row.text("address").unwrap_or_default();
             if !input.confirm_address.trim().eq_ignore_ascii_case(&address) {
                 return settings_validation_response("confirm_address", "address does not match");
+            }
+            if let Err(error) = sync_cloudflare_address(&s, &address, false).await {
+                return error.into_response();
+            }
+            let aliases = match s
+                .db
+                .query(
+                    "SELECT address FROM mailbox_aliases WHERE mailbox_id = ?",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                )
+                .await
+            {
+                Ok(aliases) => aliases,
+                Err(error) => return error.into_response(),
+            };
+            for alias in aliases {
+                let address = alias.text("address").unwrap_or_default();
+                if let Err(error) = sync_cloudflare_address(&s, &address, false).await {
+                    return error.into_response();
+                }
+            }
+            if row.bool("catch_all").unwrap_or(false)
+                && let Err(error) =
+                    sync_cloudflare_catch_all(&s, &row.text("domain_id").unwrap_or_default(), false)
+                        .await
+            {
+                return error.into_response();
             }
             match s
                 .db
@@ -6760,6 +6905,9 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             {
                 return error.into_response();
             }
+            if let Err(error) = sync_cloudflare_catch_all(&s, &domain_id, input.enabled).await {
+                return error.into_response();
+            }
             audit_request(
                 &s,
                 &req,
@@ -6800,6 +6948,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 "INSERT INTO mailbox_aliases (id, mailbox_id, address, display_name, created_at) VALUES (?, ?, ?, ?, ?)",
                 &[gol::db::SqlValue::from(alias_id.as_str()), gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(address.as_str()), gol::db::SqlValue::from(input.display_name.trim()), gol::db::SqlValue::from(s.clock.now_unix())],
             ).await { return error.into_response(); }
+            if let Err(error) = sync_cloudflare_address(&s, &address, true).await {
+                let _ = s.db.execute(
+                    "DELETE FROM mailbox_aliases WHERE id = ?",
+                    &[gol::db::SqlValue::from(alias_id.as_str())],
+                ).await;
+                return error.into_response();
+            }
             audit_request(&s, &req, Some(&actor.id), "admin.mailbox.alias.create", Some(("mailbox", &id)), serde_json::json!({ "address": address })).await;
             Json(serde_json::json!({ "id": alias_id, "address": address })).into_response()
         }
@@ -6820,6 +6975,26 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(id) => id.to_owned(),
                 Err(error) => return error.into_response(),
             };
+            let Some(alias) = (match s
+                .db
+                .query_one(
+                    "SELECT address FROM mailbox_aliases WHERE id = ? AND mailbox_id = ?",
+                    &[
+                        gol::db::SqlValue::from(alias_id.as_str()),
+                        gol::db::SqlValue::from(id.as_str()),
+                    ],
+                )
+                .await
+            {
+                Ok(alias) => alias,
+                Err(error) => return error.into_response(),
+            }) else {
+                return GolError::NotFound("alias not found".to_owned()).into_response();
+            };
+            let address = alias.text("address").unwrap_or_default();
+            if let Err(error) = sync_cloudflare_address(&s, &address, false).await {
+                return error.into_response();
+            }
             match s
                 .db
                 .execute(

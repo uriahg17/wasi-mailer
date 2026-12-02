@@ -66,48 +66,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         relay_secret,
         allowed_origins: vec![format!("http://{addr}")],
     });
-    let retry_state = Arc::clone(&state);
+    let scheduled_state = Arc::clone(&state);
     tokio::spawn(async move {
-        let mut timer = tokio::time::interval(std::time::Duration::from_secs(10));
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
         loop {
             timer.tick().await;
-            if let Ok(http) = mail_gol::webhooks::runtime_http_client() {
-                let _ = mail_gol::webhooks::retry_due(
-                    retry_state.db.as_ref(),
-                    http.as_ref(),
-                    &retry_state.secret_key,
-                    retry_state.clock.now_unix(),
-                )
-                .await;
+            let now = scheduled_state.clock.now_unix();
+            if now.div_euclid(60).rem_euclid(5) == 0
+                && let Err(error) =
+                    mail_gol::scheduler::run_scheduled(&scheduled_state, now, "*/5 * * * *").await
+            {
+                eprintln!("five-minute scheduled work failed: {error}");
             }
-        }
-    });
-    let outbound_state = Arc::clone(&state);
-    tokio::spawn(async move {
-        let mut timer = tokio::time::interval(std::time::Duration::from_secs(10));
-        loop {
-            timer.tick().await;
-            let _ = mail_gol::outbound::process_due_outbound_jobs(
-                outbound_state.db.as_ref(),
-                outbound_state.store.as_ref(),
-                outbound_state.transport_resolver.as_ref(),
-                outbound_state.clock.now_unix(),
-                25,
-            )
-            .await;
-        }
-    });
-    let backup_state = Arc::clone(&state);
-    tokio::spawn(async move {
-        let mut timer = tokio::time::interval(std::time::Duration::from_secs(86_400));
-        loop {
-            timer.tick().await;
-            let _ = mail_gol::backup::run_scheduled_backup(
-                backup_state.db.as_ref(),
-                backup_state.store.as_ref(),
-                backup_state.clock.now_unix(),
-            )
-            .await;
+            if now.div_euclid(60).rem_euclid(1_440) == 180
+                && let Err(error) =
+                    mail_gol::scheduler::run_scheduled(&scheduled_state, now, "0 3 * * *").await
+            {
+                eprintln!("daily scheduled work failed: {error}");
+            }
         }
     });
     if let Ok(address) = std::env::var("MAIL_GOL_SMTP_LISTEN") {

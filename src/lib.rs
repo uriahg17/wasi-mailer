@@ -25,6 +25,7 @@ pub mod routes;
 pub mod routing;
 pub mod rules;
 pub mod sanitize;
+pub mod scheduler;
 pub mod schema;
 pub mod search;
 pub mod secret_box;
@@ -39,6 +40,7 @@ pub mod views;
 pub mod webhooks;
 
 #[cfg(feature = "workers")]
+#[allow(missing_docs)]
 pub mod worker;
 
 #[cfg(test)]
