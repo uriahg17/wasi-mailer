@@ -2,7 +2,7 @@
 
 use gol::db::Migration;
 
-/// Embedded forward-only migrations (`0001`–`0013`) for `mail-gol`.
+/// Embedded forward-only migrations for `mail-gol`.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: "0001",
@@ -1624,6 +1624,58 @@ ALTER TABLE import_jobs ADD COLUMN IF NOT EXISTS cursor_bytes BIGINT NOT NULL DE
         mysql_sql: Some(
             r"
 ALTER TABLE import_jobs ADD COLUMN cursor_bytes BIGINT NOT NULL DEFAULT 0;
+",
+        ),
+    },
+    Migration {
+        version: "0020",
+        name: "admin_account_lifecycle",
+        sqlite_sql: r"
+ALTER TABLE users ADD COLUMN deleted_at INTEGER;
+ALTER TABLE users ADD COLUMN is_primary INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN permissions TEXT;
+UPDATE users SET is_primary = 1 WHERE id = (
+    SELECT id FROM users WHERE role = 'admin' AND disabled = FALSE AND deleted_at IS NULL ORDER BY created_at ASC, id ASC LIMIT 1
+);
+",
+        postgres_sql: Some(
+            r"
+ALTER TABLE users ADD COLUMN IF NOT EXISTS deleted_at BIGINT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS is_primary BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS permissions TEXT;
+UPDATE users SET is_primary = TRUE WHERE id = (
+    SELECT id FROM users WHERE role = 'admin' AND disabled = FALSE AND deleted_at IS NULL ORDER BY created_at ASC, id ASC LIMIT 1
+);
+",
+        ),
+        mysql_sql: Some(
+            r"
+ALTER TABLE users ADD COLUMN deleted_at BIGINT NULL;
+ALTER TABLE users ADD COLUMN is_primary TINYINT(1) NOT NULL DEFAULT 0;
+ALTER TABLE users ADD COLUMN permissions TEXT NULL;
+UPDATE users SET is_primary = 1 WHERE id = (
+    SELECT id FROM (SELECT id FROM users WHERE role = 'admin' AND disabled = FALSE AND deleted_at IS NULL ORDER BY created_at ASC, id ASC LIMIT 1) AS first_admin
+);
+",
+        ),
+    },
+    Migration {
+        version: "0021",
+        name: "routing_rule_order",
+        sqlite_sql: r"
+ALTER TABLE routing_rules ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_routing_rules_phase_order ON routing_rules(domain_id, phase, priority DESC, created_at ASC);
+",
+        postgres_sql: Some(
+            r"
+ALTER TABLE routing_rules ADD COLUMN IF NOT EXISTS created_at BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX IF NOT EXISTS idx_routing_rules_phase_order ON routing_rules(domain_id, phase, priority DESC, created_at ASC);
+",
+        ),
+        mysql_sql: Some(
+            r"
+ALTER TABLE routing_rules ADD COLUMN created_at BIGINT NOT NULL DEFAULT 0;
+CREATE INDEX idx_routing_rules_phase_order ON routing_rules(domain_id, phase, priority DESC, created_at ASC);
 ",
         ),
     },

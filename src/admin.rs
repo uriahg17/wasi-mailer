@@ -84,7 +84,8 @@ pub async fn list_users(db: &dyn Database, actor: &User) -> Result<Vec<User>> {
     require(&AdminOnlyPolicy, actor, &(), &())?;
     let rows = db
         .query(
-            "SELECT id, email, display_name, role, disabled FROM users ORDER BY created_at ASC, id ASC",
+            "SELECT id, email, display_name, role, disabled FROM users
+             WHERE deleted_at IS NULL ORDER BY created_at ASC, id ASC",
             &[],
         )
         .await?;
@@ -123,13 +124,14 @@ pub async fn create_user_with_mailbox(
 
     db.execute(
         "INSERT INTO users (id, email, display_name, password_hash, role, disabled, created_at)
-         VALUES (?, ?, ?, ?, ?, 0, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
         &[
             SqlValue::from(user_id.as_str()),
             SqlValue::from(email.as_str()),
             SqlValue::from(input.display_name.trim()),
             SqlValue::from(pw_hash.as_str()),
             SqlValue::from(input.role.as_str()),
+            SqlValue::from(false),
             SqlValue::from(now_unix),
         ],
     )
@@ -137,12 +139,13 @@ pub async fn create_user_with_mailbox(
 
     db.execute(
         "INSERT INTO mailboxes (id, domain_id, address, display_name, is_shared, created_at)
-         VALUES (?, ?, ?, ?, 0, ?)",
+         VALUES (?, ?, ?, ?, ?, ?)",
         &[
             SqlValue::from(mailbox_id.as_str()),
             SqlValue::from(input.domain_id.trim()),
             SqlValue::from(email.as_str()),
             SqlValue::from(input.display_name.trim()),
+            SqlValue::from(false),
             SqlValue::from(now_unix),
         ],
     )
@@ -160,6 +163,23 @@ pub async fn create_user_with_mailbox(
     .await?;
 
     ensure_system_folders(db, &mailbox_id).await?;
+    let settings = crate::general::load_general(db).await?;
+    let preferences = crate::prefs::UserPreferences {
+        time_zone: Some(settings.default_timezone),
+        trash_retention_days: settings.trash_retention_days,
+        ..crate::prefs::UserPreferences::default()
+    };
+    let prefs_json = serde_json::to_string(&preferences)
+        .map_err(|error| GolError::Internal(format!("could not serialize preferences: {error}")))?;
+    db.execute(
+        "INSERT INTO user_preferences (user_id, prefs_json, updated_at) VALUES (?, ?, ?)",
+        &[
+            SqlValue::from(user_id.as_str()),
+            SqlValue::from(prefs_json.as_str()),
+            SqlValue::from(now_unix),
+        ],
+    )
+    .await?;
 
     Ok(CreatedUser {
         user: User {

@@ -821,6 +821,7 @@
             email: fd.get("email"),
             role: fd.get("role") || "member",
             password: fd.get("password") || null,
+            domain_id: fd.get("domain_id") || "dom_demo",
           }),
         });
         if (r.ok) {
@@ -831,6 +832,339 @@
         }
       };
     }
+    const accountList = document.getElementById("admin-account-list");
+    if (accountList) {
+      const search = document.getElementById("admin-account-search");
+      const role = document.getElementById("admin-account-role");
+      const status = document.getElementById("admin-account-status");
+      const refresh = async () => {
+        const params = new URLSearchParams();
+        if (search.value.trim()) params.set("search", search.value.trim());
+        if (role.value) params.set("role", role.value);
+        if (status.value) params.set("status", status.value);
+        const response = await fetch("/api/admin/accounts?" + params.toString());
+        if (!response.ok) return;
+        const data = await response.json();
+        accountList.innerHTML = data.accounts.map((account) =>
+          '<a class="drive-list-row" style="grid-template-columns:minmax(0,1fr) auto" href="/accounts/' + esc(account.id) + '">' +
+          '<span><strong>' + esc(account.display_name) + '</strong><small class="crm-row-sub">' + esc(account.email) + '</small></span>' +
+          '<span class="crm-org-pill">' + esc(account.role) + (account.is_primary ? " · Primary" : "") +
+          (account.deleted ? " · Deleted" : account.disabled ? " · Disabled" : "") + '</span></a>'
+        ).join("") || '<p class="settings-empty">No accounts match these filters.</p>';
+      };
+      let timer;
+      search.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(refresh, 160); });
+      role.addEventListener("change", refresh);
+      status.addEventListener("change", refresh);
+      refresh();
+    }
+    const accountProfileForm = document.getElementById("admin-account-profile-form");
+    if (accountProfileForm) {
+      accountProfileForm.onsubmit = async (event) => {
+        event.preventDefault();
+        const input = Object.fromEntries(new FormData(accountProfileForm));
+        const response = await fetch("/api/admin/accounts/" + encodeURIComponent(accountProfileForm.dataset.accountId) + "/profile", {
+          method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+        });
+        const status = document.getElementById("admin-account-profile-status");
+        status.textContent = response.ok ? "Profile saved." : "Could not save profile.";
+      };
+    }
+    document.querySelectorAll("[data-account-status]").forEach((button) => {
+      button.onclick = async () => {
+        const response = await fetch("/api/admin/accounts/" + encodeURIComponent(button.dataset.accountStatus) + "/status", {
+          method: "PUT", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ disabled: button.dataset.disabled !== "true" }),
+        });
+        if (response.ok) pjaxNavigate(location.pathname);
+        else toast("Could not update account status");
+      };
+    });
+    document.querySelectorAll("[data-account-delete]").forEach((button) => {
+      button.onclick = async () => {
+        if (!confirm("Soft-delete this account? It can be restored later.")) return;
+        const response = await fetch("/api/admin/accounts/" + encodeURIComponent(button.dataset.accountDelete), { method: "DELETE" });
+        if (response.ok) pjaxNavigate("/accounts");
+        else toast("Could not delete account");
+      };
+    });
+    document.querySelectorAll("[data-account-restore]").forEach((button) => {
+      button.onclick = async () => {
+        const response = await fetch("/api/admin/accounts/" + encodeURIComponent(button.dataset.accountRestore) + "/restore", { method: "POST" });
+        if (response.ok) pjaxNavigate(location.pathname);
+        else toast("Could not restore account");
+      };
+    });
+    document.querySelectorAll("[data-account-primary]").forEach((button) => {
+      button.onclick = async () => {
+        if (!confirm("Transfer primary admin ownership to this account?")) return;
+        const response = await fetch("/api/admin/accounts/primary", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ user_id: button.dataset.accountPrimary }),
+        });
+        if (response.ok) pjaxNavigate(location.pathname);
+        else toast("Could not transfer primary admin");
+      };
+    });
+    const accountPasswordForm = document.getElementById("admin-account-password-form");
+    if (accountPasswordForm) {
+      accountPasswordForm.onsubmit = async (event) => {
+        event.preventDefault();
+        const input = Object.fromEntries(new FormData(accountPasswordForm));
+        const response = await fetch("/api/admin/accounts/" + encodeURIComponent(accountPasswordForm.dataset.accountId) + "/password", {
+          method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+        });
+        document.getElementById("admin-account-password-status").textContent =
+          response.ok ? "Password reset; existing sessions revoked." : "Could not reset password.";
+        if (response.ok) accountPasswordForm.reset();
+      };
+    }
+    const accountPermissionsForm = document.getElementById("admin-account-permissions-form");
+    if (accountPermissionsForm) {
+      const id = encodeURIComponent(accountPermissionsForm.dataset.accountId);
+      const permissionList = document.getElementById("admin-account-permission-list");
+      const permissions = ["manage_users", "manage_domains", "manage_mailboxes", "manage_routing", "manage_spam", "manage_webhooks", "manage_backups", "manage_agent"];
+      fetch("/api/admin/accounts/" + id).then((response) => response.json()).then(({ account }) => {
+        const selected = new Set(String(account.permissions || "").split(",").filter(Boolean));
+        permissionList.innerHTML = permissions.map((permission) =>
+          '<label class="settings-toggle"><input type="checkbox" name="permissions" value="' + permission + '"' +
+          (selected.has(permission) ? " checked" : "") + '> ' + permission.replaceAll("_", " ") + "</label>"
+        ).join("");
+      }).catch(() => {});
+      accountPermissionsForm.onsubmit = async (event) => {
+        event.preventDefault();
+        const input = { permissions: [...accountPermissionsForm.querySelectorAll('input[name="permissions"]:checked')].map((item) => item.value) };
+        const response = await fetch("/api/admin/accounts/" + id + "/permissions", {
+          method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+        });
+        document.getElementById("admin-account-permissions-status").textContent = response.ok ? "Permissions saved." : "Could not save permissions.";
+      };
+    }
+    const accountDetail = document.getElementById("admin-account-detail");
+    if (accountDetail) {
+      const id = encodeURIComponent(accountDetail.dataset.accountId);
+      const mailboxList = document.getElementById("admin-account-mailbox-list");
+      const mailboxSelect = document.getElementById("admin-account-mailbox-select");
+      const loadMailboxOptions = async () => {
+        const response = await fetch("/api/admin/mailboxes");
+        if (!response.ok) return;
+        const { mailboxes } = await response.json();
+        const existing = new Set([...mailboxList.querySelectorAll("[data-revoke-mailbox]")].map((button) => button.dataset.revokeMailbox));
+        mailboxSelect.innerHTML = '<option value="">Select a mailbox</option>' + mailboxes
+          .filter((mailbox) => !existing.has(mailbox.id))
+          .map((mailbox) => '<option value="' + esc(mailbox.id) + '">' + esc(mailbox.address) + '</option>')
+          .join("");
+      };
+      const loadMailboxAccess = async () => {
+        const response = await fetch("/api/admin/accounts/" + id + "/mailboxes");
+        if (!response.ok) return;
+        const { mailboxes } = await response.json();
+        mailboxList.innerHTML = mailboxes.map((mailbox) =>
+          '<div class="settings-list-row"><span>' + esc(mailbox.address) + '<small>' + esc(mailbox.permission.replaceAll("_", " ")) + '</small></span>' +
+          '<button class="pill-btn" type="button" data-revoke-mailbox="' + esc(mailbox.id) + '">Revoke</button></div>'
+        ).join("") || '<p class="settings-empty">No mailbox access grants.</p>';
+        mailboxList.querySelectorAll("[data-revoke-mailbox]").forEach((button) => {
+          button.onclick = async () => {
+            const result = await fetch("/api/admin/accounts/" + id + "/mailboxes/" + encodeURIComponent(button.dataset.revokeMailbox), { method: "DELETE" });
+            if (result.ok) loadMailboxAccess();
+          };
+        });
+        loadMailboxOptions();
+      };
+      loadMailboxAccess();
+      const grantForm = document.getElementById("admin-account-grant-form");
+      if (grantForm) grantForm.onsubmit = async (event) => {
+        event.preventDefault();
+        const input = Object.fromEntries(new FormData(grantForm));
+        const response = await fetch("/api/admin/accounts/" + id + "/mailboxes", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+        });
+        if (response.ok) { grantForm.reset(); loadMailboxAccess(); }
+        else toast("Could not grant mailbox access");
+      };
+    }
+    const mailboxList = document.getElementById("admin-mailbox-list");
+    if (mailboxList) {
+      const loadMailboxes = async () => {
+        const response = await fetch("/api/admin/mailboxes");
+        if (!response.ok) {
+          mailboxList.innerHTML = '<p class="settings-empty">Could not load mailboxes.</p>';
+          return;
+        }
+        const { mailboxes } = await response.json();
+        mailboxList.innerHTML = mailboxes.map((mailbox) =>
+          '<a class="settings-list-row mailbox-settings-link" href="/mailboxes/' + esc(mailbox.id) + '">' +
+          '<span><strong>' + esc(mailbox.address) + '</strong><small>' + esc(mailbox.display_name) +
+          (mailbox.owner_email ? " · " + esc(mailbox.owner_email) : "") + '</small></span>' +
+          '<span class="crm-org-pill">' + (mailbox.catch_all ? "Catch-all" : mailbox.is_shared ? "Shared" : "Mailbox") + '</span></a>'
+        ).join("") || '<p class="settings-empty">No mailboxes configured.</p>';
+      };
+      loadMailboxes();
+    }
+    const mailboxCreateForm = document.getElementById("admin-mailbox-create-form");
+    if (mailboxCreateForm) {
+      mailboxCreateForm.onsubmit = async (event) => {
+        event.preventDefault();
+        const input = Object.fromEntries(new FormData(mailboxCreateForm));
+        const response = await fetch("/api/admin/mailboxes", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+        });
+        if (response.ok) {
+          const { id } = await response.json();
+          pjaxNavigate("/mailboxes/" + encodeURIComponent(id));
+        } else {
+          toast("Could not create mailbox");
+        }
+      };
+    }
+    const mailboxDetail = document.getElementById("admin-mailbox-detail");
+    if (mailboxDetail) {
+      const id = encodeURIComponent(mailboxDetail.dataset.mailboxId);
+      const aliasList = document.getElementById("admin-mailbox-alias-list");
+      const aclList = document.getElementById("admin-mailbox-acl-list");
+      let mailboxAddress = "";
+      const loadMailboxDetail = async () => {
+        const response = await fetch("/api/admin/mailboxes/" + id);
+        if (!response.ok) return;
+        const data = await response.json();
+        mailboxAddress = data.mailbox.address;
+        document.getElementById("admin-mailbox-catchall").checked = data.mailbox.catch_all;
+        aliasList.innerHTML = data.aliases.map((alias) =>
+          '<div class="settings-list-row"><span>' + esc(alias.address) + '<small>' + esc(alias.display_name) + '</small></span>' +
+          '<button class="pill-btn" type="button" data-delete-alias="' + esc(alias.id) + '">Remove</button></div>'
+        ).join("") || '<p class="settings-empty">No aliases.</p>';
+        aliasList.querySelectorAll("[data-delete-alias]").forEach((button) => {
+          button.onclick = async () => {
+            const result = await fetch("/api/admin/mailboxes/" + id + "/aliases/" + encodeURIComponent(button.dataset.deleteAlias), { method: "DELETE" });
+            if (result.ok) loadMailboxDetail();
+          };
+        });
+        aclList.innerHTML = data.members.map((member) =>
+          '<div class="settings-list-row"><span>' + esc(member.email) + '<small>' + esc(member.permission.replaceAll("_", " ")) + '</small></span>' +
+          '<button class="pill-btn" type="button" data-revoke-acl="' + esc(member.user_id) + '">Revoke</button></div>'
+        ).join("") || '<p class="settings-empty">No sharing grants.</p>';
+        aclList.querySelectorAll("[data-revoke-acl]").forEach((button) => {
+          button.onclick = async () => {
+            const result = await fetch("/api/admin/mailboxes/" + id + "/access/" + encodeURIComponent(button.dataset.revokeAcl), { method: "DELETE" });
+            if (result.ok) loadMailboxDetail();
+          };
+        });
+      };
+      loadMailboxDetail();
+      const aliasForm = document.getElementById("admin-mailbox-alias-form");
+      if (aliasForm) aliasForm.onsubmit = async (event) => {
+        event.preventDefault();
+        const input = Object.fromEntries(new FormData(aliasForm));
+        const response = await fetch("/api/admin/mailboxes/" + id + "/aliases", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+        });
+        if (response.ok) { aliasForm.reset(); loadMailboxDetail(); }
+        else toast("Could not add alias");
+      };
+      const catchAllSave = document.getElementById("admin-mailbox-catchall-save");
+      if (catchAllSave) catchAllSave.onclick = async () => {
+        const response = await fetch("/api/admin/mailboxes/" + id + "/catch-all", {
+          method: "PUT", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: document.getElementById("admin-mailbox-catchall").checked }),
+        });
+        if (response.ok) toast("Catch-all setting saved");
+        else toast("Could not update catch-all");
+      };
+      const aclForm = document.getElementById("admin-mailbox-acl-form");
+      if (aclForm) aclForm.onsubmit = async (event) => {
+        event.preventDefault();
+        const input = Object.fromEntries(new FormData(aclForm));
+        const response = await fetch("/api/admin/mailboxes/" + id + "/access", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+        });
+        if (response.ok) { aclForm.reset(); loadMailboxDetail(); }
+        else toast("Could not grant mailbox access");
+      };
+      const deleteForm = document.getElementById("admin-mailbox-delete-form");
+      if (deleteForm) deleteForm.onsubmit = async (event) => {
+        event.preventDefault();
+        const confirmAddress = new FormData(deleteForm).get("confirm_address");
+        if (String(confirmAddress).trim().toLowerCase() !== mailboxAddress.toLowerCase()) {
+          toast("Type the full mailbox address to confirm");
+          return;
+        }
+        if (!confirm("Permanently delete " + mailboxAddress + " and its contents?")) return;
+        const response = await fetch("/api/admin/mailboxes/" + id, {
+          method: "DELETE", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ confirm_address: confirmAddress }),
+        });
+        if (response.ok) pjaxNavigate("/mailboxes");
+        else toast("Could not delete mailbox");
+      };
+    }
+    const routingRuleList = document.getElementById("admin-routing-rule-list");
+    if (routingRuleList) {
+      const loadRoutingRules = async () => {
+        const response = await fetch("/api/admin/routing/rules?domain_id=dom_demo");
+        if (!response.ok) {
+          routingRuleList.innerHTML = '<p class="settings-empty">Could not load routing rules.</p>';
+          return;
+        }
+        const { rules } = await response.json();
+        routingRuleList.innerHTML = rules.map((rule) =>
+          '<div class="settings-list-row"><span><strong>' + esc(rule.phase) + " · " + esc(rule.action) + '</strong>' +
+          '<small>' + esc(rule.match_field) + " matches " + esc(rule.match_value) +
+          (rule.action_value ? " → " + esc(rule.action_value) : "") +
+          (rule.mailbox_id ? " → " + esc(rule.mailbox_id) : "") +
+          " · priority " + esc(rule.priority) + '</small></span>' +
+          '<button class="pill-btn" type="button" data-delete-routing-rule="' + esc(rule.id) + '">Remove</button></div>'
+        ).join("") || '<p class="settings-empty">No domain routing rules configured.</p>';
+        routingRuleList.querySelectorAll("[data-delete-routing-rule]").forEach((button) => {
+          button.onclick = async () => {
+            const result = await fetch("/api/admin/routing/rules/" + encodeURIComponent(button.dataset.deleteRoutingRule), { method: "DELETE" });
+            if (result.ok) loadRoutingRules();
+          };
+        });
+      };
+      loadRoutingRules();
+      const form = document.getElementById("admin-routing-rule-form");
+      const phase = form.querySelector('[name="phase"]');
+      const action = form.querySelector('[name="action"]');
+      const updateActions = () => {
+        [...action.options].forEach((option) => {
+          option.hidden = phase.value === "reject" ? option.value !== "reject" : option.value === "reject";
+        });
+        action.value = phase.value === "reject" ? "reject" : "store";
+      };
+      phase.addEventListener("change", updateActions);
+      updateActions();
+      form.onsubmit = async (event) => {
+        event.preventDefault();
+        const input = Object.fromEntries(new FormData(form));
+        input.priority = Number(input.priority);
+        input.action_value = input.action_value || null;
+        input.mailbox_id = input.mailbox_id || null;
+        const response = await fetch("/api/admin/routing/rules", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+        });
+        if (response.ok) { form.querySelector('[name="match_value"]').value = ""; loadRoutingRules(); }
+        else toast("Could not add routing rule");
+      };
+    }
+    const routingTestForm = document.getElementById("admin-routing-test-form");
+    if (routingTestForm) routingTestForm.onsubmit = async (event) => {
+      event.preventDefault();
+      const result = document.getElementById("admin-routing-test-result");
+      result.textContent = "Evaluating…";
+      const response = await fetch("/api/admin/routing/test", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(Object.fromEntries(new FormData(routingTestForm))),
+      });
+      if (!response.ok) { result.textContent = "Could not test this address."; return; }
+      const decision = await response.json();
+      result.textContent = [
+        "Decision: " + decision.decision,
+        decision.mailbox_id ? "Mailbox: " + decision.mailbox_id : null,
+        decision.matched_by ? "Matched by: " + decision.matched_by : null,
+        decision.matched_rule ? "Rule: " + decision.matched_rule : null,
+        decision.forward_to ? "Forward intent: " + decision.forward_to : null,
+      ].filter(Boolean).join("\n");
+    };
     const logoInput = document.getElementById("logo-file-input");
     if (logoInput) {
       logoInput.onchange = async () => {

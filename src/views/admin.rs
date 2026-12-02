@@ -38,6 +38,15 @@ pub fn render_admin_section_page(
         .unwrap_or("#5e81f4");
 
     let mut user_rows = String::new();
+    let mut account_options = String::new();
+    for user in users {
+        account_options.push_str(&format!(
+            r#"<option value="{id}">{name} · {email}</option>"#,
+            id = encode_text(&user.id),
+            name = encode_text(&user.display_name),
+            email = encode_text(&user.email),
+        ));
+    }
     for u in users {
         let init = encode_text(&initials(&u.display_name)).into_owned();
         let tone = avatar_tone(&u.display_name);
@@ -49,12 +58,13 @@ pub fn render_admin_section_page(
         user_rows.push_str(&format!(
             r#"<div class="drive-list-row" style="grid-template-columns:34px minmax(0,1fr) 80px">
   <span class="avatar sm {tone}">{init}</span>
-  <div style="min-width:0">
+  <a href="/accounts/{id}" style="min-width:0;text-decoration:none;color:inherit">
     <div class="crm-row-name">{name}</div>
     <div class="crm-row-sub">{email}</div>
-  </div>
+  </a>
   <span class="crm-org-pill" style="justify-self:end">{role}</span>
 </div>"#,
+            id = encode_text(&u.id),
             name = encode_text(&u.display_name),
             email = encode_text(&u.email),
         ));
@@ -82,13 +92,15 @@ pub fn render_admin_section_page(
         "accounts" => (
             "Accounts",
             format!(
-                r#"<div class="card">
-  <h2>User Accounts ({cnt})</h2>
-  <div class="drive-list" style="display:flex">{user_rows}</div>
-</div>
+                r#"<section class="card settings-section">
+  <header><h2>User Accounts ({cnt})</h2><p>Search people, manage lifecycle and access.</p></header>
+  <div class="settings-inline"><input class="input" id="admin-account-search" placeholder="Search by name or email" aria-label="Search accounts"><select class="input" id="admin-account-role"><option value="">All roles</option><option value="admin">Admins</option><option value="member">Members</option></select><select class="input" id="admin-account-status"><option value="">All status</option><option value="enabled">Enabled</option><option value="disabled">Disabled</option><option value="deleted">Deleted</option></select></div>
+  <div class="drive-list" id="admin-account-list" style="display:flex">{user_rows}</div>
+</section>
 <div class="card">
   <h2>Provision New Account</h2>
   <form id="admin-create-user-form" class="form-stack">
+    <input type="hidden" name="domain_id" value="dom_demo">
     <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
       <div><label class="field-label">Display Name</label><input class="input" name="display_name" required placeholder="Jane Doe"></div>
       <div><label class="field-label">Email Address</label><input class="input" name="email" type="email" required placeholder="jane@example.test"></div>
@@ -122,34 +134,39 @@ pub fn render_admin_section_page(
 </div>"#
                 .to_owned(),
         ),
-        "mailboxes" => (
+    "mailboxes" => (
             "Mailboxes",
             format!(
-                r#"<div class="card">
-  <h2>Active Mailboxes &amp; Shared ACLs ({cnt})</h2>
-  <div class="drive-list" style="display:flex">{mb_rows}</div>
-</div>"#,
-                cnt = ctx.mailboxes.len()
+                r#"<section class="card settings-section">
+  <header><h2>Mailboxes</h2><p>Create and manage addresses, aliases, catch-all delivery and sharing.</p></header>
+  <form id="admin-mailbox-create-form" class="settings-inline">
+    <input class="input" name="local_part" placeholder="address local part" aria-label="Mailbox local part" required>
+    <input type="hidden" name="domain_id" value="dom_demo">
+    <select class="input" name="owner_id" aria-label="Mailbox owner" required>{account_options}</select>
+    <input class="input" name="display_name" placeholder="Display name" required>
+    <button class="pill-btn primary" type="submit">Create mailbox</button>
+  </form>
+  <div id="admin-mailbox-list" class="drive-list settings-list"><p class="settings-empty">Loading mailboxes…</p></div>
+</section>"#,
+                account_options = account_options,
             ),
         ),
         "routing" => (
             "Routing",
-            r#"<div class="card">
-  <h2>Inbound Routing &amp; Forwarding Rules</h2>
-  <p style="margin:0 0 12px;color:var(--muted)">Automatically move, star, mark read, forward, or reject inbound mail based on sender, subject, or recipient rules.</p>
-  <div class="drive-list" style="display:flex">
-    <div class="drive-list-row" style="grid-template-columns:minmax(0,1fr) 120px 90px">
-      <div><div class="crm-row-name">Security Audit alerts</div><div class="crm-row-sub">From contains audit@partner.test → Star &amp; keep in Inbox</div></div>
-      <span class="crm-org-pill">Priority 10</span>
-      <span class="status-pill ok" style="justify-self:end">Active</span>
-    </div>
-    <div class="drive-list-row" style="grid-template-columns:minmax(0,1fr) 120px 90px">
-      <div><div class="crm-row-name">Ops deployment digests</div><div class="crm-row-sub">To team@example.test → Shared Team Inbox</div></div>
-      <span class="crm-org-pill">Priority 20</span>
-      <span class="status-pill ok" style="justify-self:end">Active</span>
-    </div>
-  </div>
-</div>"#
+            r#"<section class="card settings-section">
+  <header><h2>Domain routing</h2><p>Reject rules run first, followed by exact mailbox and alias delivery, then fallback catch-all or forwarding.</p></header>
+  <form id="admin-routing-rule-form" class="settings-stack">
+    <input type="hidden" name="domain_id" value="dom_demo">
+    <div class="settings-inline"><select class="input" name="phase"><option value="reject">Reject phase</option><option value="fallback">Fallback phase</option></select><select class="input" name="match_field"><option value="recipient">Recipient pattern</option><option value="sender">Sender pattern</option></select><input class="input" name="match_value" placeholder="*@example.test" required></div>
+    <div class="settings-inline"><select class="input" name="action"><option value="reject">Reject</option><option value="store">Store in mailbox</option><option value="forward">Forward intent</option></select><input class="input" name="action_value" placeholder="Forward address (optional)"><input class="input" name="mailbox_id" placeholder="Store mailbox ID (optional)"><input class="input" name="priority" type="number" value="100"></div>
+    <div><button class="pill-btn primary" type="submit">Add routing rule</button></div>
+  </form>
+  <div id="admin-routing-rule-list" class="settings-list"><p class="settings-empty">Loading routing rules…</p></div>
+</section>
+<section class="card settings-section"><header><h2>Test an address</h2><p>Preview the same ordered phases used for inbound delivery.</p></header>
+  <form id="admin-routing-test-form" class="settings-inline"><input class="input" name="from" type="email" placeholder="sender@outside.test" required><input class="input" name="to" type="email" placeholder="recipient@example.test" required><button class="pill-btn" type="submit">Test routing</button></form>
+  <pre id="admin-routing-test-result" class="settings-list" aria-live="polite"></pre>
+</section>"#
                 .to_owned(),
         ),
         "webhooks" => (
@@ -344,4 +361,172 @@ pub fn render_admin_section_page(
         shortcuts_enabled: ctx.shortcuts_enabled,
     };
     render_shell_page(&admin_ctx, page_title, &content)
+}
+
+/// Renders one administrator account profile or management subpage.
+#[must_use]
+pub fn render_account_detail_page(
+    ctx: &ShellContext<'_>,
+    account: &User,
+    section: &str,
+    is_primary: bool,
+    is_deleted: bool,
+    current_is_primary: bool,
+) -> String {
+    let id = encode_text(&account.id);
+    let name = encode_text(&account.display_name);
+    let email = encode_text(&account.email);
+    let active = |page: &str| if page == section { "active" } else { "" };
+    let title = match section {
+        "mailboxes" => "Mailbox access",
+        "password" => "Reset password",
+        "permissions" => "Permissions",
+        _ => "Profile",
+    };
+    let content = format!(
+        r#"<main class="pane page-pane"><div class="page-head"><div class="page-head-left"><a class="pill-btn" href="/accounts">← Accounts</a><h1 class="page-title">{title}</h1></div></div>
+<div class="page-scroll"><section class="card settings-section"><header><h2>{name}</h2><p>{email} · {role}{primary}{deleted}</p></header>
+<nav class="settings-subnav" aria-label="Account sections"><a class="{profile}" href="/accounts/{id}">Profile</a><a class="{mailboxes}" href="/accounts/{id}/mailboxes">Mailboxes</a><a class="{password}" href="/accounts/{id}/password">Password</a><a class="{permissions}" href="/accounts/{id}/permissions">Permissions</a></nav>
+{body}</section></div></main>"#,
+        title = title,
+        name = name,
+        email = email,
+        role = if account.role == UserRole::Admin {
+            "Admin"
+        } else {
+            "Member"
+        },
+        primary = if is_primary { " · Primary admin" } else { "" },
+        deleted = if is_deleted {
+            " · Deleted"
+        } else if account.disabled {
+            " · Disabled"
+        } else {
+            ""
+        },
+        profile = active("profile"),
+        mailboxes = active("mailboxes"),
+        password = active("password"),
+        permissions = active("permissions"),
+        body = match section {
+            "mailboxes" => format!(
+                r#"<div id="admin-account-detail" data-account-id="{id}"><h3>Mailbox access</h3><form id="admin-account-grant-form" class="settings-inline"><select class="input" id="admin-account-mailbox-select" name="mailbox_id" aria-label="Mailbox" required><option value="">Loading mailboxes…</option></select><select class="input" name="permission"><option value="read_only">Read only</option><option value="full_access">Write access</option></select><button class="pill-btn primary" type="submit">Grant access</button></form><div id="admin-account-mailbox-list" class="settings-list"></div></div>"#
+            ),
+            "password" => format!(
+                r#"<form id="admin-account-password-form" data-account-id="{id}" class="settings-stack"><label for="admin-account-password">New password</label><input class="input" id="admin-account-password" name="password" type="password" minlength="12" autocomplete="new-password" required><div class="settings-actions"><span id="admin-account-password-status" role="status"></span><button class="pill-btn primary" type="submit">Reset password and revoke sessions</button></div></form>"#
+            ),
+            "permissions" => format!(
+                r#"<form id="admin-account-permissions-form" data-account-id="{id}" class="settings-stack"><div id="admin-account-permission-list" class="settings-list"></div><div class="settings-actions"><span id="admin-account-permissions-status" role="status"></span><button class="pill-btn primary" type="submit">Save permissions</button></div></form>"#
+            ),
+            _ => format!(
+                r#"<form id="admin-account-profile-form" data-account-id="{id}" class="settings-stack"><label for="admin-account-name">Display name</label><input class="input" id="admin-account-name" name="display_name" value="{name}" required><label for="admin-account-email">Email</label><input class="input" id="admin-account-email" name="email" type="email" value="{email}" required><label for="admin-account-role">Role</label><select class="input" id="admin-account-role" name="role"><option value="member" {member}>Member</option><option value="admin" {admin}>Admin</option></select><div class="settings-actions"><span id="admin-account-profile-status" role="status"></span><button class="pill-btn primary" type="submit">Save profile</button></div></form><div class="settings-actions">{status}{delete}{transfer}</div>"#,
+                member = if is_primary {
+                    "disabled"
+                } else if account.role == UserRole::Member {
+                    "selected"
+                } else {
+                    ""
+                },
+                admin = if account.role == UserRole::Admin {
+                    "selected"
+                } else {
+                    ""
+                },
+                status = if is_primary || is_deleted {
+                    String::new()
+                } else {
+                    format!(
+                        r#"<button class="pill-btn" type="button" data-account-status="{id}" data-disabled="{}">{}</button>"#,
+                        account.disabled,
+                        if account.disabled {
+                            "Enable account"
+                        } else {
+                            "Disable account"
+                        }
+                    )
+                },
+                delete = if is_primary {
+                    String::new()
+                } else if is_deleted {
+                    format!(
+                        r#"<button class="pill-btn" type="button" data-account-restore="{id}">Restore account</button>"#
+                    )
+                } else {
+                    format!(
+                        r#"<button class="pill-btn danger" type="button" data-account-delete="{id}">Delete account</button>"#
+                    )
+                },
+                transfer = if current_is_primary
+                    && !is_primary
+                    && !is_deleted
+                    && !account.disabled
+                    && account.role == UserRole::Admin
+                {
+                    format!(
+                        r#"<button class="pill-btn" type="button" data-account-primary="{id}">Transfer primary admin</button>"#
+                    )
+                } else {
+                    String::new()
+                },
+            ),
+        },
+    );
+    let section_nav = "admin:accounts";
+    let admin_ctx = ShellContext {
+        user: ctx.user,
+        mailboxes: ctx.mailboxes,
+        active_mailbox_id: ctx.active_mailbox_id,
+        folders: ctx.folders,
+        active_nav: section_nav,
+        branding: ctx.branding,
+        shortcuts_enabled: ctx.shortcuts_enabled,
+    };
+    render_shell_page(&admin_ctx, title, &content)
+}
+
+/// Renders the administrator detail view for a domain mailbox.
+#[must_use]
+pub fn render_admin_mailbox_detail_page(
+    ctx: &ShellContext<'_>,
+    mailbox_id: &str,
+    address: &str,
+    display_name: &str,
+    catch_all: bool,
+    users: &[User],
+) -> String {
+    let id = encode_text(mailbox_id);
+    let address = encode_text(address);
+    let display_name = encode_text(display_name);
+    let options = users
+        .iter()
+        .map(|user| {
+            format!(
+                r#"<option value="{id}">{email} · {name}</option>"#,
+                id = encode_text(&user.id),
+                email = encode_text(&user.email),
+                name = encode_text(&user.display_name),
+            )
+        })
+        .collect::<String>();
+    let content = format!(
+        r#"<main class="pane page-pane"><div class="page-head"><div class="page-head-left"><a class="pill-btn" href="/mailboxes">← Mailboxes</a><h1 class="page-title">{address}</h1></div></div>
+<div class="page-scroll"><section class="card settings-section"><header><h2>{display_name}</h2><p>{address}</p></header>
+<div id="admin-mailbox-detail" data-mailbox-id="{id}">
+<section class="settings-block"><h3>Catch-all</h3><label class="settings-toggle"><input id="admin-mailbox-catchall" type="checkbox" {checked}> Deliver unmatched domain mail to this mailbox</label><button class="pill-btn" id="admin-mailbox-catchall-save" type="button">Save catch-all</button></section>
+<section class="settings-block"><h3>Aliases</h3><form id="admin-mailbox-alias-form" class="settings-inline"><input class="input" name="address" type="email" placeholder="alias@example.test" required><input class="input" name="display_name" placeholder="Display name"><button class="pill-btn primary" type="submit">Add alias</button></form><div id="admin-mailbox-alias-list" class="settings-list"></div></section>
+<section class="settings-block"><h3>Sharing access</h3><form id="admin-mailbox-acl-form" class="settings-inline"><select class="input" name="user_id" required>{options}</select><select class="input" name="permission"><option value="read_only">Read only</option><option value="send_on_behalf">Send on behalf</option><option value="send_as">Send as</option><option value="full_access">Full access</option></select><button class="pill-btn primary" type="submit">Grant</button></form><div id="admin-mailbox-acl-list" class="settings-list"></div></section>
+<section class="settings-block danger-zone"><h3>Delete mailbox</h3><p>Type <code>{address}</code> to permanently delete this mailbox and its contents.</p><form id="admin-mailbox-delete-form"><input class="input" name="confirm_address" autocomplete="off" placeholder="Type the mailbox address" required><button class="pill-btn danger" type="submit">Delete mailbox</button></form></section>
+</div></section></div></main>"#,
+        checked = if catch_all { "checked" } else { "" },
+    );
+    let admin_ctx = ShellContext {
+        user: ctx.user,
+        mailboxes: ctx.mailboxes,
+        active_mailbox_id: ctx.active_mailbox_id,
+        folders: ctx.folders,
+        active_nav: "admin:mailboxes",
+        branding: ctx.branding,
+        shortcuts_enabled: ctx.shortcuts_enabled,
+    };
+    render_shell_page(&admin_ctx, "Mailbox detail", &content)
 }

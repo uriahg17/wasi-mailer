@@ -59,18 +59,24 @@ pub async fn seed_demo_data(db: &dyn Database, store: &dyn ObjectStore) -> Resul
     ] {
         db.execute(
             "INSERT INTO users (id, email, display_name, password_hash, role, disabled, created_at)
-             VALUES (?, ?, ?, ?, ?, 0, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
             &[
                 SqlValue::from(id),
                 SqlValue::from(email),
                 SqlValue::from(name),
                 SqlValue::from(hash),
                 SqlValue::from(role),
+                SqlValue::from(false),
                 SqlValue::from(now),
             ],
         )
         .await?;
     }
+    db.execute(
+        "UPDATE users SET is_primary = TRUE WHERE id = 'usr_alice'",
+        &[],
+    )
+    .await?;
 
     // Mailboxes: Alice personal, Bob personal, Team shared
     for (id, addr, name, shared) in [

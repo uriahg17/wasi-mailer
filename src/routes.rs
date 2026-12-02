@@ -1,6 +1,6 @@
 //! HTTP API and server-rendered HTML route registration for `mail-gol` Milestone A.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use base64::Engine;
@@ -51,8 +51,8 @@ use crate::pim::{
 };
 use crate::prefs::{get_prefs, put_prefs};
 use crate::repo::{
-    MailView, MessageSummary, User, find_user_by_id, find_user_for_login, get_attachment,
-    get_message_detail, get_message_detail_with_options, is_safe_inline_mime,
+    MailView, MessageSummary, User, ensure_system_folders, find_user_by_id, find_user_for_login,
+    get_attachment, get_message_detail, get_message_detail_with_options, is_safe_inline_mime,
     list_accessible_mailboxes, list_folders, list_messages, message_counts, move_message_to_folder,
     set_message_read, set_message_starred,
 };
@@ -63,10 +63,10 @@ use crate::rules::{
 use crate::sanitize::sanitize_email_html;
 use crate::search::search_messages_scoped;
 use crate::views::{
-    ComposeAlias, ComposePrefill, ShellContext, render_admin_section_page, render_calendar_page,
-    render_compose_page, render_contacts_page, render_drive_page, render_inbox_page,
-    render_login_page, render_mailbox_detail_page, render_message_page, render_search_page,
-    render_settings_page,
+    ComposeAlias, ComposePrefill, ShellContext, render_admin_mailbox_detail_page,
+    render_admin_section_page, render_calendar_page, render_compose_page, render_contacts_page,
+    render_drive_page, render_inbox_page, render_login_page, render_mailbox_detail_page,
+    render_message_page, render_search_page, render_settings_page,
 };
 
 const APP_CSS: &str = include_str!("../static/app.css");
@@ -127,6 +127,102 @@ pub struct AppState {
 struct LoginPayload {
     email: String,
     password: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminAccountProfileInput {
+    display_name: String,
+    email: String,
+    role: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminAccountStatusInput {
+    disabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminAccountPasswordInput {
+    password: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminAccountPermissionsInput {
+    permissions: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminPrimaryTransferInput {
+    user_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminAccountMailboxInput {
+    mailbox_id: String,
+    permission: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminMailboxCreateInput {
+    local_part: String,
+    domain_id: String,
+    owner_id: String,
+    display_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminMailboxDeleteInput {
+    confirm_address: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminMailboxCatchAllInput {
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminMailboxAliasInput {
+    address: String,
+    #[serde(default)]
+    display_name: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminRoutingRuleInput {
+    domain_id: String,
+    phase: String,
+    match_field: String,
+    match_value: String,
+    action: String,
+    #[serde(default)]
+    action_value: Option<String>,
+    #[serde(default)]
+    mailbox_id: Option<String>,
+    #[serde(default = "default_routing_priority")]
+    priority: i64,
+    #[serde(default = "default_enabled")]
+    enabled: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdminRoutingTestInput {
+    from: String,
+    to: String,
+}
+
+fn default_routing_priority() -> i64 {
+    100
+}
+
+fn default_enabled() -> bool {
+    true
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AdminAccountsQuery {
+    search: Option<String>,
+    role: Option<String>,
+    status: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -464,6 +560,14 @@ async fn authenticate(state: &AppState, req: &Request) -> Result<User> {
             ],
         )
         .await?;
+    Ok(user)
+}
+
+async fn authenticate_admin(state: &AppState, req: &Request) -> Result<User> {
+    let user = authenticate(state, req).await?;
+    if user.role != UserRole::Admin {
+        return Err(GolError::Forbidden("admin role required".to_owned()));
+    }
     Ok(user)
 }
 
@@ -4318,6 +4422,1026 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
+    // Admin account directory, lifecycle, permissions and primary-admin transfer.
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/accounts", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            let query: AdminAccountsQuery = req.query().unwrap_or_default();
+            let mut predicates = Vec::new();
+            let mut params = Vec::new();
+            if let Some(role) = query.role.as_deref().filter(|role| matches!(*role, "admin" | "member")) {
+                predicates.push("role = ?");
+                params.push(gol::db::SqlValue::from(role));
+            }
+            match query.status.as_deref() {
+                Some("enabled") => predicates.push("disabled = FALSE AND deleted_at IS NULL"),
+                Some("disabled") => predicates.push("disabled = TRUE AND deleted_at IS NULL"),
+                Some("deleted") => predicates.push("deleted_at IS NOT NULL"),
+                _ => {}
+            }
+            if let Some(search) = query.search.as_deref().filter(|value| !value.trim().is_empty()) {
+                predicates.push("(lower(email) LIKE ? OR lower(display_name) LIKE ?)");
+                let pattern = format!("%{}%", search.trim().to_ascii_lowercase());
+                params.push(gol::db::SqlValue::from(pattern.as_str()));
+                params.push(gol::db::SqlValue::from(pattern.as_str()));
+            }
+            let where_clause = if predicates.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", predicates.join(" AND "))
+            };
+            let sql = format!(
+                "SELECT id, email, display_name, role, disabled, deleted_at, is_primary, permissions
+                 FROM users{where_clause} ORDER BY email ASC"
+            );
+            match s.db.query(&sql, &params).await {
+                Ok(rows) => {
+                    let accounts = rows.iter().map(|row| serde_json::json!({
+                        "id": row.text("id").unwrap_or_default(),
+                        "email": row.text("email").unwrap_or_default(),
+                        "display_name": row.text("display_name").unwrap_or_default(),
+                        "role": row.text("role").unwrap_or_default(),
+                        "disabled": row.bool("disabled").unwrap_or(false),
+                        "deleted": row.opt_i64("deleted_at").unwrap_or(None).is_some(),
+                        "is_primary": row.bool("is_primary").unwrap_or(false),
+                        "permissions": row.opt_text("permissions").unwrap_or(None).unwrap_or_default(),
+                    })).collect::<Vec<_>>();
+                    Json(serde_json::json!({ "accounts": accounts })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/accounts/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match s.db.query_one(
+                "SELECT id, email, display_name, role, disabled, deleted_at, is_primary, permissions, reset_email
+                 FROM users WHERE id = ?",
+                &[gol::db::SqlValue::from(id.as_str())],
+            ).await {
+                Ok(Some(row)) => Json(serde_json::json!({
+                    "account": {
+                        "id": row.text("id").unwrap_or_default(),
+                        "email": row.text("email").unwrap_or_default(),
+                        "display_name": row.text("display_name").unwrap_or_default(),
+                        "role": row.text("role").unwrap_or_default(),
+                        "disabled": row.bool("disabled").unwrap_or(false),
+                        "deleted": row.opt_i64("deleted_at").unwrap_or(None).is_some(),
+                        "is_primary": row.bool("is_primary").unwrap_or(false),
+                        "permissions": row.opt_text("permissions").unwrap_or(None).unwrap_or_default(),
+                        "reset_email": row.opt_text("reset_email").unwrap_or(None),
+                    }
+                })).into_response(),
+                Ok(None) => GolError::NotFound("account not found".to_owned()).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.put("/api/admin/accounts/:id/profile", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: AdminAccountProfileInput = match req.json() {
+                Ok(input) => input,
+                Err(_) => return settings_validation_response("profile", "invalid account profile"),
+            };
+            if input.display_name.trim().is_empty()
+                || input.display_name.len() > 120
+                || !gol::validation::is_valid_email(&input.email)
+                || !matches!(input.role.as_str(), "admin" | "member")
+            {
+                return settings_validation_response("profile", "check name, email and role");
+            }
+            let primary = match s.db.query_one(
+                "SELECT is_primary FROM users WHERE id = ? AND deleted_at IS NULL",
+                &[gol::db::SqlValue::from(id.as_str())],
+            ).await {
+                Ok(Some(row)) => row.bool("is_primary").unwrap_or(false),
+                Ok(None) => return GolError::NotFound("account not found".to_owned()).into_response(),
+                Err(error) => return error.into_response(),
+            };
+            if primary && input.role != "admin" {
+                return settings_validation_response("role", "transfer primary admin status first");
+            }
+            match s.db.execute(
+                "UPDATE users SET display_name = ?, email = ?, role = ? WHERE id = ? AND deleted_at IS NULL",
+                &[
+                    gol::db::SqlValue::from(input.display_name.trim()),
+                    gol::db::SqlValue::from(input.email.trim().to_ascii_lowercase()),
+                    gol::db::SqlValue::from(input.role.as_str()),
+                    gol::db::SqlValue::from(id.as_str()),
+                ],
+            ).await {
+                Ok(_) => {
+                    audit_request(&s, &req, Some(&actor.id), "admin.account.profile.update", Some(("user", &id)), serde_json::json!({})).await;
+                    Json(serde_json::json!({ "updated": true })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.put("/api/admin/accounts/:id/status", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: AdminAccountStatusInput = match req.json() {
+                Ok(input) => input,
+                Err(_) => return settings_validation_response("status", "invalid status"),
+            };
+            let row = match s
+                .db
+                .query_one(
+                    "SELECT is_primary, deleted_at FROM users WHERE id = ?",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                )
+                .await
+            {
+                Ok(Some(row)) => row,
+                Ok(None) => {
+                    return GolError::NotFound("account not found".to_owned()).into_response();
+                }
+                Err(error) => return error.into_response(),
+            };
+            if row.opt_i64("deleted_at").unwrap_or(None).is_some() {
+                return GolError::NotFound("account not found".to_owned()).into_response();
+            }
+            if input.disabled && row.bool("is_primary").unwrap_or(false) {
+                return settings_validation_response(
+                    "disabled",
+                    "transfer primary admin status first",
+                );
+            }
+            if let Err(error) =
+                s.db.execute(
+                    "UPDATE users SET disabled = ? WHERE id = ?",
+                    &[
+                        gol::db::SqlValue::from(input.disabled),
+                        gol::db::SqlValue::from(id.as_str()),
+                    ],
+                )
+                .await
+            {
+                return error.into_response();
+            }
+            if input.disabled {
+                let _ =
+                    s.db.execute(
+                        "DELETE FROM sessions WHERE user_id = ?",
+                        &[gol::db::SqlValue::from(id.as_str())],
+                    )
+                    .await;
+            }
+            audit_request(
+                &s,
+                &req,
+                Some(&actor.id),
+                "admin.account.status.update",
+                Some(("user", &id)),
+                serde_json::json!({ "disabled": input.disabled }),
+            )
+            .await;
+            Json(serde_json::json!({ "disabled": input.disabled })).into_response()
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/admin/accounts/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
+            if actor.id == id { return settings_validation_response("account", "cannot delete your own account"); }
+            let deleted = match s.db.execute(
+                "UPDATE users SET deleted_at = ?, disabled = TRUE WHERE id = ? AND is_primary = FALSE AND deleted_at IS NULL",
+                &[gol::db::SqlValue::from(s.clock.now_unix()), gol::db::SqlValue::from(id.as_str())],
+            ).await {
+                Ok(count) => count > 0,
+                Err(error) => return error.into_response(),
+            };
+            if !deleted { return GolError::NotFound("account not found or protected".to_owned()).into_response(); }
+            let _ = s.db.execute("DELETE FROM sessions WHERE user_id = ?", &[gol::db::SqlValue::from(id.as_str())]).await;
+            audit_request(&s, &req, Some(&actor.id), "admin.account.delete", Some(("user", &id)), serde_json::json!({})).await;
+            Json(serde_json::json!({ "deleted": true })).into_response()
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/accounts/:id/restore", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
+            match s.db.execute("UPDATE users SET deleted_at = NULL, disabled = FALSE WHERE id = ? AND deleted_at IS NOT NULL", &[gol::db::SqlValue::from(id.as_str())]).await {
+                Ok(0) => return GolError::NotFound("deleted account not found".to_owned()).into_response(),
+                Ok(_) => {}
+                Err(error) => return error.into_response(),
+            }
+            audit_request(&s, &req, Some(&actor.id), "admin.account.restore", Some(("user", &id)), serde_json::json!({})).await;
+            Json(serde_json::json!({ "restored": true })).into_response()
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.put("/api/admin/accounts/:id/password", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: AdminAccountPasswordInput = match req.json() {
+                Ok(input) => input,
+                Err(_) => return settings_validation_response("password", "invalid password"),
+            };
+            if input.password.len() < 12 {
+                return settings_validation_response(
+                    "password",
+                    "must contain at least 12 characters",
+                );
+            }
+            let hash = match password::hash_password(&input.password, 10) {
+                Ok(hash) => hash,
+                Err(error) => return error.into_response(),
+            };
+            match s
+                .db
+                .execute(
+                    "UPDATE users SET password_hash = ? WHERE id = ? AND deleted_at IS NULL",
+                    &[
+                        gol::db::SqlValue::from(hash.as_str()),
+                        gol::db::SqlValue::from(id.as_str()),
+                    ],
+                )
+                .await
+            {
+                Ok(0) => return GolError::NotFound("account not found".to_owned()).into_response(),
+                Ok(_) => {}
+                Err(error) => return error.into_response(),
+            }
+            let _ =
+                s.db.execute(
+                    "DELETE FROM sessions WHERE user_id = ?",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                )
+                .await;
+            audit_request(
+                &s,
+                &req,
+                Some(&actor.id),
+                "admin.account.password.reset",
+                Some(("user", &id)),
+                serde_json::json!({}),
+            )
+            .await;
+            Json(serde_json::json!({ "reset": true })).into_response()
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.put("/api/admin/accounts/:id/permissions", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: AdminAccountPermissionsInput = match req.json() {
+                Ok(input) => input,
+                Err(_) => {
+                    return settings_validation_response("permissions", "invalid permissions");
+                }
+            };
+            let allowed = [
+                "manage_users",
+                "manage_domains",
+                "manage_mailboxes",
+                "manage_routing",
+                "manage_spam",
+                "manage_webhooks",
+                "manage_backups",
+                "manage_agent",
+            ];
+            if input
+                .permissions
+                .iter()
+                .any(|permission| !allowed.contains(&permission.as_str()))
+            {
+                return settings_validation_response(
+                    "permissions",
+                    "contains an unknown permission",
+                );
+            }
+            let permissions = input
+                .permissions
+                .into_iter()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join(",");
+            match s
+                .db
+                .execute(
+                    "UPDATE users SET permissions = ? WHERE id = ? AND deleted_at IS NULL",
+                    &[
+                        gol::db::SqlValue::from(permissions.as_str()),
+                        gol::db::SqlValue::from(id.as_str()),
+                    ],
+                )
+                .await
+            {
+                Ok(0) => return GolError::NotFound("account not found".to_owned()).into_response(),
+                Ok(_) => {}
+                Err(error) => return error.into_response(),
+            }
+            audit_request(
+                &s,
+                &req,
+                Some(&actor.id),
+                "admin.account.permissions.update",
+                Some(("user", &id)),
+                serde_json::json!({ "permissions": permissions }),
+            )
+            .await;
+            Json(serde_json::json!({ "permissions": permissions })).into_response()
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/accounts/:id/mailboxes", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await { return error.into_response(); }
+            let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
+            match s.db.query(
+                "SELECT m.id, m.address, mm.permission FROM mailbox_members mm JOIN mailboxes m ON m.id = mm.mailbox_id WHERE mm.user_id = ? ORDER BY m.address",
+                &[gol::db::SqlValue::from(id.as_str())],
+            ).await {
+                Ok(rows) => Json(serde_json::json!({ "mailboxes": rows.iter().map(|row| serde_json::json!({
+                    "id": row.text("id").unwrap_or_default(),
+                    "address": row.text("address").unwrap_or_default(),
+                    "permission": row.text("permission").unwrap_or_default(),
+                })).collect::<Vec<_>>() })).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/accounts/:id/mailboxes", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: AdminAccountMailboxInput = match req.json() {
+                Ok(input) => input,
+                Err(_) => return settings_validation_response("mailbox_id", "is required"),
+            };
+            let grant = GrantAccessInput {
+                user_id: id.clone(),
+                permission: input.permission,
+            };
+            match grant_mailbox_access(
+                s.db.as_ref(),
+                &actor,
+                &input.mailbox_id,
+                &grant,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(()) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&actor.id),
+                        "admin.account.mailbox.grant",
+                        Some(("user", &id)),
+                        serde_json::json!({ "mailbox_id": input.mailbox_id }),
+                    )
+                    .await;
+                    Json(serde_json::json!({ "granted": true })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.delete(
+        "/api/admin/accounts/:id/mailboxes/:mailbox_id",
+        move |req| {
+            let s = Arc::clone(&s);
+            async move {
+                let actor = match authenticate_admin(&s, &req).await {
+                    Ok(user) => user,
+                    Err(error) => return error.into_response(),
+                };
+                let id = match req.path_params().require("id") {
+                    Ok(id) => id.to_owned(),
+                    Err(error) => return error.into_response(),
+                };
+                let mailbox_id = match req.path_params().require("mailbox_id") {
+                    Ok(id) => id.to_owned(),
+                    Err(error) => return error.into_response(),
+                };
+                match revoke_mailbox_access(s.db.as_ref(), &actor, &mailbox_id, &id).await {
+                    Ok(true) => {
+                        audit_request(
+                            &s,
+                            &req,
+                            Some(&actor.id),
+                            "admin.account.mailbox.revoke",
+                            Some(("user", &id)),
+                            serde_json::json!({ "mailbox_id": mailbox_id }),
+                        )
+                        .await;
+                        Json(serde_json::json!({ "revoked": true })).into_response()
+                    }
+                    Ok(false) => {
+                        GolError::NotFound("mailbox access not found".to_owned()).into_response()
+                    }
+                    Err(error) => error.into_response(),
+                }
+            }
+        },
+    )?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/accounts/primary", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            let input: AdminPrimaryTransferInput = match req.json() { Ok(input) => input, Err(_) => return settings_validation_response("user_id", "is required") };
+            let primary = match s.db.query_one("SELECT is_primary FROM users WHERE id = ?", &[gol::db::SqlValue::from(actor.id.as_str())]).await {
+                Ok(Some(row)) => row.bool("is_primary").unwrap_or(false),
+                Ok(None) => false,
+                Err(error) => return error.into_response(),
+            };
+            if !primary { return GolError::Forbidden("only the primary admin may transfer ownership".to_owned()).into_response(); }
+            let target = match s.db.query_one("SELECT id FROM users WHERE id = ? AND role = 'admin' AND disabled = FALSE AND deleted_at IS NULL", &[gol::db::SqlValue::from(input.user_id.as_str())]).await {
+                Ok(Some(row)) => row,
+                Ok(None) => return settings_validation_response("user_id", "must be an active administrator"),
+                Err(error) => return error.into_response(),
+            };
+            let target_id = target.text("id").unwrap_or_default();
+            if let Err(error) = s.db.execute("UPDATE users SET is_primary = FALSE WHERE id = ?", &[gol::db::SqlValue::from(actor.id.as_str())]).await { return error.into_response(); }
+            if let Err(error) = s.db.execute("UPDATE users SET is_primary = TRUE WHERE id = ?", &[gol::db::SqlValue::from(target_id.as_str())]).await { return error.into_response(); }
+            audit_request(&s, &req, Some(&actor.id), "admin.account.primary.transfer", Some(("user", &target_id)), serde_json::json!({})).await;
+            Json(serde_json::json!({ "transferred": true, "user_id": target_id })).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/mailboxes", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await { return error.into_response(); }
+            match s.db.query(
+                "SELECT m.id, m.address, m.display_name, m.domain_id, m.is_shared, m.catch_all,
+                        owner.id AS owner_id, owner.email AS owner_email
+             FROM mailboxes m
+             LEFT JOIN (
+                SELECT mm.mailbox_id, MIN(mm.user_id) AS user_id FROM mailbox_members mm
+                JOIN users active_owner ON active_owner.id = mm.user_id AND active_owner.deleted_at IS NULL
+                WHERE mm.permission = 'full_access' GROUP BY mm.mailbox_id
+             ) mm ON mm.mailbox_id = m.id
+                 LEFT JOIN users owner ON owner.id = mm.user_id AND owner.deleted_at IS NULL
+                 ORDER BY m.address",
+                &[],
+            ).await {
+                Ok(rows) => Json(serde_json::json!({ "mailboxes": rows.iter().map(|row| serde_json::json!({
+                    "id": row.text("id").unwrap_or_default(),
+                    "address": row.text("address").unwrap_or_default(),
+                    "display_name": row.text("display_name").unwrap_or_default(),
+                    "domain_id": row.text("domain_id").unwrap_or_default(),
+                    "is_shared": row.bool("is_shared").unwrap_or(false),
+                    "catch_all": row.bool("catch_all").unwrap_or(false),
+                    "owner_id": row.opt_text("owner_id").unwrap_or(None),
+                    "owner_email": row.opt_text("owner_email").unwrap_or(None),
+                })).collect::<Vec<_>>() })).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/mailboxes/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await { return error.into_response(); }
+            let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
+            let Some(mailbox) = (match s.db.query_one(
+                "SELECT id, address, display_name, domain_id, is_shared, catch_all FROM mailboxes WHERE id = ?",
+                &[gol::db::SqlValue::from(id.as_str())],
+            ).await { Ok(row) => row, Err(error) => return error.into_response() }) else {
+                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+            };
+            let aliases = match s.db.query(
+                "SELECT id, address, display_name FROM mailbox_aliases WHERE mailbox_id = ? ORDER BY address",
+                &[gol::db::SqlValue::from(id.as_str())],
+            ).await { Ok(rows) => rows, Err(error) => return error.into_response() };
+            let members = match s.db.query(
+                "SELECT u.id AS user_id, u.email, mm.permission FROM mailbox_members mm
+                 JOIN users u ON u.id = mm.user_id WHERE mm.mailbox_id = ? AND u.deleted_at IS NULL
+                 ORDER BY u.email",
+                &[gol::db::SqlValue::from(id.as_str())],
+            ).await { Ok(rows) => rows, Err(error) => return error.into_response() };
+            Json(serde_json::json!({
+                "mailbox": {
+                    "id": mailbox.text("id").unwrap_or_default(),
+                    "address": mailbox.text("address").unwrap_or_default(),
+                    "display_name": mailbox.text("display_name").unwrap_or_default(),
+                    "domain_id": mailbox.text("domain_id").unwrap_or_default(),
+                    "is_shared": mailbox.bool("is_shared").unwrap_or(false),
+                    "catch_all": mailbox.bool("catch_all").unwrap_or(false),
+                },
+                "aliases": aliases.iter().map(|row| serde_json::json!({
+                    "id": row.text("id").unwrap_or_default(),
+                    "address": row.text("address").unwrap_or_default(),
+                    "display_name": row.text("display_name").unwrap_or_default(),
+                })).collect::<Vec<_>>(),
+                "members": members.iter().map(|row| serde_json::json!({
+                    "user_id": row.text("user_id").unwrap_or_default(),
+                    "email": row.text("email").unwrap_or_default(),
+                    "permission": row.text("permission").unwrap_or_default(),
+                })).collect::<Vec<_>>(),
+            })).into_response()
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/mailboxes", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            let input: AdminMailboxCreateInput = match req.json() { Ok(input) => input, Err(_) => return settings_validation_response("mailbox", "invalid mailbox request") };
+            let local = input.local_part.trim().to_ascii_lowercase();
+            if local.is_empty() || local.len() > 64 || !local.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+')) {
+                return settings_validation_response("local_part", "use letters, numbers, dots, plus, underscore or hyphen");
+            }
+            let Some(domain) = (match s.db.query_one(
+                "SELECT name FROM domains WHERE id = ?",
+                &[gol::db::SqlValue::from(input.domain_id.as_str())],
+            ).await { Ok(row) => row, Err(error) => return error.into_response() }) else {
+                return settings_validation_response("domain_id", "domain not found");
+            };
+            let domain_name = match domain.text("name") { Ok(name) => name.to_ascii_lowercase(), Err(error) => return error.into_response() };
+            let address = format!("{local}@{domain_name}");
+            if !gol::validation::is_valid_email(&address) || input.display_name.trim().is_empty() {
+                return settings_validation_response("mailbox", "valid address and display name are required");
+            }
+            match s.db.query_one(
+                "SELECT id FROM mailboxes WHERE lower(address) = ?
+                 UNION ALL SELECT id FROM mailbox_aliases WHERE lower(address) = ? LIMIT 1",
+                &[gol::db::SqlValue::from(address.as_str()), gol::db::SqlValue::from(address.as_str())],
+            ).await {
+                Ok(Some(_)) => return settings_validation_response("local_part", "mailbox address is already in use"),
+                Ok(None) => {}
+                Err(error) => return error.into_response(),
+            }
+            let owner = match s.db.query_one(
+                "SELECT id, display_name FROM users WHERE id = ? AND deleted_at IS NULL",
+                &[gol::db::SqlValue::from(input.owner_id.as_str())],
+            ).await {
+                Ok(Some(row)) => row,
+                Ok(None) => return settings_validation_response("owner_id", "active account not found"),
+                Err(error) => return error.into_response(),
+            };
+            let id = match password::generate_opaque_token("mb") { Ok(id) => id, Err(error) => return error.into_response() };
+            let owner_id = owner.text("id").unwrap_or_default();
+            let owner_name = owner.text("display_name").unwrap_or_default();
+            let name = if input.display_name.trim().is_empty() { owner_name } else { input.display_name.trim().to_owned() };
+            let now = s.clock.now_unix();
+            if let Err(error) = s.db.execute(
+                "INSERT INTO mailboxes (id, domain_id, address, display_name, is_shared, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                &[
+                    gol::db::SqlValue::from(id.as_str()),
+                    gol::db::SqlValue::from(input.domain_id.as_str()),
+                    gol::db::SqlValue::from(address.as_str()),
+                    gol::db::SqlValue::from(name.as_str()),
+                    gol::db::SqlValue::from(false),
+                    gol::db::SqlValue::from(now),
+                ],
+            ).await { return error.into_response(); }
+            if let Err(error) = s.db.execute(
+                "INSERT INTO mailbox_members (mailbox_id, user_id, permission, created_at) VALUES (?, ?, 'full_access', ?)",
+                &[gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(owner_id.as_str()), gol::db::SqlValue::from(now)],
+            ).await { return error.into_response(); }
+            if let Err(error) = ensure_system_folders(s.db.as_ref(), &id).await { return error.into_response(); }
+            audit_request(&s, &req, Some(&actor.id), "admin.mailbox.create", Some(("mailbox", &id)), serde_json::json!({ "address": address, "owner_id": owner_id })).await;
+            let mut response = Json(serde_json::json!({ "id": id, "address": address })).into_response();
+            *response.status_mut() = StatusCode::CREATED;
+            response
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/admin/mailboxes/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: AdminMailboxDeleteInput = match req.json() {
+                Ok(input) => input,
+                Err(_) => {
+                    return settings_validation_response(
+                        "confirm_address",
+                        "type the full mailbox address to confirm",
+                    );
+                }
+            };
+            let Some(row) = (match s
+                .db
+                .query_one(
+                    "SELECT address FROM mailboxes WHERE id = ?",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                )
+                .await
+            {
+                Ok(row) => row,
+                Err(error) => return error.into_response(),
+            }) else {
+                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+            };
+            let address = row.text("address").unwrap_or_default();
+            if !input.confirm_address.trim().eq_ignore_ascii_case(&address) {
+                return settings_validation_response("confirm_address", "address does not match");
+            }
+            match s
+                .db
+                .execute(
+                    "DELETE FROM mailboxes WHERE id = ?",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                )
+                .await
+            {
+                Ok(0) => return GolError::NotFound("mailbox not found".to_owned()).into_response(),
+                Ok(_) => {}
+                Err(error) => return error.into_response(),
+            }
+            audit_request(
+                &s,
+                &req,
+                Some(&actor.id),
+                "admin.mailbox.delete",
+                Some(("mailbox", &id)),
+                serde_json::json!({ "address": address }),
+            )
+            .await;
+            Json(serde_json::json!({ "deleted": true })).into_response()
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.put("/api/admin/mailboxes/:id/catch-all", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: AdminMailboxCatchAllInput = match req.json() {
+                Ok(input) => input,
+                Err(_) => return settings_validation_response("enabled", "must be a boolean"),
+            };
+            let Some(row) = (match s
+                .db
+                .query_one(
+                    "SELECT domain_id FROM mailboxes WHERE id = ?",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                )
+                .await
+            {
+                Ok(row) => row,
+                Err(error) => return error.into_response(),
+            }) else {
+                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+            };
+            let domain_id = row.text("domain_id").unwrap_or_default();
+            if input.enabled
+                && let Err(error) =
+                    s.db.execute(
+                        "UPDATE mailboxes SET catch_all = FALSE WHERE domain_id = ?",
+                        &[gol::db::SqlValue::from(domain_id.as_str())],
+                    )
+                    .await
+            {
+                return error.into_response();
+            }
+            if let Err(error) =
+                s.db.execute(
+                    "UPDATE mailboxes SET catch_all = ? WHERE id = ?",
+                    &[
+                        gol::db::SqlValue::from(input.enabled),
+                        gol::db::SqlValue::from(id.as_str()),
+                    ],
+                )
+                .await
+            {
+                return error.into_response();
+            }
+            audit_request(
+                &s,
+                &req,
+                Some(&actor.id),
+                "admin.mailbox.catch_all.update",
+                Some(("mailbox", &id)),
+                serde_json::json!({ "enabled": input.enabled }),
+            )
+            .await;
+            Json(serde_json::json!({ "catch_all": input.enabled })).into_response()
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/mailboxes/:id/aliases", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
+            let input: AdminMailboxAliasInput = match req.json() { Ok(input) => input, Err(_) => return settings_validation_response("address", "invalid alias") };
+            let address = input.address.trim().to_ascii_lowercase();
+            if !gol::validation::is_valid_email(&address) { return settings_validation_response("address", "invalid alias address"); }
+            match s.db.query_one(
+                "SELECT id FROM mailboxes WHERE lower(address) = ?
+                 UNION ALL SELECT id FROM mailbox_aliases WHERE lower(address) = ? LIMIT 1",
+                &[gol::db::SqlValue::from(address.as_str()), gol::db::SqlValue::from(address.as_str())],
+            ).await {
+                Ok(Some(_)) => return settings_validation_response("address", "address is already in use"),
+                Ok(None) => {}
+                Err(error) => return error.into_response(),
+            }
+            match s.db.query_one("SELECT id FROM mailboxes WHERE id = ?", &[gol::db::SqlValue::from(id.as_str())]).await {
+                Ok(Some(_)) => {}
+                Ok(None) => return GolError::NotFound("mailbox not found".to_owned()).into_response(),
+                Err(error) => return error.into_response(),
+            }
+            let alias_id = match password::generate_opaque_token("alias") { Ok(id) => id, Err(error) => return error.into_response() };
+            if let Err(error) = s.db.execute(
+                "INSERT INTO mailbox_aliases (id, mailbox_id, address, display_name, created_at) VALUES (?, ?, ?, ?, ?)",
+                &[gol::db::SqlValue::from(alias_id.as_str()), gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(address.as_str()), gol::db::SqlValue::from(input.display_name.trim()), gol::db::SqlValue::from(s.clock.now_unix())],
+            ).await { return error.into_response(); }
+            audit_request(&s, &req, Some(&actor.id), "admin.mailbox.alias.create", Some(("mailbox", &id)), serde_json::json!({ "address": address })).await;
+            Json(serde_json::json!({ "id": alias_id, "address": address })).into_response()
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/admin/mailboxes/:id/aliases/:alias_id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let alias_id = match req.path_params().require("alias_id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match s
+                .db
+                .execute(
+                    "DELETE FROM mailbox_aliases WHERE id = ? AND mailbox_id = ?",
+                    &[
+                        gol::db::SqlValue::from(alias_id.as_str()),
+                        gol::db::SqlValue::from(id.as_str()),
+                    ],
+                )
+                .await
+            {
+                Ok(0) => return GolError::NotFound("alias not found".to_owned()).into_response(),
+                Ok(_) => {}
+                Err(error) => return error.into_response(),
+            }
+            audit_request(
+                &s,
+                &req,
+                Some(&actor.id),
+                "admin.mailbox.alias.delete",
+                Some(("mailbox", &id)),
+                serde_json::json!({ "alias_id": alias_id }),
+            )
+            .await;
+            Json(serde_json::json!({ "deleted": true })).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/routing/rules", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            let domain_id = req
+                .query::<HashMap<String, String>>()
+                .ok()
+                .and_then(|query| query.get("domain_id").cloned())
+                .unwrap_or_else(|| "dom_demo".to_owned());
+            match s
+                .db
+                .query(
+                    "SELECT id, domain_id, phase, match_field, match_value, action, action_value,
+                        mailbox_id, priority, enabled, created_at
+                 FROM routing_rules WHERE domain_id = ?
+                 ORDER BY CASE phase WHEN 'reject' THEN 0 ELSE 1 END,
+                          priority DESC, created_at ASC, id ASC",
+                    &[gol::db::SqlValue::from(domain_id.as_str())],
+                )
+                .await
+            {
+                Ok(rows) => Json(
+                    serde_json::json!({ "rules": rows.iter().map(|row| serde_json::json!({
+                    "id": row.text("id").unwrap_or_default(),
+                    "domain_id": row.text("domain_id").unwrap_or_default(),
+                    "phase": row.text("phase").unwrap_or_default(),
+                    "match_field": row.text("match_field").unwrap_or_default(),
+                    "match_value": row.text("match_value").unwrap_or_default(),
+                    "action": row.text("action").unwrap_or_default(),
+                    "action_value": row.opt_text("action_value").unwrap_or(None),
+                    "mailbox_id": row.opt_text("mailbox_id").unwrap_or(None),
+                    "priority": row.i64("priority").unwrap_or_default(),
+                    "enabled": row.bool("enabled").unwrap_or(false),
+                    "created_at": row.i64("created_at").unwrap_or_default(),
+                })).collect::<Vec<_>>() }),
+                )
+                .into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/routing/rules", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            let input: AdminRoutingRuleInput = match req.json() { Ok(input) => input, Err(_) => return settings_validation_response("rule", "invalid routing rule") };
+            if !matches!(input.phase.as_str(), "reject" | "fallback")
+                || !matches!(input.match_field.as_str(), "sender" | "recipient")
+                || input.match_value.trim().is_empty()
+                || input.match_value.len() > 255
+                || (input.phase == "reject" && input.action != "reject")
+                || (input.phase == "fallback" && !matches!(input.action.as_str(), "forward" | "store"))
+                || (input.action == "forward" && input.action_value.as_deref().is_none_or(|to| !gol::validation::is_valid_email(to)))
+                || (input.action == "store" && input.mailbox_id.is_none())
+            {
+                return settings_validation_response("rule", "invalid phase, match pattern or action");
+            }
+            if s.db.query_one("SELECT id FROM domains WHERE id = ?", &[gol::db::SqlValue::from(input.domain_id.as_str())]).await.ok().flatten().is_none() {
+                return settings_validation_response("domain_id", "domain not found");
+            }
+            if let Some(mailbox_id) = input.mailbox_id.as_deref()
+                && s.db.query_one("SELECT id FROM mailboxes WHERE id = ? AND domain_id = ?", &[
+                    gol::db::SqlValue::from(mailbox_id),
+                    gol::db::SqlValue::from(input.domain_id.as_str()),
+                ]).await.ok().flatten().is_none()
+            {
+                return settings_validation_response("mailbox_id", "mailbox must belong to this domain");
+            }
+            let id = match password::generate_opaque_token("route") { Ok(id) => id, Err(error) => return error.into_response() };
+            let created_at = match s.db.query_one(
+                "SELECT COALESCE(MAX(created_at), 0) AS latest FROM routing_rules WHERE domain_id = ?",
+                &[gol::db::SqlValue::from(input.domain_id.as_str())],
+            ).await {
+                Ok(Some(row)) => row.i64("latest").unwrap_or(0).saturating_add(1).max(s.clock.now_unix()),
+                Ok(None) => s.clock.now_unix(),
+                Err(error) => return error.into_response(),
+            };
+            if let Err(error) = s.db.execute(
+                "INSERT INTO routing_rules
+                 (id, domain_id, mailbox_id, match_field, match_value, action, action_value, priority, enabled, phase, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                &[
+                    gol::db::SqlValue::from(id.as_str()),
+                    gol::db::SqlValue::from(input.domain_id.as_str()),
+                    gol::db::SqlValue::from(input.mailbox_id.as_deref()),
+                    gol::db::SqlValue::from(input.match_field.as_str()),
+                    gol::db::SqlValue::from(input.match_value.trim()),
+                    gol::db::SqlValue::from(input.action.as_str()),
+                    gol::db::SqlValue::from(input.action_value.as_deref()),
+                    gol::db::SqlValue::from(input.priority),
+                    gol::db::SqlValue::from(input.enabled),
+                    gol::db::SqlValue::from(input.phase.as_str()),
+                    gol::db::SqlValue::from(created_at),
+                ],
+            ).await { return error.into_response(); }
+            audit_request(&s, &req, Some(&actor.id), "admin.routing.rule.create", Some(("routing_rule", &id)), serde_json::json!({ "phase": input.phase, "action": input.action })).await;
+            Json(serde_json::json!({ "id": id })).into_response()
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/admin/routing/rules/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match s
+                .db
+                .execute(
+                    "DELETE FROM routing_rules WHERE id = ?",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                )
+                .await
+            {
+                Ok(0) => {
+                    return GolError::NotFound("routing rule not found".to_owned()).into_response();
+                }
+                Ok(_) => {}
+                Err(error) => return error.into_response(),
+            }
+            audit_request(
+                &s,
+                &req,
+                Some(&actor.id),
+                "admin.routing.rule.delete",
+                Some(("routing_rule", &id)),
+                serde_json::json!({}),
+            )
+            .await;
+            Json(serde_json::json!({ "deleted": true })).into_response()
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/routing/test", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            let input: AdminRoutingTestInput = match req.json() {
+                Ok(input) => input,
+                Err(_) => {
+                    return settings_validation_response(
+                        "routing_test",
+                        "from and to are required",
+                    );
+                }
+            };
+            if !gol::validation::is_valid_email(&input.from)
+                || !gol::validation::is_valid_email(&input.to)
+            {
+                return settings_validation_response(
+                    "routing_test",
+                    "from and to must be valid email addresses",
+                );
+            }
+            match crate::routing::evaluate(s.db.as_ref(), &input.from, &input.to).await {
+                Ok(decision) => Json(decision).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
     // GET /api/admin/users
     let s = Arc::clone(&state);
     let router = router.get("/api/admin/users", move |req| {
@@ -6316,8 +7440,167 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
-    // GET /admin and all Mailflare-style Admin & Workspace sub-pages
     let mut router = router;
+    let s = Arc::clone(&state);
+    router = router.get("/mailboxes/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(user) => user,
+                Err(_) => return Redirect::found("/login").into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let Some(row) = (match s
+                .db
+                .query_one(
+                    "SELECT id, address, display_name, catch_all FROM mailboxes WHERE id = ?",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                )
+                .await
+            {
+                Ok(row) => row,
+                Err(error) => return error.into_response(),
+            }) else {
+                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+            };
+            let users = match list_users(s.db.as_ref(), &actor).await {
+                Ok(users) => users,
+                Err(error) => return error.into_response(),
+            };
+            let mailboxes = list_accessible_mailboxes(s.db.as_ref(), &actor.id)
+                .await
+                .unwrap_or_default();
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &actor.id, MailboxPermission::ReadOnly)
+                    .await
+                {
+                    Ok(scope) => scope,
+                    Err(error) => return error.into_response(),
+                };
+            let folders = list_folders(s.db.as_ref(), &scope)
+                .await
+                .unwrap_or_default();
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let ctx = ShellContext {
+                user: &actor,
+                mailboxes: &mailboxes,
+                folders: &folders,
+                active_mailbox_id: None,
+                active_nav: "admin:mailboxes",
+                branding: branding.as_ref(),
+                shortcuts_enabled: get_prefs(s.db.as_ref(), &actor.id)
+                    .await
+                    .map(|prefs| prefs.shortcuts_enabled)
+                    .unwrap_or(true),
+            };
+            Html(render_admin_mailbox_detail_page(
+                &ctx,
+                &id,
+                &row.text("address").unwrap_or_default(),
+                &row.text("display_name").unwrap_or_default(),
+                row.bool("catch_all").unwrap_or(false),
+                &users,
+            ))
+            .into_response()
+        }
+    })?;
+    for &(path, subsection) in &[
+        ("/accounts/:id", "profile"),
+        ("/accounts/:id/mailboxes", "mailboxes"),
+        ("/accounts/:id/password", "password"),
+        ("/accounts/:id/permissions", "permissions"),
+    ] {
+        let s = Arc::clone(&state);
+        router = router.get(path, move |req| {
+            let s = Arc::clone(&s);
+            async move {
+                let actor = match authenticate_admin(&s, &req).await {
+                    Ok(user) => user,
+                    Err(_) => return Redirect::found("/login").into_response(),
+                };
+                let id = match req.path_params().require("id") {
+                    Ok(id) => id.to_owned(),
+                    Err(error) => return error.into_response(),
+                };
+                let Some(row) = (match s
+                    .db
+                    .query_one(
+                        "SELECT id, email, display_name, role, disabled, is_primary, deleted_at
+                     FROM users WHERE id = ?",
+                        &[gol::db::SqlValue::from(id.as_str())],
+                    )
+                    .await
+                {
+                    Ok(row) => row,
+                    Err(error) => return error.into_response(),
+                }) else {
+                    return GolError::NotFound("account not found".to_owned()).into_response();
+                };
+                let target = User {
+                    id: row.text("id").unwrap_or_default(),
+                    email: row.text("email").unwrap_or_default(),
+                    display_name: row.text("display_name").unwrap_or_default(),
+                    role: UserRole::parse(&row.text("role").unwrap_or_default()),
+                    disabled: row.bool("disabled").unwrap_or(false),
+                };
+                let is_primary = row.bool("is_primary").unwrap_or(false);
+                let is_deleted = row.opt_i64("deleted_at").unwrap_or(None).is_some();
+                let current_is_primary =
+                    s.db.query_one(
+                        "SELECT is_primary FROM users WHERE id = ?",
+                        &[gol::db::SqlValue::from(actor.id.as_str())],
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|primary| primary.bool("is_primary").unwrap_or(false));
+                let mailboxes = match list_accessible_mailboxes(s.db.as_ref(), &actor.id).await {
+                    Ok(mailboxes) => mailboxes,
+                    Err(error) => return error.into_response(),
+                };
+                let scope = match resolve_mailbox_scope(
+                    s.db.as_ref(),
+                    &actor.id,
+                    MailboxPermission::ReadOnly,
+                )
+                .await
+                {
+                    Ok(scope) => scope,
+                    Err(error) => return error.into_response(),
+                };
+                let folders = list_folders(s.db.as_ref(), &scope)
+                    .await
+                    .unwrap_or_default();
+                let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+                let ctx = ShellContext {
+                    user: &actor,
+                    mailboxes: &mailboxes,
+                    folders: &folders,
+                    active_mailbox_id: None,
+                    active_nav: "admin:accounts",
+                    branding: branding.as_ref(),
+                    shortcuts_enabled: get_prefs(s.db.as_ref(), &actor.id)
+                        .await
+                        .map(|prefs| prefs.shortcuts_enabled)
+                        .unwrap_or(true),
+                };
+                Html(crate::views::render_account_detail_page(
+                    &ctx,
+                    &target,
+                    subsection,
+                    is_primary,
+                    is_deleted,
+                    current_is_primary,
+                ))
+                .into_response()
+            }
+        })?;
+    }
+
+    // GET /admin and all Mailflare-style Admin & Workspace sub-pages
     for &(route_path, section_slug) in &[
         ("/admin", "admin"),
         ("/accounts", "accounts"),

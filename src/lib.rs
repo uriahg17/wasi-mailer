@@ -18,6 +18,7 @@ pub mod prefs;
 pub mod providers;
 pub mod repo;
 pub mod routes;
+pub mod routing;
 pub mod rules;
 pub mod sanitize;
 pub mod schema;

@@ -24,7 +24,10 @@ pub mod settings;
 /// Shared application-shell views.
 pub mod shell;
 
-pub use admin::{render_admin_page, render_admin_section_page};
+pub use admin::{
+    render_account_detail_page, render_admin_mailbox_detail_page, render_admin_page,
+    render_admin_section_page,
+};
 pub use calendar::render_calendar_page;
 pub use compose::{ComposeAlias, ComposePrefill, render_compose_page};
 pub use contacts::render_contacts_page;

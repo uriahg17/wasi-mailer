@@ -233,7 +233,7 @@ pub async fn find_user_for_login(db: &dyn Database, email: &str) -> Result<Optio
     let normalized = email.trim().to_ascii_lowercase();
     let Some(row) = db
         .query_one(
-            "SELECT id, email, display_name, password_hash, role, disabled FROM users WHERE lower(email) = ?",
+            "SELECT id, email, display_name, password_hash, role, disabled FROM users WHERE lower(email) = ? AND deleted_at IS NULL",
             &[SqlValue::from(normalized)],
         )
         .await?
@@ -256,7 +256,7 @@ pub async fn find_user_for_login(db: &dyn Database, email: &str) -> Result<Optio
 pub async fn find_user_by_id(db: &dyn Database, user_id: &str) -> Result<Option<User>> {
     let Some(row) = db
         .query_one(
-            "SELECT id, email, display_name, role, disabled FROM users WHERE id = ?",
+            "SELECT id, email, display_name, role, disabled FROM users WHERE id = ? AND deleted_at IS NULL",
             &[SqlValue::from(user_id)],
         )
         .await?
