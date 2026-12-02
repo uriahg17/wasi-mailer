@@ -5,6 +5,62 @@ use super::shell::{ShellContext, avatar_tone, format_bytes, initials, render_she
 use crate::repo::{MailboxSummary, MessageDetail, MessageSummary};
 use html_escape::encode_text;
 
+fn empty_state(view: &str) -> (&'static str, &'static str) {
+    match view {
+        "inbox" => ("You're all caught up", "New mail will show up here."),
+        "starred" => (
+            "No starred emails",
+            "Star an email to keep it here for quick access.",
+        ),
+        "snoozed" => (
+            "Nothing snoozed",
+            "Snooze an email to hide it from your Inbox until the time you pick. It comes back to the top of your Inbox as unread.",
+        ),
+        "scheduled" => (
+            "Nothing scheduled",
+            "Emails you schedule with Send later wait here until they're sent.",
+        ),
+        "sent" => ("No sent emails", "Emails you send will show up here."),
+        "drafts" => (
+            "No drafts",
+            "Emails you start writing and don't send are saved here.",
+        ),
+        "archived" | "archive" => (
+            "Archive is empty",
+            "Archive an email to clear it from your Inbox without deleting it.",
+        ),
+        "spam" => (
+            "No spam",
+            "Emails marked as spam go here and are deleted after 30 days.",
+        ),
+        "trash" => (
+            "Trash is empty",
+            "Deleted emails stay here for 30 days before they're removed.",
+        ),
+        _ => (
+            "This folder is empty",
+            "Move emails here from any list with Move to…",
+        ),
+    }
+}
+
+fn render_empty_state(view: &str) -> String {
+    let (title, hint) = empty_state(view);
+    let icon = match view {
+        "inbox" => ICO_INBOX,
+        "starred" => ICO_STAR,
+        "snoozed" => ICO_CALENDAR,
+        "scheduled" => ICO_CLOCK,
+        "sent" => ICO_SEND,
+        "drafts" => ICO_FILE,
+        "archived" | "archive" => ICO_ARCHIVE,
+        "spam" => ICO_SHIELD,
+        "trash" => ICO_TRASH,
+        _ => ICO_FOLDER,
+    };
+    format!(r#"<div class="empty-reader">{icon}<strong>{title}</strong><span>{hint}</span></div>"#)
+}
+
 fn delivery_status_chip(message: &MessageSummary, banner: bool) -> String {
     let Some(status) = message.delivery_status.as_deref() else {
         return String::new();
@@ -66,7 +122,7 @@ fn row_action_buttons(message: &MessageSummary, now: i64) -> (String, bool) {
             "{}{}{}{}",
             button("archive", "Archive", ICO_ARCHIVE, false),
             button("trash", "Delete", ICO_TRASH, true),
-            button("unsnooze", "Unsnooze", "◷", false),
+            button("unsnooze", "Unsnooze", ICO_UNSNOOZE, false),
             read
         )
     } else {
@@ -97,7 +153,7 @@ fn row_action_buttons(message: &MessageSummary, now: i64) -> (String, bool) {
                 button("archive", "Archive", ICO_ARCHIVE, false),
                 button("trash", "Delete", ICO_TRASH, true),
                 button("spam", "Report spam", ICO_SHIELD, false),
-                button("snooze", "Snooze", "◷", false),
+                button("snooze", "Snooze", ICO_SNOOZE, false),
                 read
             ),
         }
@@ -109,10 +165,14 @@ fn render_message_rows(
     messages: &[MessageSummary],
     mailboxes: &[MailboxSummary],
     show_mailbox_pill: bool,
+    empty_view: Option<&str>,
     empty_msg: &str,
     now: i64,
 ) -> String {
     if messages.is_empty() {
+        if let Some(view) = empty_view {
+            return render_empty_state(view);
+        }
         return format!(
             r#"<div class="empty-reader"><strong>{empty}</strong></div>"#,
             empty = encode_text(empty_msg)
@@ -260,8 +320,8 @@ fn render_bulk_actions(view: &str, move_options: &str) -> String {
     let unread = bulk_button("unread", "Mark as unread", ICO_MAIL, false);
     let star = bulk_button("star", "Star selected", ICO_STAR, false);
     let unstar = bulk_button("unstar", "Unstar selected", ICO_STAR_FILL, false);
-    let snooze = bulk_button("snooze", "Snooze selected", "◷", false);
-    let unsnooze = bulk_button("unsnooze", "Unsnooze selected", "◷", false);
+    let snooze = bulk_button("snooze", "Snooze selected", ICO_SNOOZE, false);
+    let unsnooze = bulk_button("unsnooze", "Unsnooze selected", ICO_UNSNOOZE, false);
     let move_action = format!(
         r#"<select class="bulk-move-select" data-bulk-move aria-label="Move selected to folder"><option value="">Move to…</option>{move_options}</select>"#
     );
@@ -296,17 +356,22 @@ pub fn render_inbox_page(
         messages,
         ctx.mailboxes,
         show_mb_pill,
+        Some(active_folder),
         "No messages in this folder.",
         now,
     );
-    let folder_notice = match active_folder {
-        "spam" => {
-            r#"<div class="folder-notice warning"><span>Spam is automatically deleted after 30 days.</span><button type="button" data-empty-view="spam">Empty spam</button></div>"#
+    let folder_notice = if messages.is_empty() {
+        ""
+    } else {
+        match active_folder {
+            "spam" => {
+                r#"<div class="folder-notice warning"><span>Spam is automatically deleted after 30 days.</span><button type="button" data-empty-view="spam">Empty spam</button></div>"#
+            }
+            "trash" => {
+                r#"<div class="folder-notice warning"><span>Items in Trash are deleted after 30 days.</span><button type="button" data-empty-view="trash">Empty trash</button></div>"#
+            }
+            _ => "",
         }
-        "trash" => {
-            r#"<div class="folder-notice warning"><span>Items in Trash are deleted after 30 days.</span><button type="button" data-empty-view="trash">Empty trash</button></div>"#
-        }
-        _ => "",
     };
     let title_cap = format!(
         "{}{}",
@@ -431,6 +496,7 @@ pub fn render_search_page(
         results,
         ctx.mailboxes,
         true,
+        None,
         if query.trim().is_empty() {
             "Enter keywords to search your mail."
         } else {
@@ -594,7 +660,7 @@ pub fn render_message_page(
         )
     } else if let Some(until) = s.snoozed_until {
         format!(
-            r#"<div class="message-status-banner snooze-banner">◷<span>Snoozed until <time data-ts="{until}"></time></span><button type="button" data-msg-action="unsnooze" data-msg-id="{id}">Unsnooze</button></div>"#,
+            r#"<div class="message-status-banner snooze-banner">{ICO_UNSNOOZE}<span>Snoozed until <time data-ts="{until}"></time></span><button type="button" data-msg-action="unsnooze" data-msg-id="{id}">Unsnooze</button></div>"#,
             id = encode_text(&s.id)
         )
     } else {

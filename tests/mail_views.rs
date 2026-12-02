@@ -198,6 +198,8 @@ async fn message_rows_render_actions_for_each_folder_role() -> gol::error::Resul
                 assert!(row.contains(r#"data-row-act="unsnooze""#));
                 assert!(!row.contains(r#"data-row-act="snooze""#));
                 assert!(row.contains("data-star-btn="));
+                assert!(row.contains(r#"d="M4 20L20 4""#));
+                assert!(!html.contains("◷"));
             }
             "row_sent" => {
                 assert!(row.contains("data-star-btn="));
@@ -251,6 +253,39 @@ async fn message_rows_render_actions_for_each_folder_role() -> gol::error::Resul
     assert_eq!(detail.status(), StatusCode::OK);
     let detail: Value = serde_json::from_slice(detail.body()).unwrap_or_default();
     assert_eq!(detail["summary"]["folder_role"], "inbox");
+    Ok(())
+}
+
+#[tokio::test]
+async fn empty_mail_views_render_specific_states_without_empty_actions() -> gol::error::Result<()> {
+    let (app, db, _) = seeded_app().await;
+    let cookie = login(&app, DEMO_ALICE_EMAIL).await;
+    db.execute(
+        "UPDATE messages SET snoozed_until = NULL WHERE mailbox_id = ?",
+        &["mb_alice".into()],
+    )
+    .await?;
+
+    let snoozed = app.get("/snoozed", &[("cookie", &cookie)]).await;
+    assert_eq!(snoozed.status(), StatusCode::OK);
+    let snoozed_html = String::from_utf8_lossy(snoozed.body()).into_owned();
+    assert!(snoozed_html.contains("Nothing snoozed"));
+    assert!(!snoozed_html.contains("No messages in this folder"));
+
+    db.execute(
+        "UPDATE messages SET folder_id = (
+            SELECT id FROM folders WHERE mailbox_id = ? AND system_role = 'inbox'
+         ) WHERE mailbox_id = ? AND folder_id IN (
+            SELECT id FROM folders WHERE mailbox_id = ? AND system_role = 'spam'
+         )",
+        &["mb_alice".into(), "mb_alice".into(), "mb_alice".into()],
+    )
+    .await?;
+    let spam = app.get("/spam", &[("cookie", &cookie)]).await;
+    assert_eq!(spam.status(), StatusCode::OK);
+    let spam_html = String::from_utf8_lossy(spam.body()).into_owned();
+    assert!(spam_html.contains("No spam"));
+    assert!(!spam_html.contains("data-empty-view"));
     Ok(())
 }
 

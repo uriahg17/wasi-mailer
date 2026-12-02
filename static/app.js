@@ -1,5 +1,7 @@
 /* mail-gol client runtime — Linear Obsidian Dark & Crisp Light (MIT clean-room) */
 (() => {
+  const ICO_SNOOZE = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="14" r="7"/><path d="M12 10v4l3 2"/><path d="M7 4 4 7"/><path d="M17 4l3 3"/><path d="M9 21l-1 2"/><path d="M15 21l1 2"/></svg>';
+  const ICO_UNSNOOZE = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="14" r="7"/><path d="M12 10v4l3 2"/><path d="M7 4 4 7"/><path d="M17 4l3 3"/><path d="M9 21l-1 2"/><path d="M15 21l1 2"/><path d="M4 20L20 4"/></svg>';
   const nativeFetch = window.fetch.bind(window);
   let stepUpPromise = null;
   const requestStepUp = () => {
@@ -564,7 +566,8 @@
           : action === "spam" ? ICO.shield
             : action === "inbox" || action === "not_spam" ? ICO.inbox
               : action === "read" ? (summary.is_read ? ICO.mail : ICO.mailOpen)
-                : "◷";
+                : action === "snooze" ? ICO_SNOOZE
+                  : ICO_UNSNOOZE;
       const danger = action === "trash" || action === "delete_forever";
       if (action === "read") {
         html += '<button type="button" class="ico-btn sm" data-msg-action="toggle-read" data-msg-id="' +
@@ -712,13 +715,32 @@
     document.querySelectorAll(".filter-opt").forEach((b) => {
       b.classList.toggle("active", b.dataset.inboxFilter === kind);
     });
-    document.querySelectorAll("#inbox-msg-list .msg-row").forEach((row) => {
+    const list = document.getElementById("inbox-msg-list");
+    if (!list) return;
+    const rows = Array.from(list.querySelectorAll(".msg-row"));
+    let visibleRows = 0;
+    rows.forEach((row) => {
       let show = true;
       if (kind === "unread") show = row.dataset.unread === "1";
       else if (kind === "starred") show = row.dataset.starred === "1";
       else if (kind === "attachments") show = row.dataset.hasAtt === "1";
       row.style.display = show ? "" : "none";
+      if (show) visibleRows += 1;
     });
+    let filteredEmpty = list.querySelector("[data-inbox-filter-empty]");
+    if (!filteredEmpty) {
+      filteredEmpty = document.createElement("div");
+      filteredEmpty.className = "empty-reader";
+      filteredEmpty.dataset.inboxFilterEmpty = "1";
+      filteredEmpty.innerHTML =
+        "<strong>No unread emails</strong><span>Switch the filter to All messages to see everything.</span>";
+      list.append(filteredEmpty);
+    }
+    const noUnread = kind === "unread" && visibleRows === 0;
+    const baseEmpty = Array.from(list.querySelectorAll(".empty-reader"))
+      .find((empty) => empty !== filteredEmpty);
+    if (baseEmpty) baseEmpty.style.display = noUnread ? "none" : "";
+    filteredEmpty.style.display = noUnread ? "flex" : "none";
   }
 
   /* 5. Fantastical Natural-Language Parser + Month Calendar */
@@ -3326,30 +3348,43 @@
   }
 
   let pendingSnoozeIds = [];
+  function closeSnoozeMenu() {
+    document.querySelector(".snooze-menu")?.remove();
+    pendingSnoozeIds = [];
+  }
+
   function localDateTimeValue(date) {
     return new Date(date.getTime() - date.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
   }
 
   function positionSnoozeMenu(menu) {
-    const anchor = menu._anchor;
-    if (!anchor) return;
-    const anchorRect = anchor.getBoundingClientRect();
+    const anchorRect = menu._anchorRect;
+    if (!anchorRect) return;
     const menuRect = menu.getBoundingClientRect();
+    const maxLeft = Math.max(8, window.innerWidth - menuRect.width - 8);
     const left = Math.max(
       8,
-      Math.min(anchorRect.right - menuRect.width, window.innerWidth - menuRect.width - 8)
+      Math.min(anchorRect.right - menuRect.width, maxLeft)
     );
     const below = anchorRect.bottom + 6;
-    const top =
+    const preferredTop =
       below + menuRect.height <= window.innerHeight - 8
         ? below
-        : Math.max(8, anchorRect.top - menuRect.height - 6);
+        : anchorRect.top - menuRect.height - 6;
+    const maxTop = Math.max(8, window.innerHeight - menuRect.height - 8);
+    const top = Math.min(Math.max(8, preferredTop), maxTop);
     menu.style.left = `${left}px`;
     menu.style.top = `${top}px`;
   }
 
   function openSnoozeMenu(anchor, ids) {
-    document.querySelector(".snooze-menu")?.remove();
+    const current = document.querySelector(".snooze-menu");
+    if (current?._anchor === anchor) {
+      closeSnoozeMenu();
+      return;
+    }
+    closeSnoozeMenu();
+    const rect = anchor.getBoundingClientRect();
     pendingSnoozeIds = ids;
     const menu = document.createElement("div");
     menu.className = "snooze-menu";
@@ -3359,6 +3394,12 @@
       '<button data-snooze-seconds="604800">Next week</button>' +
       '<button data-snooze-custom>Pick date and time…</button>';
     menu._anchor = anchor;
+    menu._anchorRect = {
+      left: rect.left,
+      right: rect.right,
+      top: rect.top,
+      bottom: rect.bottom,
+    };
     document.body.append(menu);
     positionSnoozeMenu(menu);
   }
@@ -3381,11 +3422,20 @@
 
   document.addEventListener("pointerdown", (event) => {
     const menu = document.querySelector(".snooze-menu");
-    if (menu && !menu.contains(event.target)) {
-      menu.remove();
-      pendingSnoozeIds = [];
+    if (
+      menu &&
+      !menu.contains(event.target) &&
+      !event.target.closest("[data-row-act='snooze'], [data-msg-action='snooze'], [data-bulk-act='snooze']")
+    ) closeSnoozeMenu();
+  }, true);
+  document.addEventListener("keydown", (event) => {
+    if (event.key === "Escape" && document.querySelector(".snooze-menu")) {
+      event.preventDefault();
+      closeSnoozeMenu();
     }
-  });
+  }, true);
+  window.addEventListener("scroll", closeSnoozeMenu, true);
+  window.addEventListener("resize", closeSnoozeMenu);
 
   let searchGlobal = false;
   function openSearchModal(globalMode) {
@@ -3431,6 +3481,7 @@
 
   /* 11. Zero-Flash PJAX Navigation */
   async function pjaxNavigate(href, push = true) {
+    closeSnoozeMenu();
     const bar = document.getElementById("nav-progress");
     if (bar) { bar.classList.remove("done"); bar.classList.add("active"); }
     try {
@@ -5094,13 +5145,6 @@
       return;
     }
 
-    const openSnoozeMenuNode = document.querySelector(".snooze-menu");
-    if (openSnoozeMenuNode && !e.target.closest(".snooze-menu") &&
-        !e.target.closest("[data-row-act='snooze'], [data-msg-action='snooze'], [data-bulk-act='snooze']")) {
-      openSnoozeMenuNode.remove();
-      pendingSnoozeIds = [];
-    }
-
     // Generic modals
     const openM = e.target.closest("[data-open-modal]");
     if (openM) {
@@ -5578,7 +5622,7 @@
         }
       }
       pendingSnoozeIds = [];
-      document.querySelector(".snooze-menu")?.remove();
+      closeSnoozeMenu();
       return;
     }
     if (document.body.dataset.shortcuts === "off") return;
