@@ -398,9 +398,10 @@ svg { display: block; flex-shrink: 0; }
   pointer-events: none;
   transition: opacity 160ms ease;
 }
-.drawer-backdrop { z-index: 55; }
+.drawer-backdrop { top: var(--topbar-h); z-index: 55; }
 .ai-backdrop { z-index: 150; }
-body.drawer-open .drawer-backdrop { opacity: 1; pointer-events: auto; }
+body.drawer-open .drawer-backdrop,
+body.sidebar-expanded-tablet .drawer-backdrop { opacity: 1; pointer-events: auto; }
 
 /* Left Sidebar — Full + Mini Mode (icon rail) */
 .sidebar {
@@ -2070,6 +2071,22 @@ body.ai-expanded .ai-foot-inner {
   body:not(.sidebar-expanded-tablet) .sidebar-acct-label,
   body:not(.sidebar-expanded-tablet) .shortcuts-trigger-left span,
   body:not(.sidebar-expanded-tablet) .shortcuts-trigger .kbd { display: none; }
+
+  /* Tablet expanded sidebar floats as a dismissible overlay drawer without shifting content */
+  body.sidebar-expanded-tablet .sidebar {
+    position: fixed;
+    top: var(--topbar-h);
+    bottom: 0;
+    left: 0;
+    width: 248px;
+    padding: 12px 10px 10px;
+    align-items: stretch;
+    z-index: 60;
+    box-shadow: var(--shadow-lg);
+  }
+  body.sidebar-expanded-tablet .workspace-area {
+    margin-left: var(--sidebar-mini-w);
+  }
 }
 
 @media (max-width: 1099px) {

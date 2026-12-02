@@ -976,25 +976,68 @@
       return;
     }
 
-    // Sidebar toggle (Mobile: drawer; Tablet: toggle mini/expanded; Desktop: toggle mini mode)
+    // Dismiss floating sidebar helper (handles both mobile drawer and tablet floating overlay)
+    function dismissFloatingSidebar() {
+      const wasFloating =
+        document.body.classList.contains("drawer-open") ||
+        document.body.classList.contains("sidebar-expanded-tablet");
+      if (!wasFloating) return false;
+      document.body.classList.remove("drawer-open", "sidebar-expanded-tablet");
+      if (window.innerWidth > 767 && window.innerWidth <= 1099) {
+        document.body.classList.add("sidebar-mini");
+        userSidebarPref = "1";
+      }
+      const toggleBtn = document.querySelector("[data-sidebar-toggle]");
+      if (toggleBtn) toggleBtn.setAttribute("aria-expanded", "false");
+      return true;
+    }
+
+    // Sidebar toggle (Mobile: drawer; Tablet: floating overlay vs mini rail; Desktop: full vs mini)
     if (e.target.closest("[data-sidebar-toggle]")) {
       const w = window.innerWidth;
+      const toggleBtn = e.target.closest("[data-sidebar-toggle]");
       if (w <= 767) {
-        document.body.classList.toggle("drawer-open");
+        const isOpen = document.body.classList.toggle("drawer-open");
+        toggleBtn.setAttribute("aria-expanded", String(isOpen));
       } else if (w <= 1099) {
         const isNowMini = document.body.classList.toggle("sidebar-mini");
         document.body.classList.toggle("sidebar-expanded-tablet", !isNowMini);
         userSidebarPref = isNowMini ? "1" : "expanded-tablet";
+        toggleBtn.setAttribute("aria-expanded", String(!isNowMini));
       } else {
         const isNowMini = document.body.classList.toggle("sidebar-mini");
         userSidebarPref = isNowMini ? "1" : "0";
         localStorage.setItem("mg_sidebar_mini", userSidebarPref);
+        toggleBtn.setAttribute("aria-expanded", String(!isNowMini));
       }
       return;
     }
+
+    // Click backdrop or anywhere outside floating sidebar -> dismiss cleanly
     if (e.target.id === "drawer-backdrop") {
-      document.body.classList.remove("drawer-open");
+      e.preventDefault();
+      e.stopPropagation();
+      dismissFloatingSidebar();
       return;
+    }
+    if (
+      (document.body.classList.contains("drawer-open") ||
+        document.body.classList.contains("sidebar-expanded-tablet")) &&
+      !e.target.closest(".sidebar")
+    ) {
+      e.preventDefault();
+      e.stopPropagation();
+      dismissFloatingSidebar();
+      return;
+    }
+
+    // Auto-dismiss floating sidebar when clicking any navigation link inside it
+    if (
+      (document.body.classList.contains("drawer-open") ||
+        document.body.classList.contains("sidebar-expanded-tablet")) &&
+      e.target.closest(".sidebar a, .sidebar button")
+    ) {
+      dismissFloatingSidebar();
     }
     if (e.target.id === "ai-backdrop") {
       document.body.classList.remove("ai-open", "ai-expanded");
@@ -1303,8 +1346,15 @@
       if (!hadOverlay) {
         if (document.body.classList.contains("ai-open")) {
           document.body.classList.remove("ai-open", "ai-expanded");
-        } else if (document.body.classList.contains("drawer-open")) {
-          document.body.classList.remove("drawer-open");
+        } else if (
+          document.body.classList.contains("drawer-open") ||
+          document.body.classList.contains("sidebar-expanded-tablet")
+        ) {
+          document.body.classList.remove("drawer-open", "sidebar-expanded-tablet");
+          if (window.innerWidth > 767 && window.innerWidth <= 1099) {
+            document.body.classList.add("sidebar-mini");
+            userSidebarPref = "1";
+          }
         } else if (document.body.classList.contains("reader-open")) {
           document.body.classList.remove("reader-open");
         }
