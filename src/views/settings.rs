@@ -131,7 +131,24 @@ pub fn render_settings_page(
         ),
         "rules" => (
             "Rules",
-            r#"<section class="card settings-section"><header><h2>Inbox rules</h2><p>Automatically organize incoming messages.</p></header><p>No rules have been created.</p><button class="pill-btn primary" type="button">Create rule</button></section>"#.to_owned(),
+            format!(
+                r#"<section class="card settings-section"><header><h2>Inbox rules</h2><p>Automatically organize incoming messages.</p></header>
+<div class="settings-inline"><label for="settings-rule-mailbox">Mailbox</label><select class="input" id="settings-rule-mailbox">{mailboxes}</select><button class="pill-btn primary" type="button" id="settings-rule-create">Create rule</button></div>
+<div class="settings-list" id="settings-rule-list"></div></section>
+<div class="modal-backdrop" id="settings-rule-modal"><div class="modal-card settings-dialog"><header><h2 id="settings-rule-title">Create rule</h2><button class="icon-btn" type="button" data-close-modal="settings-rule-modal" aria-label="Close">×</button></header>
+<form id="settings-rule-form" class="settings-stack"><input type="hidden" name="id"><label>Rule name<input class="input" name="name" maxlength="80" required></label>
+<label>Match<select class="input" name="match_mode"><option value="all">All conditions</option><option value="any">Any condition</option></select></label>
+<div class="settings-form-row"><label>Condition field<select class="input" name="field"><option value="from">From</option><option value="to">To</option><option value="cc">Cc</option><option value="subject">Subject</option><option value="body">Body</option><option value="has_attachment">Has attachment</option><option value="size_gt">Size greater than (bytes)</option></select></label><label>Comparison<select class="input" name="op"><option value="contains">Contains</option><option value="not_contains">Does not contain</option><option value="equals">Equals</option><option value="starts_with">Starts with</option><option value="ends_with">Ends with</option><option value="matches_domain">Matches domain</option></select></label></div>
+<label>Value<input class="input" name="value" required></label>
+<label>Action<select class="input" name="action"><option value="move_to_folder">Move to folder</option><option value="mark_read">Mark read</option><option value="star">Star</option><option value="mark_spam">Mark spam</option><option value="trash">Move to trash</option><option value="skip_inbox">Archive</option><option value="forward_to">Forward to (stored)</option></select></label>
+<label>Folder or forwarding address<input class="input" name="action_value"></label>
+<div class="settings-actions"><button class="pill-btn" type="button" data-close-modal="settings-rule-modal">Cancel</button><button class="pill-btn primary" type="submit">Save rule</button></div></form></div></div>"#,
+                mailboxes = ctx.mailboxes.iter().filter(|mailbox| mailbox.permission == "full_access").map(|mailbox| format!(
+                    r#"<option value="{}">{}</option>"#,
+                    encode_text(&mailbox.id),
+                    encode_text(&mailbox.address),
+                )).collect::<String>(),
+            ),
         ),
         "mailboxes" => (
             "Mailboxes",

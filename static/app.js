@@ -1220,7 +1220,7 @@
 
   async function initSettings() {
     const section = location.pathname.split("/").filter(Boolean)[1];
-    if (!section || !["account", "inbox", "security", "api-keys", "app-passwords"].includes(section)) return;
+    if (!section || !["account", "inbox", "security", "api-keys", "app-passwords", "rules"].includes(section)) return;
     if (section === "account") {
       const profile = await settingsJson("/api/settings/profile").catch(() => null);
       const preferences = await settingsJson("/api/settings/preferences").catch(() => null);
@@ -1263,7 +1263,21 @@
       await loadApiKeys();
     } else if (section === "app-passwords") {
       await loadAppPasswords();
+    } else if (section === "rules") {
+      await loadInboxRules();
     }
+  }
+
+  let inboxRules = [];
+  async function loadInboxRules() {
+    const mailbox = document.getElementById("settings-rule-mailbox");
+    const container = document.getElementById("settings-rule-list");
+    if (!mailbox?.value || !container) return;
+    const data = await settingsJson("/api/rules?mailbox_id=" + encodeURIComponent(mailbox.value)).catch(() => null);
+    inboxRules = data?.rules || [];
+    renderSettingsRows(container, inboxRules.map((rule) =>
+      `<div class="settings-list-row" draggable="false" data-rule-row="${esc(rule.id)}"><span class="rule-drag-handle" draggable="true" data-rule-drag="${esc(rule.id)}" title="Drag to reorder">⠿</span><label><input type="checkbox" data-rule-enabled="${esc(rule.id)}" ${rule.enabled ? "checked" : ""}> ${esc(rule.name)}<small>${esc(rule.match_mode)} · ${(rule.conditions || []).map((condition) => `${esc(condition.field)} ${esc(condition.op)} ${esc(condition.value)}`).join(" / ")}</small></label><span><button class="pill-btn" type="button" data-rule-edit="${esc(rule.id)}">Edit</button> <button class="pill-btn" type="button" data-rule-apply="${esc(rule.id)}">Apply existing</button> <button class="pill-btn danger" type="button" data-rule-delete="${esc(rule.id)}">Delete</button></span></div>`
+    ));
   }
 
   async function loadAutoReplySettings() {
@@ -1396,6 +1410,26 @@
       settingsJson("/api/settings/password", { method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(form))) })
         .then(() => { form.reset(); setStatus("settings-password-status", "Password updated; other sessions were signed out."); })
         .catch((error) => setStatus("settings-password-status", error.message));
+    } else if (form.id === "settings-rule-form") {
+      event.preventDefault();
+      const data = new FormData(form);
+      const id = data.get("id");
+      const action = data.get("action");
+      const payload = {
+        mailbox_id: document.getElementById("settings-rule-mailbox")?.value,
+        name: data.get("name"),
+        enabled: true,
+        priority: inboxRules.find((rule) => rule.id === id)?.priority ?? (inboxRules.length + 1) * 10,
+        match_mode: data.get("match_mode"),
+        conditions: [{ field: data.get("field"), op: data.get("op"), value: data.get("value") }],
+        actions: [{ kind: action, value: data.get("action_value") || "" }],
+      };
+      settingsJson(id ? "/api/rules/" + encodeURIComponent(id) : "/api/rules", {
+        method: id ? "PUT" : "POST", body: JSON.stringify(payload),
+      }).then(() => {
+        document.getElementById("settings-rule-modal")?.classList.remove("open");
+        loadInboxRules();
+      }).catch((error) => toast(error.message));
     } else if (form.id === "totp-confirm-form") {
       event.preventDefault();
       settingsJson("/api/mfa/totp/verify", { method: "POST", body: JSON.stringify({ code: new FormData(form).get("code") }) })
@@ -1406,6 +1440,14 @@
 
   document.addEventListener("change", (event) => {
     if (event.target.id === "settings-mailbox") { loadAutoReplySettings(); loadAliasSettings(); }
+    if (event.target.id === "settings-rule-mailbox") loadInboxRules();
+    if (event.target.dataset.ruleEnabled) {
+      const rule = inboxRules.find((item) => item.id === event.target.dataset.ruleEnabled);
+      if (rule) settingsJson("/api/rules/" + encodeURIComponent(rule.id), {
+        method: "PUT",
+        body: JSON.stringify({ ...rule, enabled: event.target.checked }),
+      }).then(loadInboxRules).catch((error) => toast(error.message));
+    }
     if (event.target.id === "settings-avatar") {
       const file = event.target.files?.[0];
       if (!file) return;
@@ -1426,6 +1468,32 @@
       const preview = document.getElementById("settings-avatar-preview");
       if (preview) preview.hidden = true;
     }).catch((error) => toast(error.message));
+    if (target.id === "settings-rule-create") {
+      const form = document.getElementById("settings-rule-form");
+      form?.reset();
+      if (form) form.elements.namedItem("id").value = "";
+      document.getElementById("settings-rule-title").textContent = "Create rule";
+      document.getElementById("settings-rule-modal")?.classList.add("open");
+    }
+    if (target.dataset.ruleEdit) {
+      const rule = inboxRules.find((item) => item.id === target.dataset.ruleEdit);
+      const form = document.getElementById("settings-rule-form");
+      if (!rule || !form) return;
+      form.elements.namedItem("id").value = rule.id;
+      form.elements.namedItem("name").value = rule.name;
+      form.elements.namedItem("match_mode").value = rule.match_mode;
+      form.elements.namedItem("field").value = rule.conditions[0]?.field || "from";
+      form.elements.namedItem("op").value = rule.conditions[0]?.op || "contains";
+      form.elements.namedItem("value").value = rule.conditions[0]?.value || "";
+      form.elements.namedItem("action").value = rule.actions[0]?.kind || "mark_read";
+      form.elements.namedItem("action_value").value = rule.actions[0]?.value || "";
+      document.getElementById("settings-rule-title").textContent = "Edit rule";
+      document.getElementById("settings-rule-modal")?.classList.add("open");
+    }
+    if (target.dataset.ruleDelete) settingsJson("/api/rules/" + encodeURIComponent(target.dataset.ruleDelete), { method: "DELETE" }).then(loadInboxRules).catch((error) => toast(error.message));
+    if (target.dataset.ruleApply) settingsJson("/api/rules/" + encodeURIComponent(target.dataset.ruleApply) + "/apply", {
+      method: "POST", body: JSON.stringify({ mailbox_id: document.getElementById("settings-rule-mailbox")?.value }),
+    }).then((data) => { toast(`Applied to ${data.applied} messages`); }).catch((error) => toast(error.message));
     if (target.id === "settings-totp-enroll") settingsJson("/api/mfa/totp/enroll", { method: "POST", body: "{}" }).then((data) => {
       document.getElementById("totp-qr").innerHTML = data.qr_svg;
       document.getElementById("totp-secret").textContent = data.secret_b32;
@@ -1480,6 +1548,31 @@
     if (target.id === "api-key-copy") navigator.clipboard?.writeText(document.getElementById("api-key-once")?.textContent || "").then(() => toast("Copied"));
     if (target.id === "app-password-copy") navigator.clipboard?.writeText(document.getElementById("app-password-once")?.textContent || "").then(() => toast("Copied"));
     if (target.id === "recovery-copy") navigator.clipboard?.writeText(document.getElementById("recovery-codes")?.textContent || "").then(() => toast("Copied"));
+  });
+
+  let draggedRuleId = null;
+  document.addEventListener("dragstart", (event) => {
+    if (!event.target.dataset.ruleDrag) return;
+    draggedRuleId = event.target.dataset.ruleDrag;
+    event.dataTransfer.effectAllowed = "move";
+  });
+  document.addEventListener("dragover", (event) => {
+    if (event.target.closest("[data-rule-row]")) event.preventDefault();
+  });
+  document.addEventListener("drop", (event) => {
+    const row = event.target.closest("[data-rule-row]");
+    if (!row || !draggedRuleId) return;
+    event.preventDefault();
+    const ids = inboxRules.map((rule) => rule.id);
+    const from = ids.indexOf(draggedRuleId);
+    const to = ids.indexOf(row.dataset.ruleRow);
+    if (from < 0 || to < 0 || from === to) return;
+    ids.splice(to, 0, ids.splice(from, 1)[0]);
+    settingsJson("/api/rules/reorder", {
+      method: "POST",
+      body: JSON.stringify({ mailbox_id: document.getElementById("settings-rule-mailbox")?.value, ids }),
+    }).then(loadInboxRules).catch((error) => toast(error.message));
+    draggedRuleId = null;
   });
 
   async function updateMailBadges() {

@@ -51,6 +51,10 @@ use crate::repo::{
     list_accessible_mailboxes, list_folders, list_messages, message_counts, move_message_to_folder,
     set_message_read, set_message_starred,
 };
+use crate::rules::{
+    InboxRule, MessageFacts, RuleAction, RuleActionKind, RuleCondition, RuleMatchMode,
+    apply_rule_actions, evaluate,
+};
 use crate::search::search_messages_scoped;
 use crate::views::{
     ComposeAlias, ComposePrefill, ShellContext, render_admin_section_page, render_calendar_page,
@@ -146,6 +150,44 @@ struct ReorderFolderPayload {
 }
 
 #[derive(Debug, Deserialize)]
+struct RuleInput {
+    mailbox_id: String,
+    name: String,
+    #[serde(default = "default_rule_enabled")]
+    enabled: bool,
+    #[serde(default = "default_rule_priority")]
+    priority: i64,
+    #[serde(default)]
+    match_mode: RuleMatchMode,
+    conditions: Vec<RuleCondition>,
+    actions: Vec<RuleAction>,
+}
+
+fn default_rule_enabled() -> bool {
+    true
+}
+
+fn default_rule_priority() -> i64 {
+    100
+}
+
+#[derive(Debug, Deserialize)]
+struct RuleMailboxQuery {
+    mailbox_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct RuleReorderInput {
+    mailbox_id: String,
+    ids: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RuleApplyInput {
+    mailbox_id: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct BulkMessagesPayload {
     ids: Vec<String>,
     action: String,
@@ -191,6 +233,61 @@ fn settings_validation_response(field: &str, message: &str) -> Response {
         Json(serde_json::json!({ "error": message, "field": field })).into_response();
     *response.status_mut() = StatusCode::UNPROCESSABLE_ENTITY;
     response
+}
+
+fn decode_inbox_rule(row: &gol::db::Row) -> Result<InboxRule> {
+    Ok(InboxRule {
+        id: row.text("id")?,
+        mailbox_id: row.text("mailbox_id")?,
+        name: row.text("name")?,
+        enabled: row.bool("enabled")?,
+        priority: row.i64("priority")?,
+        match_mode: serde_json::from_str(&row.text("match_mode")?).unwrap_or_default(),
+        conditions: serde_json::from_str(&row.text("conditions_json")?).map_err(|error| {
+            GolError::Internal(format!("stored rule conditions are invalid: {error}"))
+        })?,
+        actions: serde_json::from_str(&row.text("actions_json")?).map_err(|error| {
+            GolError::Internal(format!("stored rule actions are invalid: {error}"))
+        })?,
+    })
+}
+
+fn validate_rule_input(input: &RuleInput) -> std::result::Result<(), Response> {
+    if input.name.trim().is_empty() || input.name.len() > 80 {
+        return Err(settings_validation_response(
+            "name",
+            "must be between 1 and 80 characters",
+        ));
+    }
+    if input.conditions.is_empty() || input.conditions.len() > 10 {
+        return Err(settings_validation_response(
+            "conditions",
+            "add between 1 and 10 conditions",
+        ));
+    }
+    if input.actions.is_empty() || input.actions.len() > 10 {
+        return Err(settings_validation_response(
+            "actions",
+            "add between 1 and 10 actions",
+        ));
+    }
+    if input
+        .conditions
+        .iter()
+        .any(|condition| condition.value.len() > 500)
+    {
+        return Err(settings_validation_response(
+            "conditions",
+            "condition values may not exceed 500 characters",
+        ));
+    }
+    if input.actions.iter().any(|action| action.value.len() > 500) {
+        return Err(settings_validation_response(
+            "actions",
+            "action values may not exceed 500 characters",
+        ));
+    }
+    Ok(())
 }
 
 fn qr_svg(data: &str) -> Result<String> {
@@ -5490,6 +5587,314 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             }
         })?;
     }
+
+    // Mailbox-scoped inbox rules
+    let s = Arc::clone(&state);
+    let router = router.get("/api/rules", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let query: RuleMailboxQuery = match req.query() {
+                Ok(query) => query,
+                Err(_) => return settings_validation_response("mailbox_id", "is required"),
+            };
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly).await {
+                Ok(scope) => scope,
+                Err(error) => return error.into_response(),
+            };
+            if !scope.contains(&query.mailbox_id) {
+                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+            }
+            match s.db.query(
+                "SELECT id, mailbox_id, name, enabled, priority, match_mode, conditions_json, actions_json
+                 FROM inbox_rules WHERE mailbox_id = ? ORDER BY priority, created_at, id",
+                &[gol::db::SqlValue::from(query.mailbox_id.as_str())],
+            ).await {
+                Ok(rows) => {
+                    let mut rules = Vec::with_capacity(rows.len());
+                    for row in &rows {
+                        match decode_inbox_rule(row) {
+                            Ok(rule) => rules.push(rule),
+                            Err(error) => return error.into_response(),
+                        }
+                    }
+                    Json(serde_json::json!({ "rules": rules })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/rules", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let input: RuleInput = match req.json() {
+                Ok(input) => input,
+                Err(_) => return settings_validation_response("rule", "invalid JSON payload"),
+            };
+            if let Err(response) = validate_rule_input(&input) {
+                return response;
+            }
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
+                Ok(scope) => scope,
+                Err(error) => return error.into_response(),
+            };
+            if !scope.contains(&input.mailbox_id) {
+                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+            }
+            for action in &input.actions {
+                if action.kind == RuleActionKind::MoveToFolder {
+                    let folder = s.db.query_one(
+                        "SELECT id FROM folders WHERE mailbox_id = ? AND (id = ? OR slug = ?)",
+                        &[gol::db::SqlValue::from(input.mailbox_id.as_str()), gol::db::SqlValue::from(action.value.as_str()), gol::db::SqlValue::from(action.value.as_str())],
+                    ).await;
+                    if !matches!(folder, Ok(Some(_))) {
+                        return settings_validation_response("actions", "move target must be a folder in this mailbox");
+                    }
+                }
+            }
+            let id = match password::generate_opaque_token("rule") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            let conditions = serde_json::to_string(&input.conditions).unwrap_or_default();
+            let actions = serde_json::to_string(&input.actions).unwrap_or_default();
+            let mode = match input.match_mode { RuleMatchMode::All => "all", RuleMatchMode::Any => "any" };
+            let now = s.clock.now_unix();
+            match s.db.execute(
+                "INSERT INTO inbox_rules (id, user_id, mailbox_id, name, enabled, priority, match_mode, conditions_json, actions_json, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                &[
+                    gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(user.id.as_str()),
+                    gol::db::SqlValue::from(input.mailbox_id.as_str()), gol::db::SqlValue::from(input.name.trim()),
+                    gol::db::SqlValue::from(input.enabled), gol::db::SqlValue::from(input.priority),
+                    gol::db::SqlValue::from(mode), gol::db::SqlValue::from(conditions.as_str()),
+                    gol::db::SqlValue::from(actions.as_str()), gol::db::SqlValue::from(now), gol::db::SqlValue::from(now),
+                ],
+            ).await {
+                Ok(_) => {
+                    audit_request(&s, &req, Some(&user.id), "settings.rule.create", Some(("rule", &id)), serde_json::json!({ "mailbox_id": input.mailbox_id })).await;
+                    let mut response = Json(serde_json::json!({ "id": id })).into_response();
+                    *response.status_mut() = StatusCode::CREATED;
+                    response
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.put("/api/rules/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
+            let input: RuleInput = match req.json() { Ok(input) => input, Err(_) => return settings_validation_response("rule", "invalid JSON payload") };
+            if let Err(response) = validate_rule_input(&input) { return response; }
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
+                Ok(scope) => scope, Err(error) => return error.into_response(),
+            };
+            if !scope.contains(&input.mailbox_id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            for action in &input.actions {
+                if action.kind == RuleActionKind::MoveToFolder {
+                    let folder = s.db.query_one(
+                        "SELECT id FROM folders WHERE mailbox_id = ? AND (id = ? OR slug = ?)",
+                        &[gol::db::SqlValue::from(input.mailbox_id.as_str()), gol::db::SqlValue::from(action.value.as_str()), gol::db::SqlValue::from(action.value.as_str())],
+                    ).await;
+                    if !matches!(folder, Ok(Some(_))) {
+                        return settings_validation_response("actions", "move target must be a folder in this mailbox");
+                    }
+                }
+            }
+            let mode = match input.match_mode { RuleMatchMode::All => "all", RuleMatchMode::Any => "any" };
+            let conditions = serde_json::to_string(&input.conditions).unwrap_or_default();
+            let actions = serde_json::to_string(&input.actions).unwrap_or_default();
+            match s.db.execute(
+                "UPDATE inbox_rules SET name = ?, enabled = ?, priority = ?, match_mode = ?, conditions_json = ?, actions_json = ?, updated_at = ?
+                 WHERE id = ? AND mailbox_id = ?",
+                &[
+                    gol::db::SqlValue::from(input.name.trim()), gol::db::SqlValue::from(input.enabled),
+                    gol::db::SqlValue::from(input.priority), gol::db::SqlValue::from(mode),
+                    gol::db::SqlValue::from(conditions.as_str()), gol::db::SqlValue::from(actions.as_str()),
+                    gol::db::SqlValue::from(s.clock.now_unix()), gol::db::SqlValue::from(id.as_str()),
+                    gol::db::SqlValue::from(input.mailbox_id.as_str()),
+                ],
+            ).await {
+                Ok(0) => GolError::NotFound("rule not found".to_owned()).into_response(),
+                Ok(_) => {
+                    audit_request(&s, &req, Some(&user.id), "settings.rule.update", Some(("rule", &id)), serde_json::json!({})).await;
+                    Json(serde_json::json!({ "saved": true })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/rules/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let Some(rule) = (match s
+                .db
+                .query_one(
+                    "SELECT mailbox_id FROM inbox_rules WHERE id = ?",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                )
+                .await
+            {
+                Ok(rule) => rule,
+                Err(error) => return error.into_response(),
+            }) else {
+                return GolError::NotFound("rule not found".to_owned()).into_response();
+            };
+            let mailbox_id = match rule.text("mailbox_id") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess)
+                    .await
+                {
+                    Ok(scope) => scope,
+                    Err(error) => return error.into_response(),
+                };
+            if !scope.contains(&mailbox_id) {
+                return GolError::NotFound("rule not found".to_owned()).into_response();
+            }
+            match s
+                .db
+                .execute(
+                    "DELETE FROM inbox_rules WHERE id = ? AND mailbox_id = ?",
+                    &[
+                        gol::db::SqlValue::from(id.as_str()),
+                        gol::db::SqlValue::from(mailbox_id.as_str()),
+                    ],
+                )
+                .await
+            {
+                Ok(_) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&user.id),
+                        "settings.rule.delete",
+                        Some(("rule", &id)),
+                        serde_json::json!({}),
+                    )
+                    .await;
+                    Json(serde_json::json!({ "deleted": true })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/rules/reorder", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            let input: RuleReorderInput = match req.json() { Ok(input) => input, Err(_) => return settings_validation_response("ids", "invalid JSON payload") };
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
+                Ok(scope) => scope, Err(error) => return error.into_response(),
+            };
+            if !scope.contains(&input.mailbox_id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            let rows = match s.db.query("SELECT id FROM inbox_rules WHERE mailbox_id = ?", &[gol::db::SqlValue::from(input.mailbox_id.as_str())]).await {
+                Ok(rows) => rows, Err(error) => return error.into_response(),
+            };
+            let current: BTreeSet<String> = rows.iter().filter_map(|row| row.text("id").ok()).collect();
+            let requested: BTreeSet<String> = input.ids.iter().cloned().collect();
+            if current != requested || requested.len() != input.ids.len() {
+                return settings_validation_response("ids", "must contain each mailbox rule exactly once");
+            }
+            for (index, id) in input.ids.iter().enumerate() {
+                let priority = i64::try_from(index).unwrap_or(0).saturating_mul(10);
+                if let Err(error) = s.db.execute("UPDATE inbox_rules SET priority = ?, updated_at = ? WHERE id = ? AND mailbox_id = ?", &[
+                    gol::db::SqlValue::from(priority), gol::db::SqlValue::from(s.clock.now_unix()),
+                    gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(input.mailbox_id.as_str()),
+                ]).await { return error.into_response(); }
+            }
+            audit_request(&s, &req, Some(&user.id), "settings.rule.reorder", Some(("mailbox", &input.mailbox_id)), serde_json::json!({ "count": input.ids.len() })).await;
+            Json(serde_json::json!({ "saved": true })).into_response()
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/rules/:id/apply", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
+            let input: RuleApplyInput = match req.json() { Ok(input) => input, Err(_) => return settings_validation_response("mailbox_id", "is required") };
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
+                Ok(scope) => scope, Err(error) => return error.into_response(),
+            };
+            if !scope.contains(&input.mailbox_id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            let row = match s.db.query_one(
+                "SELECT id, mailbox_id, name, enabled, priority, match_mode, conditions_json, actions_json
+                 FROM inbox_rules WHERE id = ? AND mailbox_id = ?",
+                &[gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(input.mailbox_id.as_str())],
+            ).await {
+                Ok(Some(row)) => row, Ok(None) => return GolError::NotFound("rule not found".to_owned()).into_response(),
+                Err(error) => return error.into_response(),
+            };
+            let rule = match decode_inbox_rule(&row) { Ok(rule) => rule, Err(error) => return error.into_response() };
+            let messages = match s.db.query(
+                "SELECT m.id, m.folder_id, m.sender_address, m.recipient_addresses, m.cc_addresses, m.subject, m.body_text, m.is_read, m.is_starred,
+                        EXISTS(SELECT 1 FROM attachments a WHERE a.message_id = m.id) AS has_attachment
+                 FROM messages m WHERE m.mailbox_id = ? ORDER BY m.received_at, m.id",
+                &[gol::db::SqlValue::from(input.mailbox_id.as_str())],
+            ).await {
+                Ok(rows) => rows, Err(error) => return error.into_response(),
+            };
+            let mut applied = 0_u64;
+            for message in messages {
+                let facts = MessageFacts {
+                    from: message.text("sender_address").unwrap_or_default(),
+                    to: message.text("recipient_addresses").unwrap_or_default(),
+                    cc: message.text("cc_addresses").unwrap_or_default(),
+                    subject: message.text("subject").unwrap_or_default(),
+                    body: message.text("body_text").unwrap_or_default(),
+                    has_attachment: message.bool("has_attachment").unwrap_or(false),
+                    size_bytes: 0,
+                };
+                if !evaluate(&rule, &facts) { continue; }
+                let message_id = message.text("id").unwrap_or_default();
+                let current_folder = message.text("folder_id").unwrap_or_default();
+                let effects = match apply_rule_actions(
+                    s.db.as_ref(), &input.mailbox_id, &rule.actions, &current_folder,
+                    message.bool("is_read").unwrap_or(false), message.bool("is_starred").unwrap_or(false),
+                ).await {
+                    Ok(effects) => effects, Err(error) => return error.into_response(),
+                };
+                if let Err(error) = s.db.execute(
+                    "UPDATE messages SET folder_id = ?, is_read = ?, is_starred = ? WHERE id = ? AND mailbox_id = ?",
+                    &[
+                        gol::db::SqlValue::from(effects.folder_id.as_str()), gol::db::SqlValue::from(effects.is_read),
+                        gol::db::SqlValue::from(effects.is_starred), gol::db::SqlValue::from(message_id.as_str()),
+                        gol::db::SqlValue::from(input.mailbox_id.as_str()),
+                    ],
+                ).await { return error.into_response(); }
+                applied = applied.saturating_add(1);
+            }
+            audit_request(&s, &req, Some(&user.id), "settings.rule.apply", Some(("rule", &id)), serde_json::json!({ "messages": applied })).await;
+            Json(serde_json::json!({ "applied": applied })).into_response()
+        }
+    })?;
 
     // GET /settings
     let router = router.get("/settings", move |_req| async move {

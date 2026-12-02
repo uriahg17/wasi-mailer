@@ -586,3 +586,99 @@ async fn aliases_are_unique_and_mailbox_scoped() {
         .await;
     assert_eq!(foreign.status(), StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn inbox_rule_endpoints_reject_foreign_mailboxes() {
+    let (app, db, _) = setup().await;
+    let _alice = login(&app).await;
+    let bob = login_as(&app, "bob@example.test").await;
+    let alice_user = db
+        .query_one(
+            "SELECT id FROM users WHERE email = ?",
+            &[SqlValue::from("alice@example.test")],
+        )
+        .await
+        .expect("query Alice")
+        .expect("Alice exists");
+    let alice_id = alice_user.text("id").expect("read Alice ID");
+    db.execute(
+        "INSERT INTO inbox_rules
+         (id, user_id, mailbox_id, name, enabled, priority, match_mode, conditions_json, actions_json, created_at, updated_at)
+         VALUES ('rule-id-or-test', ?, 'mb_alice', 'Owner rule', 1, 10, 'all',
+                 '[{\"field\":\"subject\",\"op\":\"contains\",\"value\":\"test\"}]',
+                 '[{\"kind\":\"mark_read\",\"value\":\"\"}]', 1, 1)",
+        &[SqlValue::from(alice_id.as_str())],
+    )
+    .await
+    .expect("seed Alice rule");
+    let origin = [
+        ("cookie", bob.as_str()),
+        ("origin", "http://localhost:8787"),
+    ];
+    assert_eq!(
+        app.get("/api/rules?mailbox_id=mb_alice", &[("cookie", &bob)])
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.post_json(
+            "/api/rules",
+            &serde_json::json!({
+                "mailbox_id":"mb_alice","name":"foreign","match_mode":"all",
+                "conditions":[{"field":"subject","op":"contains","value":"x"}],
+                "actions":[{"kind":"mark_read","value":""}]
+            }),
+            &origin,
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    let update = serde_json::json!({
+        "mailbox_id":"mb_alice","name":"Changed","match_mode":"all",
+        "conditions":[{"field":"subject","op":"contains","value":"x"}],
+        "actions":[{"kind":"mark_read","value":""}]
+    });
+    assert_eq!(
+        app.put_json("/api/rules/rule-id-or-test", &update, &origin)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.delete("/api/rules/rule-id-or-test", &origin)
+            .await
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.post_json(
+            "/api/rules/reorder",
+            &serde_json::json!({"mailbox_id":"mb_alice","ids":["rule-id-or-test"]}),
+            &origin,
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        app.post_json(
+            "/api/rules/rule-id-or-test/apply",
+            &serde_json::json!({"mailbox_id":"mb_alice"}),
+            &origin,
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+    let unchanged = db
+        .query_one(
+            "SELECT name FROM inbox_rules WHERE id = 'rule-id-or-test'",
+            &[],
+        )
+        .await
+        .expect("query seeded rule")
+        .expect("Alice rule still exists");
+    assert_eq!(unchanged.text("name").expect("rule name"), "Owner rule");
+}

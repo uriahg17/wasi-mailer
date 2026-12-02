@@ -1523,4 +1523,28 @@ CREATE TABLE IF NOT EXISTS realtime_events (
 ",
         ),
     },
+    Migration {
+        version: "0015",
+        name: "mailbox_inbox_rules",
+        sqlite_sql: r"
+ALTER TABLE inbox_rules ADD COLUMN mailbox_id TEXT REFERENCES mailboxes(id) ON DELETE CASCADE;
+ALTER TABLE inbox_rules ADD COLUMN match_mode TEXT NOT NULL DEFAULT 'all';
+CREATE INDEX IF NOT EXISTS idx_inbox_rules_mailbox ON inbox_rules(mailbox_id, enabled, priority);
+",
+        postgres_sql: Some(
+            r"
+ALTER TABLE inbox_rules ADD COLUMN IF NOT EXISTS mailbox_id TEXT REFERENCES mailboxes(id) ON DELETE CASCADE;
+ALTER TABLE inbox_rules ADD COLUMN IF NOT EXISTS match_mode TEXT NOT NULL DEFAULT 'all';
+CREATE INDEX IF NOT EXISTS idx_inbox_rules_mailbox ON inbox_rules(mailbox_id, enabled, priority);
+",
+        ),
+        mysql_sql: Some(
+            r"
+ALTER TABLE inbox_rules ADD COLUMN mailbox_id VARCHAR(64) NULL;
+ALTER TABLE inbox_rules ADD COLUMN match_mode VARCHAR(16) NOT NULL DEFAULT 'all';
+ALTER TABLE inbox_rules ADD CONSTRAINT fk_inbox_rules_mailbox FOREIGN KEY (mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE;
+CREATE INDEX idx_inbox_rules_mailbox ON inbox_rules(mailbox_id, enabled, priority);
+",
+        ),
+    },
 ];

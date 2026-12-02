@@ -356,7 +356,7 @@ pub async fn process_inbound_job_with_transport(
     }
 
     // Resolve target folder (fallback to inbox if rule referenced an unknown folder)
-    let folder_id = match db
+    let mut folder_id = match db
         .query_one(
             "SELECT id FROM folders WHERE mailbox_id = ? AND slug = ?",
             &[
@@ -388,6 +388,38 @@ pub async fn process_inbound_job_with_transport(
         .map(|c| c.into_owned())
         .unwrap_or_default();
     let body_html = parsed.body_html(0).map(|c| c.into_owned());
+    let rule_effects = crate::rules::apply_rules(
+        db,
+        &mailbox_id,
+        &crate::rules::MessageFacts {
+            from: sender_address.clone(),
+            to: job.envelope_to.clone(),
+            cc: raw_header_value(raw_bytes, "Cc").unwrap_or_default(),
+            subject: subject.clone(),
+            body: body_text.clone(),
+            has_attachment: parsed.attachments().next().is_some(),
+            size_bytes: raw_bytes.len() as u64,
+        },
+        &folder_id,
+        decision.is_read,
+        decision.is_starred,
+    )
+    .await?;
+    folder_id = rule_effects.folder_id;
+    decision.is_read = rule_effects.is_read;
+    decision.is_starred = rule_effects.is_starred;
+    if let Some(folder) = db
+        .query_one(
+            "SELECT slug FROM folders WHERE id = ? AND mailbox_id = ?",
+            &[
+                SqlValue::from(folder_id.as_str()),
+                SqlValue::from(mailbox_id.as_str()),
+            ],
+        )
+        .await?
+    {
+        decision.folder_slug = folder.text("slug")?;
+    }
     let snippet_src = if !body_text.trim().is_empty() {
         body_text.as_str()
     } else {

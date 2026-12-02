@@ -99,7 +99,9 @@ const ADDITIONAL_BACKUP_TABLES: &[(&str, &[&str])] = &[
         &[
             "id",
             "user_id",
+            "mailbox_id",
             "name",
+            "match_mode",
             "enabled",
             "priority",
             "conditions_json",

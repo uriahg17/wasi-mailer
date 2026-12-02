@@ -66,6 +66,63 @@ async fn setup() -> (Arc<SqliteDatabase>, Arc<MemoryObjectStore>, MemoryQueue) {
     clippy::expect_used,
     reason = "fixture failures need contextual test diagnostics"
 )]
+async fn inbound_rules_archive_and_star_matching_messages() {
+    let (db, store, _) = setup().await;
+    let user = db
+        .query_one(
+            "SELECT id FROM users WHERE email = ?",
+            &[SqlValue::from("alice@example.test")],
+        )
+        .await
+        .expect("query Alice")
+        .expect("Alice exists");
+    let user_id = user.text("id").expect("read Alice ID");
+    db.execute(
+        "INSERT INTO inbox_rules
+         (id, user_id, mailbox_id, name, enabled, priority, match_mode, conditions_json, actions_json, created_at, updated_at)
+         VALUES ('rule-inbound-test', ?, 'mb_alice', 'Urgent archive', 1, 10, 'all',
+                 '[{\"field\":\"subject\",\"op\":\"contains\",\"value\":\"urgent\"}]',
+                 '[{\"kind\":\"skip_inbox\",\"value\":\"\"},{\"kind\":\"star\",\"value\":\"\"}]', 1, 1)",
+        &[SqlValue::from(user_id.as_str())],
+    )
+    .await
+    .expect("create inbox rule");
+    let raw = b"From: sender@outside.test\r\nTo: alice@example.test\r\nSubject: Urgent update\r\nMessage-ID: <rule-test@outside.test>\r\n\r\nPlease review.";
+    store
+        .put(
+            "inbound/rule-test.eml",
+            Bytes::from_static(raw),
+            Some("message/rfc822"),
+        )
+        .await
+        .expect("store raw message");
+    let job = InboundJob {
+        idempotency_key: "rule-test".to_owned(),
+        envelope_from: "sender@outside.test".to_owned(),
+        envelope_to: "alice@example.test".to_owned(),
+        raw_storage_key: "inbound/rule-test.eml".to_owned(),
+        received_at: 1_764_675_000,
+    };
+    process_inbound_job_with_transport(db.as_ref(), store.as_ref(), &job, None)
+        .await
+        .expect("process inbound message");
+    let message = db
+        .query_one(
+            "SELECT f.slug, m.is_starred FROM messages m JOIN folders f ON f.id = m.folder_id WHERE m.rfc_message_id = ?",
+            &[SqlValue::from("<rule-test@outside.test>")],
+        )
+        .await
+        .expect("query processed message")
+        .expect("message was stored");
+    assert_eq!(message.text("slug").expect("folder slug"), "archive");
+    assert!(message.bool("is_starred").expect("star flag"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "fixture failures need contextual test diagnostics"
+)]
 async fn auto_reply_sends_once_per_window_and_skips_automated_mail() {
     let (db, store, _) = setup().await;
     let transport = MemoryMailTransport::new();
