@@ -210,8 +210,12 @@ async fn update_domain_provider_settings(
 ) -> Result<serde_json::Value> {
     let sending_provider = input.sending_provider.trim().to_ascii_lowercase();
     let receiving_provider = input.receiving_provider.trim().to_ascii_lowercase();
-    let valid_provider =
-        |provider: &str| matches!(provider, "none" | "memory" | "resend" | "ses" | "smtp");
+    let valid_provider = |provider: &str| {
+        matches!(
+            provider,
+            "none" | "memory" | "resend" | "ses" | "smtp" | "cloudflare"
+        )
+    };
     if !valid_provider(&sending_provider) || !valid_provider(&receiving_provider) {
         return Err(GolError::BadRequest(
             "provider must be one of none, memory, resend, ses, or smtp".to_owned(),
@@ -231,11 +235,17 @@ async fn update_domain_provider_settings(
     let mut selected = Vec::new();
     for provider in [&sending_provider, &receiving_provider] {
         let provider = provider.as_str();
-        if matches!(provider, "resend" | "ses" | "smtp") && !selected.contains(&provider) {
+        if matches!(provider, "resend" | "ses" | "smtp" | "cloudflare")
+            && !selected.contains(&provider)
+        {
             selected.push(provider);
         }
     }
     for provider in &selected {
+        #[cfg(target_arch = "wasm32")]
+        if *provider == "cloudflare" {
+            continue;
+        }
         let all_credentials = input
             .credentials
             .as_ref()
@@ -314,6 +324,26 @@ async fn update_domain_provider_settings(
                     ));
                 }
             }
+            "cloudflare" => {
+                let account_id = credentials
+                    .get("account_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|account_id| !account_id.trim().is_empty());
+                let api_token = credentials
+                    .get("api_token")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|api_token| !api_token.trim().is_empty());
+                let (Some(_account_id), Some(api_token)) = (account_id, api_token) else {
+                    return Err(GolError::BadRequest(
+                        "Cloudflare account ID and API token are required".to_owned(),
+                    ));
+                };
+                crate::cloudflare_send::CloudflareMailTransport::validate_token(
+                    state.provider_http.as_ref(),
+                    api_token,
+                )
+                .await?;
+            }
             _ => {}
         }
         let clear = serde_json::to_string(credentials).map_err(|error| {
@@ -358,7 +388,7 @@ async fn update_domain_provider_settings(
                 .await?;
         }
     }
-    for provider in ["resend", "ses", "smtp"] {
+    for provider in ["resend", "ses", "smtp", "cloudflare"] {
         if !selected.contains(&provider) {
             state
                 .db

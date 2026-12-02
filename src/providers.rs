@@ -228,6 +228,64 @@ impl DomainTransportResolver {
                 ));
             }
         }
+        if provider == "cloudflare" {
+            let registered = self
+                .providers
+                .read()
+                .map_err(|_| GolError::Internal("provider registry lock poisoned".to_owned()))?
+                .get(&provider)
+                .cloned();
+            if let Some(transport) = registered {
+                return Ok(transport);
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                return Err(GolError::BadRequest(
+                    "Cloudflare EMAIL binding is not configured".to_owned(),
+                ));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let http = self.http.as_ref().ok_or_else(|| {
+                    GolError::Internal(
+                        "Cloudflare provider HTTP client is not configured".to_owned(),
+                    )
+                })?;
+                let state = db
+                    .query_one(
+                        "SELECT state_box FROM domain_provider_state WHERE domain_id = ? AND provider = 'cloudflare'",
+                        &[SqlValue::from(row.text("id")?.as_str())],
+                    )
+                    .await?
+                    .ok_or_else(|| {
+                        GolError::BadRequest("Cloudflare settings are not configured".to_owned())
+                    })?;
+                let clear =
+                    crate::secret_box::decrypt(&self.secret_key, &state.text("state_box")?)?;
+                let value: serde_json::Value = serde_json::from_str(&clear).map_err(|_| {
+                    GolError::BadRequest("invalid Cloudflare provider state".to_owned())
+                })?;
+                let account_id = value
+                    .get("account_id")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        GolError::BadRequest("Cloudflare account ID is missing".to_owned())
+                    })?;
+                let api_token = value
+                    .get("api_token")
+                    .and_then(serde_json::Value::as_str)
+                    .ok_or_else(|| {
+                        GolError::BadRequest("Cloudflare API token is missing".to_owned())
+                    })?;
+                return Ok(Arc::new(
+                    crate::cloudflare_send::CloudflareMailTransport::new(
+                        Arc::clone(http),
+                        account_id,
+                        api_token,
+                    )?,
+                ));
+            }
+        }
         self.providers
             .read()
             .map_err(|_| GolError::Internal("provider registry lock poisoned".to_owned()))?

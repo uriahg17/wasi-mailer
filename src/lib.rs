@@ -6,6 +6,7 @@ pub mod audit;
 pub mod aws;
 pub mod aws_sigv4;
 pub mod backup;
+pub mod cloudflare_send;
 pub mod drive;
 pub mod general;
 #[cfg(all(not(target_arch = "wasm32"), feature = "serve"))]

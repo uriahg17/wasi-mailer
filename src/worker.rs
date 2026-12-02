@@ -124,6 +124,11 @@ pub async fn fetch(
         Arc::clone(&provider_http),
         secret_key,
     ));
+    if let Ok(binding) = env.send_email("EMAIL") {
+        transport_resolver
+            .register("cloudflare", Arc::new(WorkersMailTransport(binding)))
+            .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    }
     let state = Arc::new(AppState {
         db,
         store,
@@ -202,6 +207,11 @@ pub async fn queue(
         provider_http,
         secret_key,
     );
+    if let Ok(binding) = env.send_email("EMAIL") {
+        transport_resolver
+            .register("cloudflare", Arc::new(WorkersMailTransport(binding)))
+            .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    }
 
     for msg in batch.messages()? {
         let payload_str = msg
