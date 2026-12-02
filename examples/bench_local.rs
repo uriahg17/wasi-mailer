@@ -57,6 +57,7 @@ async fn main() {
     let state = Arc::new(AppState {
         db: Arc::clone(&db) as Arc<dyn Database>,
         store: Arc::clone(&store) as Arc<dyn ObjectStore>,
+        queue: Arc::new(gol::queue::MemoryQueue::new()),
         mail_transport: Arc::clone(&transport) as Arc<dyn MailTransport>,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),

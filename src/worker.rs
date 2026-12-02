@@ -6,13 +6,14 @@ use bytes::Bytes;
 use gol::db::d1::D1Adapter;
 use gol::error::{GolError, Result};
 use gol::mail::{MailTransport, OutboundEmail, SendReceipt};
-use gol::queue::{QueueOutcome, WorkersQueueProducer};
+use gol::queue::{QueueOutcome, QueueProducer, WorkersQueueProducer};
 use gol::rate_limit::MemoryRateLimiter;
 use gol::realtime::MemoryEventBus;
 use gol::runtime::workers::handle_worker_request;
 use gol::storage::r2::R2Store;
 use worker::MessageExt;
 
+use crate::import::process_import_job_chunk;
 use crate::inbound::{InboundJob, ingest_raw_email, process_inbound_job_with_transport};
 use crate::routes::{AppState, Clock, build_router};
 
@@ -68,9 +69,11 @@ pub async fn fetch(
         .map(|value| value.to_string())
         .or_else(|| env.var("APP_SECRET").ok().map(|value| value.to_string()));
     let mail_transport = Arc::new(WorkersMailTransport(env.send_email("OUTBOUND_EMAIL")?));
+    let queue = Arc::new(WorkersQueueProducer::new(env.queue("INBOUND_QUEUE")?));
     let state = Arc::new(AppState {
         db: Arc::new(D1Adapter::new(d1)),
         store: Arc::new(R2Store::new(bucket)),
+        queue,
         mail_transport,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
@@ -121,6 +124,7 @@ pub async fn queue(
     let db = D1Adapter::new(env.d1("DB")?);
     let store = R2Store::new(env.bucket("BUCKET")?);
     let mail_transport = WorkersMailTransport(env.send_email("OUTBOUND_EMAIL")?);
+    let import_queue = WorkersQueueProducer::new(env.queue("INBOUND_QUEUE")?);
 
     for msg in batch.messages()? {
         let payload_str = msg
@@ -128,6 +132,32 @@ pub async fn queue(
             .get("payload")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(payload_str)
+            && value.get("kind").and_then(serde_json::Value::as_str) == Some("import")
+        {
+            let Some(job_id) = value.get("job_id").and_then(serde_json::Value::as_str) else {
+                msg.ack();
+                continue;
+            };
+            match process_import_job_chunk(&db, &store, job_id, 200).await {
+                Ok(report) if report.status == "processing" => {
+                    let payload = serde_json::json!({ "kind": "import", "job_id": job_id });
+                    match serde_json::to_vec(&payload) {
+                        Ok(payload) => match import_queue
+                            .enqueue("inbound", Bytes::from(payload), None)
+                            .await
+                        {
+                            Ok(_) => msg.ack(),
+                            Err(_) => msg.retry(),
+                        },
+                        Err(_) => msg.retry(),
+                    }
+                }
+                Ok(_) => msg.ack(),
+                Err(_) => msg.retry(),
+            }
+            continue;
+        }
         let Ok(job) = serde_json::from_str::<InboundJob>(payload_str) else {
             msg.ack();
             continue;

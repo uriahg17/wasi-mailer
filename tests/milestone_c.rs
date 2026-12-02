@@ -11,6 +11,7 @@ use gol::mail::MemoryMailTransport;
 use gol::queue::{MemoryQueue, QueueProducer};
 use gol::storage::{MemoryObjectStore, ObjectStore};
 use mail_gol::access::{MailboxPermission, resolve_mailbox_scope};
+use mail_gol::import::process_import_job_chunk;
 use mail_gol::inbound::{
     INBOUND_QUEUE_NAME, InboundConsumer, InboundJob, ingest_raw_email,
     process_inbound_job_with_transport,
@@ -116,6 +117,83 @@ async fn inbound_rules_archive_and_star_matching_messages() {
         .expect("message was stored");
     assert_eq!(message.text("slug").expect("folder slug"), "archive");
     assert!(message.bool("is_starred").expect("star flag"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "fixture failures need contextual test diagnostics"
+)]
+async fn import_chunks_resume_after_cancel_and_skip_duplicate_message_ids() {
+    let (db, store, _) = setup().await;
+    let raw_mbox = concat!(
+        "From sender@outside.test Thu Jan  1 00:00:00 2025\r\n",
+        "From: sender@outside.test\r\nTo: alice@example.test\r\n",
+        "Subject: First imported message\r\nMessage-ID: <same-import-id@outside.test>\r\n\r\n",
+        "First body.\r\n",
+        "From sender@outside.test Thu Jan  1 00:00:01 2025\r\n",
+        "From: sender@outside.test\r\nTo: alice@example.test\r\n",
+        "Subject: Duplicate imported message\r\nMessage-ID: <same-import-id@outside.test>\r\n\r\n",
+        "Duplicate body.\r\n",
+    );
+    store
+        .put(
+            "import-jobs/import-test/source",
+            Bytes::from(raw_mbox.as_bytes().to_vec()),
+            Some("application/mbox"),
+        )
+        .await
+        .expect("save import source");
+    db.execute(
+        "INSERT INTO import_jobs
+         (id, user_id, mailbox_id, source, status, filename, progress, error, cursor, total, imported, skipped, created_at, updated_at)
+         VALUES ('import-test', 'usr_alice', 'mb_alice', 'mbox', 'queued', 'mail.mbox', 0, NULL, 0, 2, 0, 0, 1, 1)",
+        &[],
+    )
+    .await
+    .expect("create import job");
+
+    let first = process_import_job_chunk(db.as_ref(), store.as_ref(), "import-test", 1)
+        .await
+        .expect("process first chunk");
+    assert_eq!(first.status, "processing");
+    assert_eq!(first.progress, 50);
+    assert_eq!(first.imported, 1);
+    assert_eq!(first.skipped, 0);
+    db.execute(
+        "UPDATE import_jobs SET status = 'cancelled' WHERE id = 'import-test'",
+        &[],
+    )
+    .await
+    .expect("cancel import job");
+    let cancelled = process_import_job_chunk(db.as_ref(), store.as_ref(), "import-test", 1)
+        .await
+        .expect("read cancelled job");
+    assert_eq!(cancelled.status, "cancelled");
+    db.execute(
+        "UPDATE import_jobs SET status = 'queued' WHERE id = 'import-test'",
+        &[],
+    )
+    .await
+    .expect("resume import job");
+    let resumed = process_import_job_chunk(db.as_ref(), store.as_ref(), "import-test", 1)
+        .await
+        .expect("process resumed chunk");
+    assert_eq!(resumed.status, "completed");
+    assert_eq!(resumed.progress, 100);
+    assert_eq!(resumed.imported, 1);
+    assert_eq!(resumed.skipped, 1);
+    let count = db
+        .query_one(
+            "SELECT COUNT(*) AS count FROM messages WHERE mailbox_id = 'mb_alice' AND rfc_message_id = '<same-import-id@outside.test>'",
+            &[],
+        )
+        .await
+        .expect("query imported duplicate")
+        .expect("count row")
+        .i64("count")
+        .expect("count");
+    assert_eq!(count, 1);
 }
 
 #[tokio::test]

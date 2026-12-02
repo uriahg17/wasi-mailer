@@ -40,6 +40,7 @@ async fn setup_app() -> (TestApp, Arc<MemoryMailTransport>, Arc<MemoryObjectStor
     let state = Arc::new(AppState {
         db,
         store: Arc::clone(&store) as Arc<dyn ObjectStore>,
+        queue: Arc::new(gol::queue::MemoryQueue::new()),
         mail_transport: Arc::clone(&transport) as Arc<dyn MailTransport>,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),

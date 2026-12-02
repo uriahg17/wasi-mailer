@@ -5,6 +5,7 @@ pub mod admin;
 pub mod audit;
 pub mod backup;
 pub mod drive;
+pub mod import;
 pub mod inbound;
 pub mod jmap;
 pub mod mfa;

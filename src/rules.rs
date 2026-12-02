@@ -5,19 +5,14 @@ use gol::error::{GolError, Result};
 use serde::{Deserialize, Serialize};
 
 /// Condition matching mode for a rule.
-#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleMatchMode {
     /// Every condition must match.
+    #[default]
     All,
     /// At least one condition must match.
     Any,
-}
-
-impl Default for RuleMatchMode {
-    fn default() -> Self {
-        Self::All
-    }
 }
 
 /// Message field inspected by a rule condition.

@@ -1201,6 +1201,7 @@
     container.innerHTML = rows.length ? rows.join("") : '<p class="settings-empty">Nothing here yet.</p>';
   }
 
+  let importJobsTimer = null;
   let desktopNotificationTimer = null;
   let desktopNotificationCursor = Math.floor(Date.now() / 1000);
   const seenDesktopEvents = new Set();
@@ -1241,7 +1242,11 @@
 
   async function initSettings() {
     const section = location.pathname.split("/").filter(Boolean)[1];
-    if (!section || !["account", "inbox", "security", "api-keys", "app-passwords", "rules", "mailboxes"].includes(section)) return;
+    if (!section || !["account", "inbox", "security", "api-keys", "app-passwords", "rules", "mailboxes", "import", "export"].includes(section)) return;
+    if (section !== "import" && importJobsTimer !== null) {
+      clearInterval(importJobsTimer);
+      importJobsTimer = null;
+    }
     if (section === "account") {
       const profile = await settingsJson("/api/settings/profile").catch(() => null);
       const preferences = await settingsJson("/api/settings/preferences").catch(() => null);
@@ -1294,6 +1299,9 @@
         });
       });
       await loadMailboxSettings();
+    } else if (section === "import") {
+      await loadImportJobs();
+      if (importJobsTimer === null) importJobsTimer = window.setInterval(loadImportJobs, 3000);
     }
   }
 
@@ -1343,6 +1351,15 @@
         `<div class="settings-list-row"><span>${esc(member.display_name)}<small>${esc(member.email)} · ${esc(member.permission.replaceAll("_", " "))}</small></span>${member.id === document.body.dataset.userId ? "" : `<button class="pill-btn danger" type="button" data-mailbox-member-remove="${esc(member.id)}">Remove</button>`}</div>`
       ));
     }
+  }
+
+  async function loadImportJobs() {
+    const container = document.getElementById("settings-import-jobs");
+    if (!container) return;
+    const data = await settingsJson("/api/import/jobs").catch(() => null);
+    renderSettingsRows(container, (data?.jobs || []).map((job) =>
+      `<div class="settings-list-row"><span><strong>${esc(job.filename || job.source)}</strong><small>${esc(job.status)} · ${esc(job.imported)} imported · ${esc(job.skipped)} skipped · ${esc(job.failed)} failed</small><progress value="${Math.min(100, Number(job.progress) || 0)}" max="100" aria-label="Import progress"></progress></span><span>${job.status === "processing" || job.status === "queued" ? `<button class="pill-btn danger" type="button" data-import-cancel="${esc(job.id)}">Cancel</button>` : job.status === "cancelled" || job.status === "failed" || job.status === "paused" ? `<button class="pill-btn" type="button" data-import-resume="${esc(job.id)}">Resume</button>` : ""}</span></div>`
+    ));
   }
 
   async function loadAutoReplySettings() {
@@ -1404,7 +1421,7 @@
     if (label && data) label.textContent = data.enabled ? "Enabled" : "Not enabled";
   }
 
-  document.addEventListener("submit", (event) => {
+  document.addEventListener("submit", async (event) => {
     const form = event.target;
     if (!(form instanceof HTMLFormElement)) return;
     const setStatus = (id, text) => { const node = document.getElementById(id); if (node) node.textContent = text; };
@@ -1519,6 +1536,38 @@
       settingsJson(`/api/settings/mailboxes/${encodeURIComponent(mailboxId)}/sharing`, {
         method: "POST", body: JSON.stringify(Object.fromEntries(new FormData(form))),
       }).then(() => { form.reset(); loadMailboxSettings(); }).catch((error) => toast(error.message));
+    } else if (form.id === "settings-import-form") {
+      event.preventDefault();
+      const data = new FormData(form);
+      const files = Array.from(form.elements.namedItem("file").files || []);
+      if (!files.length) return;
+      const source = data.get("source");
+      const selected = source === "eml" ? files : files.slice(0, 1);
+      try {
+        for (const file of selected) {
+          const headers = {
+            "X-Mailbox-Id": data.get("mailbox_id"),
+            "X-Import-Source": source,
+            "X-Import-Filename": file.name,
+            "Content-Type": file.type || "application/octet-stream",
+          };
+          const response = await fetch("/api/import/messages", { method: "POST", headers, body: file });
+          if (!response.ok) {
+            const body = await response.json();
+            throw new Error(body.message || body.error);
+          }
+        }
+        form.reset(); setStatus("settings-import-status", "Import job(s) queued."); loadImportJobs();
+      } catch (error) {
+        setStatus("settings-import-status", error.message);
+      }
+    } else if (form.id === "settings-imap-form") {
+      event.preventDefault();
+      const input = Object.fromEntries(new FormData(form));
+      input.tls = form.elements.namedItem("tls").checked;
+      settingsJson("/api/import/imap", { method: "POST", body: JSON.stringify(input) })
+        .then(() => setStatus("settings-imap-status", "IMAP import started."))
+        .catch((error) => setStatus("settings-imap-status", error.message));
     } else if (form.id === "totp-confirm-form") {
       event.preventDefault();
       settingsJson("/api/mfa/totp/verify", { method: "POST", body: JSON.stringify({ code: new FormData(form).get("code") }) })
@@ -1622,6 +1671,20 @@
       settingsJson(`/api/settings/mailboxes/${encodeURIComponent(mailboxId)}/sharing/${encodeURIComponent(target.dataset.mailboxMemberRemove)}`, { method: "DELETE" })
         .then(loadMailboxSettings).catch((error) => toast(error.message));
     }
+    if (target.dataset.importCancel) settingsJson(`/api/import/jobs/${encodeURIComponent(target.dataset.importCancel)}/cancel`, { method: "POST" })
+      .then(loadImportJobs).catch((error) => toast(error.message));
+    if (target.dataset.importResume) settingsJson(`/api/import/jobs/${encodeURIComponent(target.dataset.importResume)}/resume`, { method: "POST" })
+      .then(loadImportJobs).catch((error) => toast(error.message));
+    if (target.id === "settings-imap-folders") {
+      const form = document.getElementById("settings-imap-form");
+      const input = Object.fromEntries(new FormData(form));
+      input.tls = form.elements.namedItem("tls").checked;
+      settingsJson("/api/import/imap/folders", { method: "POST", body: JSON.stringify(input) })
+        .then((data) => {
+          const select = form.elements.namedItem("folder");
+          select.innerHTML = (data.folders || []).map((folder) => `<option value="${esc(folder)}">${esc(folder)}</option>`).join("");
+        }).catch((error) => setStatus("settings-imap-status", error.message));
+    }
     if (target.id === "settings-totp-enroll") settingsJson("/api/mfa/totp/enroll", { method: "POST", body: "{}" }).then((data) => {
       document.getElementById("totp-qr").innerHTML = data.qr_svg;
       document.getElementById("totp-secret").textContent = data.secret_b32;
@@ -1676,6 +1739,12 @@
     if (target.id === "api-key-copy") navigator.clipboard?.writeText(document.getElementById("api-key-once")?.textContent || "").then(() => toast("Copied"));
     if (target.id === "app-password-copy") navigator.clipboard?.writeText(document.getElementById("app-password-once")?.textContent || "").then(() => toast("Copied"));
     if (target.id === "recovery-copy") navigator.clipboard?.writeText(document.getElementById("recovery-codes")?.textContent || "").then(() => toast("Copied"));
+  });
+
+  const exportMailbox = document.getElementById("settings-export-mailbox");
+  const exportLink = document.getElementById("settings-export-mbox");
+  if (exportMailbox && exportLink) exportMailbox.addEventListener("change", () => {
+    exportLink.href = `/api/export/messages?format=mbox&mailbox_id=${encodeURIComponent(exportMailbox.value)}`;
   });
 
   let draggedRuleId = null;

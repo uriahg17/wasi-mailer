@@ -42,6 +42,7 @@ async fn setup_app() -> TestApp {
     let state = Arc::new(AppState {
         db,
         store,
+        queue: Arc::new(gol::queue::MemoryQueue::new()),
         mail_transport: Arc::new(MemoryMailTransport::new()),
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
@@ -67,7 +68,7 @@ async fn login(app: &TestApp, email: &str) -> String {
 
 #[test]
 fn all_migrations_ship_sqlite_postgres_and_mysql_dialects() {
-    assert_eq!(MIGRATIONS.len(), 14);
+    assert_eq!(MIGRATIONS.len(), 18);
     for m in MIGRATIONS {
         assert!(
             !m.sqlite_sql.trim().is_empty(),

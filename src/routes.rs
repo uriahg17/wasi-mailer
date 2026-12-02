@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
 use gol::auth::{
     DEFAULT_SESSION_COOKIE, DEFAULT_SESSION_TTL_SECS, DbSessionStore, SessionStore,
     build_session_cookie, clear_session_cookie, extract_session_token, password,
@@ -13,6 +14,7 @@ use gol::db::Database;
 use gol::error::{GolError, Result, ValidationErrors};
 use gol::mail::MailTransport;
 use gol::middleware::{OriginCsrfMiddleware, RequestIdMiddleware, SecurityHeadersMiddleware};
+use gol::queue::QueueProducer;
 use gol::rate_limit::{RateLimiter, enforce_rate_limit};
 use gol::realtime::{EventPublisher, RealtimeEvent};
 use gol::response::{Binary, Html, IntoResponse, Json, Redirect, Response, append_header};
@@ -30,6 +32,8 @@ use crate::admin::{
 use crate::audit;
 use crate::backup::{BackupDocument, export_backup, import_mbox, restore_backup};
 use crate::drive::{delete_drive_file, download_drive_file, list_drive_files, upload_drive_file};
+#[cfg(all(not(target_arch = "wasm32"), feature = "serve"))]
+use crate::import::process_import_job_chunk;
 use crate::jmap::{JmapRequest, build_jmap_session, execute_jmap};
 use crate::mfa::{
     RegisterPasskeyInput, enroll_totp, issue_passkey_challenge, list_passkeys,
@@ -100,6 +104,8 @@ pub struct AppState {
     pub db: Arc<dyn Database>,
     /// Object storage backend (R2, local FS, or memory).
     pub store: Arc<dyn ObjectStore>,
+    /// Queue used for durable background work.
+    pub queue: Arc<dyn QueueProducer>,
     /// Outbound mail transport (memory, Resend, or Workers `send_email`).
     pub mail_transport: Arc<dyn MailTransport>,
     /// Rate limiter for auth and outbound send endpoints.
@@ -203,6 +209,23 @@ struct MailboxSharingInput {
 }
 
 #[derive(Debug, Deserialize)]
+struct ImapImportInput {
+    mailbox_id: String,
+    host: String,
+    port: u16,
+    #[serde(default)]
+    tls: bool,
+    username: String,
+    password: String,
+    #[serde(default = "default_imap_folder")]
+    folder: String,
+}
+
+fn default_imap_folder() -> String {
+    "INBOX".to_owned()
+}
+
+#[derive(Debug, Deserialize)]
 struct BulkMessagesPayload {
     ids: Vec<String>,
     action: String,
@@ -301,6 +324,60 @@ fn validate_rule_input(input: &RuleInput) -> std::result::Result<(), Response> {
             "actions",
             "action values may not exceed 500 characters",
         ));
+    }
+    Ok(())
+}
+
+async fn dispatch_import_job(state: Arc<AppState>, job_id: String) -> Result<()> {
+    #[cfg(all(target_arch = "wasm32", feature = "workers"))]
+    {
+        let payload = serde_json::json!({ "kind": "import", "job_id": job_id });
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|error| GolError::Internal(format!("serialize import job failed: {error}")))?;
+        state
+            .queue
+            .enqueue("inbound", Bytes::from(bytes), None)
+            .await?;
+    }
+    #[cfg(all(not(target_arch = "wasm32"), feature = "serve"))]
+    {
+        let db = Arc::clone(&state.db);
+        let store = Arc::clone(&state.store);
+        let clock = Arc::clone(&state.clock);
+        tokio::spawn(async move {
+            loop {
+                match process_import_job_chunk(db.as_ref(), store.as_ref(), &job_id, 200).await {
+                    Ok(report) if report.status == "processing" => continue,
+                    Ok(_) => break,
+                    Err(error) => {
+                        let _ = db
+                            .execute(
+                                "UPDATE import_jobs SET status = 'failed', error = ?, updated_at = ? WHERE id = ? AND status != 'cancelled'",
+                                &[
+                                    gol::db::SqlValue::from(error.to_string()),
+                                    gol::db::SqlValue::from(clock.now_unix()),
+                                    gol::db::SqlValue::from(job_id.as_str()),
+                                ],
+                            )
+                            .await;
+                        break;
+                    }
+                }
+            }
+        });
+    }
+    #[cfg(not(any(
+        all(target_arch = "wasm32", feature = "workers"),
+        all(not(target_arch = "wasm32"), feature = "serve")
+    )))]
+    {
+        let payload = serde_json::json!({ "kind": "import", "job_id": job_id });
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|error| GolError::Internal(format!("serialize import job failed: {error}")))?;
+        state
+            .queue
+            .enqueue("inbound", Bytes::from(bytes), None)
+            .await?;
     }
     Ok(())
 }
@@ -3024,6 +3101,83 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
+    // GET /api/export/messages?mailbox_id=...&format=mbox
+    let s = Arc::clone(&state);
+    let router = router.get("/api/export/messages", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Debug, Default, Deserialize)]
+            struct ExportQuery {
+                mailbox_id: Option<String>,
+                format: Option<String>,
+            }
+            let user = match authenticate(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            let query: ExportQuery = req.query().unwrap_or_default();
+            if query.format.as_deref().unwrap_or("mbox") != "mbox" {
+                return GolError::BadRequest("only mbox export is supported".to_owned()).into_response();
+            }
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly).await {
+                Ok(scope) => scope, Err(error) => return error.into_response(),
+            };
+            let Some(mailbox_id) = query.mailbox_id else {
+                return settings_validation_response("mailbox_id", "is required");
+            };
+            if !scope.contains(&mailbox_id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            let rows = match s.db.query(
+                "SELECT id, raw_storage_key, sender_name, sender_address, recipient_addresses, subject, body_text, received_at
+                 FROM messages WHERE mailbox_id = ? ORDER BY received_at, id",
+                &[gol::db::SqlValue::from(mailbox_id.as_str())],
+            ).await {
+                Ok(rows) => rows, Err(error) => return error.into_response(),
+            };
+            let mut output = Vec::new();
+            for row in rows {
+                let raw_key = match row.opt_text("raw_storage_key") {
+                    Ok(key) => key,
+                    Err(error) => return error.into_response(),
+                };
+                let stored_raw = if let Some(key) = raw_key {
+                    match s.store.get(&key).await {
+                        Ok(Some(object)) => Some(object.bytes.to_vec()),
+                        Ok(None) => None,
+                        Err(error) => return error.into_response(),
+                    }
+                } else {
+                    None
+                };
+                let raw = if let Some(raw) = stored_raw {
+                    raw
+                } else {
+                    let safe = |name: &str| name.replace(['\r', '\n'], " ");
+                    let sender_name = safe(&row.text("sender_name").unwrap_or_default());
+                    let sender_address = safe(&row.text("sender_address").unwrap_or_default());
+                    let from = if sender_name.is_empty() {
+                        sender_address
+                    } else {
+                        format!("{sender_name} <{sender_address}>")
+                    };
+                    format!(
+                        "From: {}\r\nTo: {}\r\nSubject: {}\r\nDate: {}\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{}\r\n",
+                        from,
+                        safe(&row.text("recipient_addresses").unwrap_or_default()),
+                        safe(&row.text("subject").unwrap_or_default()),
+                        row.i64("received_at").unwrap_or_default(),
+                        row.text("body_text").unwrap_or_default(),
+                    ).into_bytes()
+                };
+                output.extend_from_slice(b"From mail-gol-export\r\n");
+                output.extend_from_slice(&raw);
+                if !output.ends_with(b"\r\n") { output.extend_from_slice(b"\r\n"); }
+                output.extend_from_slice(b"\r\n");
+            }
+            Binary {
+                content_type: "application/mbox".to_owned(),
+                body: Bytes::from(output),
+                content_disposition: Some(format!("attachment; filename=\"mailbox-{mailbox_id}.mbox\"")),
+            }.into_response()
+        }
+    })?;
+
     // GET /api/messages/:id/original
     let s = Arc::clone(&state);
     let router = router.get("/api/messages/:id/original", move |req| {
@@ -5612,6 +5766,169 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(imported) => Json(serde_json::json!({ "imported": imported })).into_response(),
                 Err(e) => e.into_response(),
             }
+        }
+    })?;
+
+    // Chunked import jobs. Sources are retained in object storage and never in the database.
+    let s = Arc::clone(&state);
+    let router = router.get("/api/import/jobs", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            match s.db.query(
+                "SELECT id, mailbox_id, source, status, filename, progress, error, cursor, total, imported, skipped, failed, created_at, updated_at
+                 FROM import_jobs WHERE user_id = ? ORDER BY created_at DESC",
+                &[gol::db::SqlValue::from(user.id.as_str())],
+            ).await {
+                Ok(rows) => Json(serde_json::json!({ "jobs": rows.into_iter().map(|row| serde_json::json!({
+                    "id": row.text("id").unwrap_or_default(), "mailbox_id": row.text("mailbox_id").unwrap_or_default(),
+                    "source": row.text("source").unwrap_or_default(), "status": row.text("status").unwrap_or_default(),
+                    "filename": row.opt_text("filename").ok().flatten(), "progress": row.i64("progress").unwrap_or(0),
+                    "error": row.opt_text("error").ok().flatten(), "cursor": row.i64("cursor").unwrap_or(0),
+                    "total": row.i64("total").unwrap_or(0), "imported": row.i64("imported").unwrap_or(0),
+                    "skipped": row.i64("skipped").unwrap_or(0), "failed": row.i64("failed").unwrap_or(0),
+                })).collect::<Vec<_>>() })).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/import/messages", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            let mailbox_id = req.header_str(&header::HeaderName::from_static("x-mailbox-id")).unwrap_or_default().to_owned();
+            let source = req.header_str(&header::HeaderName::from_static("x-import-source")).unwrap_or("mbox").to_ascii_lowercase();
+            if !["mbox", "takeout", "eml"].contains(&source.as_str()) {
+                return settings_validation_response("source", "must be mbox, takeout, or eml");
+            }
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
+                Ok(scope) => scope, Err(error) => return error.into_response(),
+            };
+            if !scope.contains(&mailbox_id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            if req.body().is_empty() || req.body().len() > 100 * 1024 * 1024 {
+                return settings_validation_response("file", "must be non-empty and no larger than 100 MB");
+            }
+            let filename = req.header_str(&header::HeaderName::from_static("x-import-filename")).unwrap_or("mail-import").to_owned();
+            let raw = req.body();
+            let total = match source.as_str() {
+                "eml" => 1,
+                _ => crate::backup::split_mbox(&String::from_utf8_lossy(raw)).len(),
+            };
+            let id = match password::generate_opaque_token("imp") { Ok(id) => id, Err(error) => return error.into_response() };
+            let key = format!("import-jobs/{id}/source");
+            if let Err(error) = s.store.put(&key, Bytes::copy_from_slice(raw), Some("application/octet-stream")).await { return error.into_response(); }
+            let now = s.clock.now_unix();
+            if let Err(error) = s.db.execute(
+                "INSERT INTO import_jobs (id, user_id, mailbox_id, source, status, filename, progress, error, cursor, total, imported, skipped, created_at, updated_at)
+                 VALUES (?, ?, ?, ?, 'queued', ?, 0, NULL, 0, ?, 0, 0, ?, ?)",
+                &[
+                    gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(user.id.as_str()),
+                    gol::db::SqlValue::from(mailbox_id.as_str()), gol::db::SqlValue::from(source.as_str()),
+                    gol::db::SqlValue::from(filename.as_str()), gol::db::SqlValue::from(total as i64),
+                    gol::db::SqlValue::from(now), gol::db::SqlValue::from(now),
+                ],
+            ).await { return error.into_response(); }
+            if let Err(error) = dispatch_import_job(Arc::clone(&s), id.clone()).await {
+                return error.into_response();
+            }
+            audit_request(&s, &req, Some(&user.id), "import.create", Some(("import_job", &id)), serde_json::json!({ "source": source })).await;
+            let mut response = Json(serde_json::json!({ "id": id, "status": "queued", "total": total })).into_response();
+            *response.status_mut() = StatusCode::ACCEPTED;
+            response
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/import/jobs/:id/resume", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
+            let Some(row) = s.db.query_one("SELECT mailbox_id FROM import_jobs WHERE id = ? AND user_id = ?", &[gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(user.id.as_str())]).await.map_err(|e| e.into_response()).ok().flatten() else { return GolError::NotFound("import job not found".to_owned()).into_response(); };
+            let mailbox_id = row.text("mailbox_id").unwrap_or_default();
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await { Ok(scope) => scope, Err(error) => return error.into_response() };
+            if !scope.contains(&mailbox_id) { return GolError::NotFound("import job not found".to_owned()).into_response(); }
+            match s.db.execute("UPDATE import_jobs SET status = 'queued', error = NULL, updated_at = ? WHERE id = ? AND user_id = ? AND status IN ('paused', 'cancelled', 'failed')", &[gol::db::SqlValue::from(s.clock.now_unix()), gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(user.id.as_str())]).await {
+                Ok(0) => GolError::BadRequest("job cannot be resumed".to_owned()).into_response(),
+                Ok(_) => match dispatch_import_job(Arc::clone(&s), id.clone()).await {
+                    Ok(()) => {
+                        audit_request(
+                            &s,
+                            &req,
+                            Some(&user.id),
+                            "import.resume",
+                            Some(("import_job", &id)),
+                            serde_json::json!({}),
+                        )
+                        .await;
+                        Json(serde_json::json!({"resumed":true})).into_response()
+                    }
+                    Err(error) => error.into_response(),
+                },
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/import/jobs/:id/cancel", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
+            match s.db.execute("UPDATE import_jobs SET status = 'cancelled', updated_at = ? WHERE id = ? AND user_id = ? AND status NOT IN ('completed', 'cancelled')", &[gol::db::SqlValue::from(s.clock.now_unix()), gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(user.id.as_str())]).await {
+                Ok(0) => GolError::NotFound("import job not found".to_owned()).into_response(),
+                Ok(_) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&user.id),
+                        "import.cancel",
+                        Some(("import_job", &id)),
+                        serde_json::json!({}),
+                    )
+                    .await;
+                    Json(serde_json::json!({"cancelled":true})).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/import/imap/folders", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            let input: ImapImportInput = match req.json() { Ok(input) => input, Err(_) => return settings_validation_response("imap", "invalid connection settings") };
+            if input.host.trim().is_empty() || input.port == 0 || input.username.trim().is_empty() || input.password.is_empty() || input.folder.trim().is_empty() {
+                return settings_validation_response("imap", "host, port, username, password, and folder are required");
+            }
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
+                Ok(scope) => scope, Err(error) => return error.into_response(),
+            };
+            if !scope.contains(&input.mailbox_id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            let _connection_options = (input.host, input.tls, input.username, input.password, input.folder);
+            let mut response = Json(serde_json::json!({ "error": "IMAP folder discovery requires the native IMAP connector" })).into_response();
+            *response.status_mut() = StatusCode::NOT_IMPLEMENTED;
+            response
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/import/imap", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
+            let input: ImapImportInput = match req.json() { Ok(input) => input, Err(_) => return settings_validation_response("imap", "invalid connection settings") };
+            if input.host.trim().is_empty() || input.port == 0 || input.username.trim().is_empty() || input.password.is_empty() || input.folder.trim().is_empty() {
+                return settings_validation_response("imap", "host, port, username, password, and folder are required");
+            }
+            let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
+                Ok(scope) => scope, Err(error) => return error.into_response(),
+            };
+            if !scope.contains(&input.mailbox_id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            let _connection_options = (input.host, input.tls, input.username, input.password, input.folder);
+            let mut response = Json(serde_json::json!({ "error": "IMAP ingestion is not implemented in this build; credentials were not stored" })).into_response();
+            *response.status_mut() = StatusCode::NOT_IMPLEMENTED;
+            response
         }
     })?;
 

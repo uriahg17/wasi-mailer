@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicI64, Ordering};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
+use bytes::Bytes;
 use gol::auth::DEFAULT_SESSION_COOKIE;
 use gol::db::sqlite::SqliteDatabase;
 use gol::db::{Database, SqlValue, run_migrations};
@@ -45,6 +46,7 @@ async fn setup() -> (TestApp, Arc<SqliteDatabase>, Arc<AtomicI64>) {
     let state = Arc::new(AppState {
         db: db_trait,
         store,
+        queue: Arc::new(gol::queue::MemoryQueue::new()),
         mail_transport: Arc::new(MemoryMailTransport::new()),
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
@@ -274,6 +276,91 @@ async fn settings_pages_redirect_and_render_with_section_navigation() {
             .status(),
         StatusCode::NOT_FOUND
     );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "fixture failures need contextual test diagnostics"
+)]
+async fn import_jobs_and_mbox_exports_are_scoped_to_the_mailbox_owner() {
+    let (app, db, _) = setup().await;
+    let alice = login(&app).await;
+    let bob = login_as(&app, "bob@example.test").await;
+    let exported = app
+        .get(
+            "/api/export/messages?mailbox_id=mb_alice&format=mbox",
+            &[("cookie", &alice)],
+        )
+        .await;
+    assert_eq!(exported.status(), StatusCode::OK);
+    let mbox = String::from_utf8_lossy(exported.body());
+    assert!(mbox.contains("From mail-gol-export"));
+    assert!(mbox.contains("Subject:"));
+    assert_eq!(
+        app.get(
+            "/api/export/messages?mailbox_id=mb_alice&format=mbox",
+            &[("cookie", &bob)],
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND
+    );
+
+    db.execute(
+        "INSERT INTO import_jobs
+         (id, user_id, mailbox_id, source, status, filename, progress, error, cursor, total, imported, skipped, created_at, updated_at)
+         VALUES ('alice-import-id', 'usr_alice', 'mb_alice', 'eml', 'completed', 'message.eml', 100, NULL, 1, 1, 1, 0, 1, 1)",
+        &[],
+    )
+    .await
+    .expect("create Alice import job");
+    let alice_jobs = app.get("/api/import/jobs", &[("cookie", &alice)]).await;
+    assert_eq!(alice_jobs.status(), StatusCode::OK);
+    assert!(String::from_utf8_lossy(alice_jobs.body()).contains("alice-import-id"));
+    let bob_jobs = app.get("/api/import/jobs", &[("cookie", &bob)]).await;
+    assert_eq!(bob_jobs.status(), StatusCode::OK);
+    assert!(!String::from_utf8_lossy(bob_jobs.body()).contains("alice-import-id"));
+    for action in ["cancel", "resume"] {
+        let response = app
+            .post_json(
+                &format!("/api/import/jobs/alice-import-id/{action}"),
+                &serde_json::json!({}),
+                &[("cookie", &bob), ("origin", "http://localhost:8787")],
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{action}");
+    }
+    let foreign_upload = app
+        .request(
+            http::Method::POST,
+            "/api/import/messages",
+            &[
+                ("cookie", &bob),
+                ("origin", "http://localhost:8787"),
+                ("x-mailbox-id", "mb_alice"),
+                ("x-import-source", "eml"),
+                ("x-import-filename", "private.eml"),
+            ],
+            Bytes::from_static(
+                b"From: sender@outside.test\r\nTo: alice@example.test\r\nSubject: private\r\n\r\nBody",
+            ),
+        )
+        .await;
+    assert_eq!(foreign_upload.status(), StatusCode::NOT_FOUND);
+
+    let imap = app
+        .post_json(
+            "/api/import/imap",
+            &serde_json::json!({
+                "mailbox_id":"mb_alice", "host":"imap.example.test", "port":993,
+                "tls":true, "username":"alice", "password":"temporary-secret", "folder":"INBOX"
+            }),
+            &[("cookie", &alice), ("origin", "http://localhost:8787")],
+        )
+        .await;
+    assert_eq!(imap.status(), StatusCode::NOT_IMPLEMENTED);
+    assert!(!String::from_utf8_lossy(imap.body()).contains("temporary-secret"));
 }
 
 #[tokio::test]
@@ -588,6 +675,10 @@ async fn aliases_are_unique_and_mailbox_scoped() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "fixture failures need contextual test diagnostics"
+)]
 async fn inbox_rule_endpoints_reject_foreign_mailboxes() {
     let (app, db, _) = setup().await;
     let _alice = login(&app).await;
@@ -684,6 +775,10 @@ async fn inbox_rule_endpoints_reject_foreign_mailboxes() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "fixture failures need contextual test diagnostics"
+)]
 async fn mailbox_settings_sanitize_signatures_and_scope_sharing_and_aliases() {
     let (app, db, _) = setup().await;
     let alice = login(&app).await;

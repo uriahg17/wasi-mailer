@@ -166,11 +166,29 @@ pub fn render_settings_page(
         ),
         "import" => (
             "Import",
-            r#"<section class="card settings-section"><header><h2>Import mail</h2><p>Import a mailbox archive or connect an IMAP account.</p></header><p>No imports have been started.</p><button class="pill-btn primary" type="button">Start import</button></section>"#.to_owned(),
+            format!(
+                r#"<section class="card settings-section"><header><h2>Import mail</h2><p>Upload MBOX, Google Takeout MBOX, or individual EML messages. Jobs resume safely and skip duplicate Message-IDs.</p></header>
+<form id="settings-import-form" class="settings-stack"><label>Mailbox<select class="input" name="mailbox_id">{mailboxes}</select></label><label>Source<select class="input" name="source"><option value="mbox">MBOX archive</option><option value="takeout">Google Takeout MBOX</option><option value="eml">EML message(s)</option></select></label><label>Archive<input class="input" name="file" type="file" accept=".mbox,.eml,message/rfc822" multiple required></label><div class="settings-actions"><span id="settings-import-status" role="status"></span><button class="pill-btn primary" type="submit">Queue import</button></div></form></section>
+<section class="card settings-section"><header><h2>Import jobs</h2><p>Track progress, cancel a job, or resume it later.</p></header><div id="settings-import-jobs" class="settings-list"></div></section>
+<section class="card settings-section"><header><h2>IMAP</h2><p>Credentials are sent only to the native connector and are never saved to the job database.</p></header>
+<form id="settings-imap-form" class="settings-stack"><div class="settings-form-row"><label>Host<input class="input" name="host" required></label><label>Port<input class="input" name="port" type="number" value="993" min="1" max="65535" required></label></div>
+<label>Destination mailbox<select class="input" name="mailbox_id">{mailboxes}</select></label><label class="settings-toggle"><input type="checkbox" name="tls" checked><span>Use TLS</span></label><label>Username<input class="input" name="username" autocomplete="username" required></label><label>Password<input class="input" name="password" type="password" autocomplete="current-password" required></label>
+<div class="settings-form-row"><label>Folder<select class="input" name="folder"><option value="INBOX">INBOX</option></select></label><button class="pill-btn" type="button" id="settings-imap-folders">Load folders</button></div>
+<button class="pill-btn primary" type="submit">Start IMAP import</button><p class="settings-empty" id="settings-imap-status" role="status"></p></form></section>"#,
+                mailboxes = ctx.mailboxes.iter().filter(|mailbox| mailbox.permission == "full_access").map(|mailbox| format!(
+                    r#"<option value="{}">{}</option>"#, encode_text(&mailbox.id), encode_text(&mailbox.address)
+                )).collect::<String>(),
+            ),
         ),
         "export" => (
             "Export",
-            r#"<section class="card settings-section"><header><h2>Export data</h2><p>Download your contacts, calendar, or mailbox archive.</p></header><a class="pill-btn" href="/api/contacts/export.vcf">Export contacts</a><a class="pill-btn" href="/api/calendar/export.ics">Export calendar</a></section>"#.to_owned(),
+            format!(
+                r#"<section class="card settings-section"><header><h2>Export data</h2><p>Download a mailbox archive or your contacts and calendar.</p></header><div class="settings-stack"><label>Mailbox<select class="input" id="settings-export-mailbox">{mailboxes}</select></label><a class="pill-btn primary" id="settings-export-mbox" href="/api/export/messages?format=mbox&mailbox_id={first}">Download MBOX</a><div class="settings-actions"><a class="pill-btn" href="/api/contacts.vcf">Export contacts (.vcf)</a><a class="pill-btn" href="/api/calendar.ics">Export calendar (.ics)</a></div></div></section>"#,
+                mailboxes = ctx.mailboxes.iter().map(|mailbox| format!(
+                    r#"<option value="{}">{}</option>"#, encode_text(&mailbox.id), encode_text(&mailbox.address)
+                )).collect::<String>(),
+                first = ctx.mailboxes.first().map(|mailbox| encode_text(&mailbox.id)).unwrap_or_default(),
+            ),
         ),
         _ => ("Settings", String::new()),
     };
@@ -197,10 +215,8 @@ pub fn render_mailbox_detail_page(
     can_manage: bool,
 ) -> String {
     let management = if can_manage {
-        format!(
-            r#"<section class="card settings-section"><header><h2>Sharing</h2><p>Invite people by email and choose their mailbox access.</p></header>
-<form id="mailbox-share-form" class="settings-inline"><input class="input" name="email" type="email" placeholder="person@example.com" required><select class="input" name="permission"><option value="read_only">Read only</option><option value="full_access">Write access</option></select><button class="pill-btn primary" type="submit">Add member</button></form><div id="mailbox-sharing-list" class="settings-list"></div></section>"#
-        )
+        r#"<section class="card settings-section"><header><h2>Sharing</h2><p>Invite people by email and choose their mailbox access.</p></header>
+<form id="mailbox-share-form" class="settings-inline"><input class="input" name="email" type="email" placeholder="person@example.com" required><select class="input" name="permission"><option value="read_only">Read only</option><option value="full_access">Write access</option></select><button class="pill-btn primary" type="submit">Add member</button></form><div id="mailbox-sharing-list" class="settings-list"></div></section>"#.to_owned()
     } else {
         String::new()
     };

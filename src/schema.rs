@@ -1564,4 +1564,50 @@ ALTER TABLE mailbox_settings ADD COLUMN avatar_key VARCHAR(255) NULL;
 ",
         ),
     },
+    Migration {
+        version: "0017",
+        name: "chunked_import_jobs",
+        sqlite_sql: r"
+ALTER TABLE import_jobs ADD COLUMN cursor INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE import_jobs ADD COLUMN total INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE import_jobs ADD COLUMN imported INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE import_jobs ADD COLUMN skipped INTEGER NOT NULL DEFAULT 0;
+",
+        postgres_sql: Some(
+            r"
+ALTER TABLE import_jobs ADD COLUMN IF NOT EXISTS cursor BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE import_jobs ADD COLUMN IF NOT EXISTS total BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE import_jobs ADD COLUMN IF NOT EXISTS imported BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE import_jobs ADD COLUMN IF NOT EXISTS skipped BIGINT NOT NULL DEFAULT 0;
+",
+        ),
+        mysql_sql: Some(
+            r"
+ALTER TABLE import_jobs ADD COLUMN cursor BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE import_jobs ADD COLUMN total BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE import_jobs ADD COLUMN imported BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE import_jobs ADD COLUMN skipped BIGINT NOT NULL DEFAULT 0;
+",
+        ),
+    },
+    Migration {
+        version: "0018",
+        name: "import_failure_counts_and_specs",
+        sqlite_sql: r"
+ALTER TABLE import_jobs ADD COLUMN failed INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE import_jobs ADD COLUMN spec_json TEXT;
+",
+        postgres_sql: Some(
+            r"
+ALTER TABLE import_jobs ADD COLUMN IF NOT EXISTS failed BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE import_jobs ADD COLUMN IF NOT EXISTS spec_json TEXT;
+",
+        ),
+        mysql_sql: Some(
+            r"
+ALTER TABLE import_jobs ADD COLUMN failed BIGINT NOT NULL DEFAULT 0;
+ALTER TABLE import_jobs ADD COLUMN spec_json LONGTEXT NULL;
+",
+        ),
+    },
 ];
