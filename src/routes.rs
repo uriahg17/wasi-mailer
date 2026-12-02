@@ -23,7 +23,7 @@ use gol::{PageRequest, Request, Router};
 use http::{StatusCode, header};
 use serde::Deserialize;
 
-use crate::access::{MailboxPermission, resolve_mailbox_scope};
+use crate::access::{MailboxPermission, UserRole, resolve_mailbox_scope};
 use crate::admin::{
     BrandingInput, CreateUserInput, ForwardingInput, GrantAccessInput, create_forwarding_rule,
     create_user_with_mailbox, delete_forwarding_rule, get_domain_branding, grant_mailbox_access,
@@ -32,6 +32,7 @@ use crate::admin::{
 use crate::audit;
 use crate::backup::{BackupDocument, export_backup, import_mbox, restore_backup};
 use crate::drive::{delete_drive_file, download_drive_file, list_drive_files, upload_drive_file};
+use crate::general::{GeneralSettings, load_general, save_general};
 #[cfg(all(not(target_arch = "wasm32"), feature = "serve"))]
 use crate::import::process_import_job_chunk;
 use crate::jmap::{JmapRequest, build_jmap_session, execute_jmap};
@@ -3543,6 +3544,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             }) else {
                 return GolError::NotFound("attachment not found".to_owned()).into_response();
             };
+            if record.meta.content_type == "application/x-mail-gol-blocked" {
+                return GolError::Forbidden("attachment blocked by workspace policy".to_owned())
+                    .into_response();
+            }
             match s.store.get(&record.storage_key).await {
                 Ok(Some(data)) => {
                     let safe_name = record.meta.filename.replace(['"', '\r', '\n', '\\'], "_");
@@ -6259,6 +6264,58 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/general", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            if user.role != UserRole::Admin {
+                return GolError::Forbidden("admin role required".to_owned()).into_response();
+            }
+            match load_general(s.db.as_ref()).await {
+                Ok(settings) => Json(settings).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.put("/api/admin/general", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            if user.role != UserRole::Admin {
+                return GolError::Forbidden("admin role required".to_owned()).into_response();
+            }
+            let input: GeneralSettings = match req.json() {
+                Ok(input) => input,
+                Err(_) => {
+                    return settings_validation_response("settings", "invalid general settings");
+                }
+            };
+            match save_general(s.db.as_ref(), input, s.clock.now_unix()).await {
+                Ok(settings) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&user.id),
+                        "admin.general.update",
+                        Some(("setting", "general")),
+                        serde_json::json!({}),
+                    )
+                    .await;
+                    Json(settings).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
     // GET /admin and all Mailflare-style Admin & Workspace sub-pages
     let mut router = router;
     for &(route_path, section_slug) in &[
@@ -6305,6 +6362,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .await
                     .unwrap_or_default();
                 let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+                let general = if section_slug == "general" {
+                    match load_general(s.db.as_ref()).await {
+                        Ok(settings) => Some(settings),
+                        Err(error) => return error.into_response(),
+                    }
+                } else {
+                    None
+                };
                 let ctx = ShellContext {
                     user: &user,
                     mailboxes: &mailboxes,
@@ -6322,6 +6387,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     section_slug,
                     &users,
                     branding.as_ref(),
+                    general.as_ref(),
                 ))
                 .into_response()
             }

@@ -5,6 +5,7 @@ pub mod admin;
 pub mod audit;
 pub mod backup;
 pub mod drive;
+pub mod general;
 #[cfg(all(not(target_arch = "wasm32"), feature = "serve"))]
 pub mod imap;
 pub mod import;

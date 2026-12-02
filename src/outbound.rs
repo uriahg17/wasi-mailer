@@ -11,6 +11,7 @@ use mail_builder::MessageBuilder;
 use serde::{Deserialize, Serialize};
 
 use crate::access::MailboxScope;
+use crate::general::load_general;
 use crate::threading::{build_references, generate_rfc_message_id, resolve_thread_id};
 
 /// Request payload for saving or updating a draft.
@@ -493,6 +494,10 @@ async fn send_message_inner(
         &rfc_message_id,
         references.as_deref(),
     )?;
+    let max_bytes = load_general(db).await?.max_message_bytes();
+    if raw_mime.len() > max_bytes {
+        return Err(GolError::PayloadTooLarge { max_bytes });
+    }
 
     let raw_storage_key = format!("outbound/{}/{msg_id}.eml", input.mailbox_id);
     store

@@ -12,6 +12,7 @@ use gol::storage::ObjectStore;
 use mail_parser::{HeaderValue, MessageParser, MimeHeaders};
 use serde::{Deserialize, Serialize};
 
+use crate::general::load_general;
 use crate::outbound::{SendInput, build_outbound_mime};
 use crate::threading::resolve_thread_id;
 
@@ -268,6 +269,19 @@ pub async fn process_inbound_job_with_transport(
             ),
         });
     };
+    let settings = load_general(db).await?;
+    if raw_obj.bytes.len() > settings.max_message_bytes() {
+        record_event(
+            db,
+            job,
+            "dead_letter",
+            Some("workspace message size limit exceeded"),
+        )
+        .await?;
+        return Ok(QueueOutcome::DeadLetter {
+            reason: "workspace message size limit exceeded".to_owned(),
+        });
+    }
 
     // 3. Parse RFC 5322 / MIME with mail-parser
     let Some(parsed) = MessageParser::default().parse(raw_obj.bytes.as_ref()) else {
@@ -484,6 +498,11 @@ pub async fn process_inbound_job_with_transport(
                 None => ct.ctype().to_owned(),
             })
             .unwrap_or_else(|| "application/octet-stream".to_owned());
+        let content_type = if settings.blocks_filename(&filename) {
+            "application/x-mail-gol-blocked".to_owned()
+        } else {
+            content_type
+        };
         let contents = att.contents();
         let att_key = format!("attachments/{mailbox_id}/{msg_id}/{att_id}");
 

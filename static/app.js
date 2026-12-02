@@ -783,6 +783,31 @@
         if (r.ok) toast("Branding saved");
       };
     }
+    const generalForm = document.getElementById("admin-general-form");
+    if (generalForm) {
+      generalForm.onsubmit = async (e) => {
+        e.preventDefault();
+        const fd = new FormData(generalForm);
+        const status = document.getElementById("admin-general-status");
+        const input = Object.fromEntries(fd);
+        input.trash_retention_days = Number(input.trash_retention_days);
+        input.max_message_size_mb = Number(input.max_message_size_mb);
+        input.blocked_attachment_extensions = String(input.blocked_attachment_extensions || "")
+          .split(",").map((extension) => extension.trim()).filter(Boolean);
+        const response = await fetch("/api/admin/general", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(input),
+        });
+        if (response.ok) {
+          status.textContent = "Settings saved.";
+          toast("Workspace settings saved");
+        } else {
+          const error = await response.json().catch(() => ({}));
+          status.textContent = error.error || "Could not save settings.";
+        }
+      };
+    }
     const createUserForm = document.getElementById("admin-create-user-form");
     if (createUserForm) {
       createUserForm.onsubmit = async (e) => {

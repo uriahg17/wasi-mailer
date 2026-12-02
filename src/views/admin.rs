@@ -4,6 +4,7 @@ use super::icons::*;
 use super::shell::{ShellContext, avatar_tone, initials, render_shell_page};
 use crate::access::UserRole;
 use crate::admin::DomainBranding;
+use crate::general::GeneralSettings;
 use crate::repo::User;
 use html_escape::encode_text;
 
@@ -14,7 +15,7 @@ pub fn render_admin_page(
     users: &[User],
     branding: Option<&DomainBranding>,
 ) -> String {
-    render_admin_section_page(ctx, "admin", users, branding)
+    render_admin_section_page(ctx, "admin", users, branding, None)
 }
 
 /// Renders any of the Mailflare-style Admin & Workspace management sections.
@@ -25,6 +26,7 @@ pub fn render_admin_section_page(
     section: &str,
     users: &[User],
     branding: Option<&DomainBranding>,
+    general: Option<&GeneralSettings>,
 ) -> String {
     let current_app = branding
         .map(|b| b.app_name.as_str())
@@ -235,18 +237,33 @@ pub fn render_admin_section_page(
         ),
         "general" => (
             "General",
-            format!(
-                r#"<div class="card">
-  <h2>General Workspace Settings</h2>
-  <form class="form-stack" onsubmit="event.preventDefault();document.getElementById('toast').textContent='General settings saved';document.getElementById('toast').classList.add('show')">
-    <div><label class="field-label">Workspace Name</label><input class="input" value="{app}"></div>
-    <div><label class="field-label">Default Runtime Target</label><input class="input" value="gol pure-Rust (Native + Cloudflare Workers + WASI Preview 2)" readonly></div>
-    <div><label class="field-label">Trash Retention (Days)</label><input class="input" type="number" value="30" style="max-width:160px"></div>
-    <div><button type="submit" class="pill-btn primary">Save Changes</button></div>
-  </form>
-</div>"#,
-                app = encode_text(current_app)
-            ),
+            {
+                let defaults = GeneralSettings::default();
+                let general = general.unwrap_or(&defaults);
+                let selected = |mode: &str| if general.signup_mode == mode { "selected" } else { "" };
+                format!(
+                    r#"<section class="card settings-section"><header><h2>General Workspace Settings</h2><p>Workspace defaults and inbound mail safety policy.</p></header>
+<form id="admin-general-form" class="settings-stack">
+<div class="settings-form-row"><label for="general-name">Workspace name</label><input class="input" id="general-name" name="workspace_name" value="{name}" required maxlength="80"></div>
+<div class="settings-form-row"><label for="general-url">APP_URL</label><input class="input" id="general-url" name="app_url" value="{url}" type="url" required></div>
+<div class="settings-form-row"><label for="general-signup">Signup mode</label><select class="input" id="general-signup" name="signup_mode"><option value="closed" {closed}>Closed</option><option value="invite" {invite}>Invite only</option><option value="open" {open}>Open</option></select></div>
+<div class="settings-form-row"><label for="general-trash">Default trash retention (days)</label><input class="input" id="general-trash" name="trash_retention_days" type="number" min="0" max="3650" value="{trash}" required></div>
+<div class="settings-form-row"><label for="general-size">Maximum message size (MB)</label><input class="input" id="general-size" name="max_message_size_mb" type="number" min="1" max="100" value="{size}" required></div>
+<div class="settings-form-row"><label for="general-extensions">Blocked attachment extensions</label><input class="input" id="general-extensions" name="blocked_attachment_extensions" value="{extensions}" placeholder="exe, bat" aria-describedby="general-extensions-hint"><small id="general-extensions-hint">Stored for audit but unavailable for download.</small></div>
+<div class="settings-form-row"><label for="general-timezone">Default time zone</label><input class="input" id="general-timezone" name="default_timezone" value="{timezone}" placeholder="UTC" required></div>
+<div class="settings-actions"><span id="admin-general-status" role="status"></span><button type="submit" class="pill-btn primary">Save changes</button></div>
+</form></section>"#,
+                    name = encode_text(&general.workspace_name),
+                    url = encode_text(&general.app_url),
+                    closed = selected("closed"),
+                    invite = selected("invite"),
+                    open = selected("open"),
+                    trash = general.trash_retention_days,
+                    size = general.max_message_size_mb,
+                    extensions = encode_text(&general.blocked_attachment_extensions.join(", ")),
+                    timezone = encode_text(&general.default_timezone),
+                )
+            },
         ),
         "api-keys" => (
             "API Keys",
