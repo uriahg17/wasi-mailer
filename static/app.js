@@ -1,987 +1,1231 @@
-/* mail-gol Progressive Client Runtime (CSP-safe, zero dependencies) */
-(function () {
-  "use strict";
+/* mail-gol client runtime — Linear Obsidian Dark & Crisp Light (MIT clean-room) */
+(() => {
+  const esc = (s) =>
+    String(s ?? "")
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
 
-  const root = document.documentElement;
-  const body = document.body;
-  const activeMailboxId = body.dataset.mailboxId || "";
-  const activeMailboxAddr = body.dataset.mailboxAddress || "All Mailboxes";
+  const ICO = {
+    archive: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="5" rx="1"/><path d="M4 9v9a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9"/><path d="M10 13h4"/></svg>',
+    trash: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>',
+    mail: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="4" width="20" height="16" rx="2"/><polyline points="22,6 12,13 2,6"/></svg>',
+    mailOpen: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 13V9a2 2 0 0 0-.9-1.7l-8-5.3a2 2 0 0 0-2.2 0l-8 5.3A2 2 0 0 0 2 9v10a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6z"/><polyline points="22 7 12 13 2 7"/></svg>',
+    reply: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 17 4 12 9 7"/><path d="M20 18v-2a4 4 0 0 0-4-4H4"/></svg>',
+    ext: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>',
+    sparkle: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/></svg>',
+    shield: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>',
+    clip: '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>',
+    eye: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"/><circle cx="12" cy="12" r="3"/></svg>',
+    download: '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>',
+  };
 
-  /* 1. Theme & Density Persistence */
+  function toast(msg) {
+    const el = document.getElementById("toast");
+    if (!el) return;
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.remove("show"), 2600);
+  }
+
+  /* 1. Persistent Theme (default dark; never resets on PJAX) */
   function applyTheme(mode) {
-    if (mode === "light" || mode === "dark") {
-      root.setAttribute("data-theme", mode);
+    const val = mode || localStorage.getItem("mg_theme") || "dark";
+    localStorage.setItem("mg_theme", val);
+    if (val === "system") {
+      document.documentElement.removeAttribute("data-theme");
     } else {
-      root.removeAttribute("data-theme");
+      document.documentElement.setAttribute("data-theme", val);
     }
-    localStorage.setItem("mail_gol_theme", mode);
     document.querySelectorAll("[data-set-theme]").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.setTheme === mode);
+      btn.classList.toggle("active", btn.dataset.setTheme === val);
     });
   }
-  function applyDensity(d) {
-    if (d === "compact") root.setAttribute("data-density", "compact");
-    else root.removeAttribute("data-density");
-    localStorage.setItem("mail_gol_density", d);
-    document.querySelectorAll("[data-set-density]").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.setDensity === d);
+  applyTheme();
+
+  /* Format timestamps & time-only labels */
+  function formatTimestamps() {
+    document.querySelectorAll("[data-ts]").forEach((el) => {
+      const ts = Number(el.dataset.ts);
+      if (!ts) return;
+      const d = new Date(ts * 1000);
+      const now = new Date();
+      const sameDay = d.toDateString() === now.toDateString();
+      el.textContent = sameDay
+        ? d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
+        : d.toLocaleDateString([], { month: "short", day: "numeric" });
+      el.title = d.toLocaleString();
+    });
+    document.querySelectorAll("[data-time-only]").forEach((el) => {
+      const ts = Number(el.dataset.timeOnly);
+      if (!ts) return;
+      const d = new Date(ts * 1000);
+      el.textContent = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
     });
   }
-  applyTheme(localStorage.getItem("mail_gol_theme") || "system");
-  applyDensity(localStorage.getItem("mail_gol_density") || "comfortable");
-  document.addEventListener("click", (e) => {
-    const tBtn = e.target.closest("[data-set-theme]");
-    if (tBtn) applyTheme(tBtn.dataset.setTheme);
-    const dBtn = e.target.closest("[data-set-density]");
-    if (dBtn) applyDensity(dBtn.dataset.setDensity);
-  });
 
-  /* 2. Human-Readable Timestamps & File Sizes */
-  function formatTime(unix) {
-    const d = new Date(Number(unix) * 1000);
-    if (Number.isNaN(d.getTime())) return "";
-    const now = new Date();
-    const sameDay = d.toDateString() === now.toDateString();
-    if (sameDay) return d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-    return d.toLocaleDateString([], { month: "short", day: "numeric" });
+  function initials(name) {
+    return (
+      String(name || "M")
+        .trim()
+        .split(/\s+/)
+        .slice(0, 2)
+        .map((p) => (p[0] || "").toUpperCase())
+        .join("") || "M"
+    );
   }
-  function formatFullTime(unix) {
-    const d = new Date(Number(unix) * 1000);
-    return Number.isNaN(d.getTime()) ? "" : d.toLocaleString();
-  }
-  function formatBytes(n) {
-    const num = Number(n) || 0;
-    if (num < 1024) return num + " B";
-    if (num < 1024 * 1024) return (num / 1024).toFixed(1) + " KB";
-    return (num / (1024 * 1024)).toFixed(1) + " MB";
-  }
-  document.querySelectorAll("[data-unix-time]").forEach((el) => {
-    const ts = el.dataset.unixTime;
-    el.textContent = el.dataset.timeStyle === "full" ? formatFullTime(ts) : formatTime(ts);
-    el.title = formatFullTime(ts);
-  });
 
-  /* 3. Mobile Drawer */
-  const sidebar = document.querySelector(".sidebar");
-  const drawerBackdrop = document.querySelector(".drawer-backdrop");
-  function setDrawer(open) {
-    if (!sidebar) return;
-    sidebar.classList.toggle("open", open);
-    if (drawerBackdrop) drawerBackdrop.classList.toggle("open", open);
+  function formatBytes(b) {
+    if (b < 1024) return b + " B";
+    if (b < 1048576) return (b / 1024).toFixed(1) + " KB";
+    return (b / 1048576).toFixed(1) + " MB";
   }
-  document.addEventListener("click", (e) => {
-    if (e.target.closest("[data-drawer-toggle]")) setDrawer(!sidebar.classList.contains("open"));
-    if (e.target === drawerBackdrop) setDrawer(false);
-  });
 
-  /* 4. Trusted Senders (Privacy Opt-In Images) */
-  function getTrustedSenders() {
+  /* 2. AI Assistant Sidebar state */
+  let aiContext = { id: null, subject: null };
+
+  function setAiContext(id, subject) {
+    aiContext = { id, subject };
+    const pill = document.getElementById("ai-ctx-pill");
+    const lbl = document.getElementById("ai-ctx-label");
+    if (pill && lbl) {
+      if (id && subject) {
+        lbl.textContent = "Current email: " + subject;
+        pill.style.display = "inline-flex";
+      } else {
+        pill.style.display = "none";
+      }
+    }
+  }
+
+  async function sendAiPrompt(promptText) {
+    const text = (promptText || "").trim();
+    if (!text) return;
+    const empty = document.getElementById("ai-empty-state");
+    const box = document.getElementById("ai-messages");
+    if (empty) empty.style.display = "none";
+    if (!box) return;
+
+    const u = document.createElement("div");
+    u.className = "ai-msg user";
+    u.textContent = text;
+    box.appendChild(u);
+
+    const pending = document.createElement("div");
+    pending.className = "ai-msg assistant";
+    pending.textContent = "Thinking…";
+    box.appendChild(pending);
+    box.parentElement.scrollTop = box.parentElement.scrollHeight;
+
     try {
-      return JSON.parse(localStorage.getItem("mail_gol_trusted_senders") || "[]");
-    } catch (_) {
-      return [];
-    }
-  }
-  function trustSender(addr) {
-    const list = Array.from(new Set([...getTrustedSenders(), addr.toLowerCase()]));
-    localStorage.setItem("mail_gol_trusted_senders", JSON.stringify(list));
-  }
-  function untrustSender(addr) {
-    const list = getTrustedSenders().filter((x) => x !== addr.toLowerCase());
-    localStorage.setItem("mail_gol_trusted_senders", JSON.stringify(list));
-  }
-  const msgSenderMeta = document.querySelector("[data-message-sender]");
-  if (msgSenderMeta && !window.location.search.includes("images=1")) {
-    const sender = (msgSenderMeta.dataset.messageSender || "").toLowerCase();
-    const blocked = Number(msgSenderMeta.dataset.blockedImages || "0");
-    if (blocked > 0 && getTrustedSenders().includes(sender)) {
-      const u = new URL(window.location.href);
-      u.searchParams.set("images", "1");
-      window.location.replace(u.toString());
-    }
-  }
-  document.addEventListener("click", (e) => {
-    const btn = e.target.closest("[data-trust-sender]");
-    if (btn) {
-      trustSender(btn.dataset.trustSender);
-      const u = new URL(window.location.href);
-      u.searchParams.set("images", "1");
-      window.location.href = u.toString();
-    }
-  });
-
-  /* 5. Command Palette (Cmd+K / Ctrl+K) */
-  const paletteModal = document.getElementById("palette-modal");
-  const paletteInput = document.getElementById("palette-input");
-  const paletteResults = document.getElementById("palette-results");
-  let cachedMailboxes = null;
-  let paletteIdx = 0;
-
-  async function loadMailboxes() {
-    if (cachedMailboxes) return cachedMailboxes;
-    try {
-      const res = await fetch("/api/mailboxes");
-      if (!res.ok) return [];
-      const data = await res.json();
-      cachedMailboxes = data.mailboxes || [];
-      return cachedMailboxes;
-    } catch (_) {
-      return [];
-    }
-  }
-
-  function buildPaletteItems(mailboxes, rawQ) {
-    const q = (rawQ || "").trim().toLowerCase();
-    const onlyMailboxes = q.startsWith("@");
-    const onlyActions = q.startsWith(">");
-    const needle = onlyMailboxes || onlyActions ? q.slice(1).trim() : q;
-    const items = [];
-
-    if (!onlyActions) {
-      items.push({
-        label: "All Mailboxes (Unified Inbox)",
-        sub: "Switch account",
-        href: "/inbox?folder=inbox",
+      const res = await fetch("/api/ai/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ prompt: text, message_id: aiContext.id }),
       });
-      mailboxes.forEach((m) => {
-        items.push({
-          label: m.address + (m.is_shared ? " (Shared)" : ""),
-          sub: m.unread_count > 0 ? m.unread_count + " unread" : m.display_name,
-          href: "/inbox?folder=inbox&mailbox_id=" + encodeURIComponent(m.id),
+      const data = await res.json();
+      pending.textContent = data.reply || "No response.";
+      if (data.draft_reply && aiContext.id) {
+        const link = document.createElement("a");
+        link.className = "text-link-btn";
+        link.style.display = "inline-block";
+        link.style.marginTop = "8px";
+        link.href = "/compose?reply_to=" + encodeURIComponent(aiContext.id);
+        link.textContent = "Open in Compose →";
+        pending.appendChild(document.createElement("br"));
+        pending.appendChild(link);
+      }
+    } catch {
+      pending.textContent = "Could not reach assistant.";
+    }
+    box.parentElement.scrollTop = box.parentElement.scrollHeight;
+  }
+
+  /* 3. Live Seamless Dark Canvas Reader */
+  async function loadMessageIntoReader(id, allowImages) {
+    const reader = document.getElementById("live-reader");
+    if (!reader) return false;
+    document.querySelectorAll(".msg-row").forEach((r) => {
+      r.classList.toggle("selected", r.dataset.msgRow === id);
+    });
+    reader.innerHTML = '<div class="empty-reader"><span>Loading message…</span></div>';
+    try {
+      const res = await fetch(
+        "/api/messages/" + encodeURIComponent(id) + (allowImages ? "?images=1" : "")
+      );
+      if (!res.ok) throw new Error("fetch failed");
+      const d = await res.json();
+      const s = d.summary;
+      setAiContext(s.id, s.subject);
+      const senderName = s.sender_name && s.sender_name.trim() ? s.sender_name : s.sender_address;
+      const init = initials(senderName);
+      const dateStr = new Date(s.received_at * 1000).toLocaleString([], {
+        month: "short",
+        day: "numeric",
+        hour: "numeric",
+        minute: "2-digit",
+      });
+
+      let html = '<div class="reader-toolbar">';
+      html += '<div class="reader-toolbar-left">';
+      html += '<button type="button" class="ico-btn sm" data-msg-action="archive" data-msg-id="' + esc(s.id) + '" title="Archive">' + ICO.archive + "</button>";
+      html += '<button type="button" class="ico-btn sm danger" data-msg-action="trash" data-msg-id="' + esc(s.id) + '" title="Delete">' + ICO.trash + "</button>";
+      html += '<button type="button" class="ico-btn sm" data-msg-action="toggle-read" data-msg-id="' + esc(s.id) + '" data-is-read="' + (s.is_read ? "1" : "0") + '" title="' + (s.is_read ? "Mark unread" : "Mark read") + '">' + (s.is_read ? ICO.mail : ICO.mailOpen) + "</button>";
+      html += '<span class="toolbar-sep"></span>';
+      html += '<a class="ico-btn sm" href="/compose?reply_to=' + encodeURIComponent(s.id) + '" title="Reply">' + ICO.reply + "</a>";
+      html += "</div>";
+      html += '<div class="reader-toolbar-right">';
+      html += '<button type="button" class="ico-btn sm" id="reader-ask-ai" title="Ask AI about this email">' + ICO.sparkle + "</button>";
+      html += '<a class="ico-btn sm" href="/messages/' + encodeURIComponent(s.id) + '" title="Open full view">' + ICO.ext + "</a>";
+      html += "</div></div>";
+
+      html += '<div class="reader-scroll">';
+      html += '<h1 class="reader-subject">' + esc(s.subject) + "</h1>";
+      html += '<div class="reader-sender-row">';
+      html += '<span class="avatar av-blue">' + esc(init) + "</span>";
+      html += '<div class="reader-sender-meta"><div><span class="reader-sender-name">' + esc(senderName) + '</span><span class="reader-sender-addr">&lt;' + esc(s.sender_address) + "&gt;</span></div>";
+      const toLine = Array.isArray(d.recipient_addresses) ? d.recipient_addresses.join(", ") : (d.recipient_addresses || "");
+      html += '<div class="reader-to-line">to ' + esc(toLine) + "</div></div>";
+      html += '<div class="reader-date-actions"><span>' + esc(dateStr) + "</span></div>";
+      html += "</div>";
+
+      if (!allowImages && d.blocked_remote_images > 0) {
+        html += '<div class="privacy-inline">' + ICO.shield;
+        html += "<span><strong>" + d.blocked_remote_images + "</strong> remote image(s) blocked for privacy.</span>";
+        html += '<span class="privacy-links">';
+        html += '<button type="button" class="text-link-btn" data-reload-images="' + esc(s.id) + '">Load once</button>';
+        html += '<button type="button" class="text-link-btn" data-trust-sender="' + esc(s.sender_address) + '">Always trust</button>';
+        html += "</span></div>";
+      }
+
+      if (d.body_html_sanitized && d.body_html_sanitized.trim()) {
+        html += '<div class="email-body">' + d.body_html_sanitized + "</div>";
+      } else {
+        html += '<div class="email-body"><pre>' + esc(d.body_text || s.snippet || "") + "</pre></div>";
+      }
+
+      if (d.attachments && d.attachments.length) {
+        html += '<div class="att-strip">';
+        d.attachments.forEach((a) => {
+          html += '<div class="att-pill">' + ICO.clip;
+          html += "<span>" + esc(a.filename) + '</span><span class="att-pill-size">' + esc(formatBytes(a.size_bytes)) + "</span>";
+          html += '<button type="button" class="ico-btn sm" data-preview-url="/api/attachments/' + encodeURIComponent(a.id) + '?disposition=inline" data-preview-name="' + esc(a.filename) + '" data-preview-mime="' + esc(a.content_type) + '" title="Preview">' + ICO.eye + "</button>";
+          html += '<a class="ico-btn sm" href="/api/attachments/' + encodeURIComponent(a.id) + '" download title="Download">' + ICO.download + "</a>";
+          html += "</div>";
+        });
+        html += "</div>";
+      }
+      html += "</div>";
+      reader.innerHTML = html;
+      return true;
+    } catch {
+      reader.innerHTML = '<div class="empty-reader"><strong>Could not load message</strong></div>';
+      return false;
+    }
+  }
+
+  /* 4. Inbox Multi-Select & Filter */
+  function syncBulkToolbar() {
+    const checks = Array.from(document.querySelectorAll(".row-check"));
+    const checked = checks.filter((c) => c.checked);
+    const defBar = document.getElementById("toolbar-default");
+    const bulkBar = document.getElementById("toolbar-bulk");
+    const countEl = document.getElementById("bulk-count");
+    const selectAll = document.getElementById("select-all-cb");
+    if (!defBar || !bulkBar) return;
+    if (checked.length > 0) {
+      defBar.style.display = "none";
+      bulkBar.style.display = "flex";
+      if (countEl) countEl.textContent = checked.length + " selected";
+    } else {
+      defBar.style.display = "flex";
+      bulkBar.style.display = "none";
+    }
+    if (selectAll) {
+      selectAll.checked = checks.length > 0 && checked.length === checks.length;
+      selectAll.indeterminate = checked.length > 0 && checked.length < checks.length;
+    }
+  }
+
+  function applyInboxFilter(kind) {
+    document.querySelectorAll(".filter-opt").forEach((b) => {
+      b.classList.toggle("active", b.dataset.inboxFilter === kind);
+    });
+    document.querySelectorAll("#inbox-msg-list .msg-row").forEach((row) => {
+      let show = true;
+      if (kind === "unread") show = row.dataset.unread === "1";
+      else if (kind === "starred") show = row.dataset.starred === "1";
+      else if (kind === "attachments") show = row.dataset.hasAtt === "1";
+      row.style.display = show ? "" : "none";
+    });
+  }
+
+  /* 5. Fantastical Natural-Language Parser + Month Calendar */
+  function parseNaturalEvent(raw) {
+    const text = (raw || "").trim();
+    const now = new Date();
+    const start = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 12, 0, 0);
+    let person = "";
+    let location = "";
+    let title = text || "Quick event";
+
+    const locM = text.match(/\bat\s+([A-Za-z0-9][A-Za-z0-9\s\-&/]{1,30})$/i);
+    if (locM) {
+      location = locM[1].trim();
+      title = title.replace(locM[0], "").trim();
+    }
+    const perM = text.match(/\bwith\s+([A-Z][a-z]+(?:\s+[A-Z][a-z]+)?)/);
+    if (perM) person = perM[1].trim();
+
+    if (/\btoday\b/i.test(text)) {
+      start.setDate(now.getDate());
+      title = title.replace(/\btoday\b/i, "").trim();
+    } else if (/\btomorrow\b/i.test(text)) {
+      start.setDate(now.getDate() + 1);
+      title = title.replace(/\btomorrow\b/i, "").trim();
+    }
+
+    const timeM = text.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/i);
+    if (timeM) {
+      let hr = parseInt(timeM[1], 10);
+      const min = timeM[2] ? parseInt(timeM[2], 10) : 0;
+      const ap = timeM[3].toLowerCase();
+      if (ap === "pm" && hr < 12) hr += 12;
+      if (ap === "am" && hr === 12) hr = 0;
+      start.setHours(hr, min, 0, 0);
+      title = title.replace(timeM[0], "").trim();
+    }
+
+    title = title.replace(/\s{2,}/g, " ").trim() || "Quick event";
+    const end = new Date(start.getTime() + 60 * 60 * 1000);
+    return { title, person, location, start, end };
+  }
+
+  function initFantasticalCalendar() {
+    const grid = document.getElementById("cal-month-grid");
+    const dataEl = document.getElementById("cal-events-data");
+    if (!grid || !dataEl) return;
+
+    let events = [];
+    try {
+      events = JSON.parse(dataEl.textContent || "[]");
+    } catch {
+      events = [];
+    }
+
+    // Seed month view around first event or current date
+    const anchor = events.length ? new Date(events[0].starts_at * 1000) : new Date();
+    let viewYear = anchor.getFullYear();
+    let viewMonth = anchor.getMonth();
+    let selectedDayKey = null;
+    const dotClasses = ["dot-blue", "dot-purple", "dot-green", "dot-amber"];
+
+    function dayKey(d) {
+      return d.getFullYear() + "-" + (d.getMonth() + 1) + "-" + d.getDate();
+    }
+
+    function renderGrid() {
+      const titleEl = document.getElementById("cal-month-title");
+      const first = new Date(viewYear, viewMonth, 1);
+      if (titleEl) {
+        titleEl.textContent = first.toLocaleDateString([], { month: "long", year: "numeric" });
+      }
+      const startDay = first.getDay();
+      const startDate = new Date(viewYear, viewMonth, 1 - startDay);
+      const todayK = dayKey(new Date());
+      let html = "";
+      for (let i = 0; i < 42; i++) {
+        const d = new Date(startDate.getFullYear(), startDate.getMonth(), startDate.getDate() + i);
+        const k = dayKey(d);
+        const other = d.getMonth() !== viewMonth ? " other-month" : "";
+        const isToday = k === todayK ? " today" : "";
+        const isSel = k === selectedDayKey ? " selected" : "";
+        const dayEvents = events.filter((e) => dayKey(new Date(e.starts_at * 1000)) === k);
+        const dots = dayEvents
+          .slice(0, 4)
+          .map((_, idx) => '<span class="cal-dot ' + dotClasses[idx % dotClasses.length] + '"></span>')
+          .join("");
+        html +=
+          '<div class="cal-day' + other + isToday + isSel + '" data-cal-day="' + k + '">' +
+          '<span class="cal-day-num">' + d.getDate() + "</span>" +
+          '<div class="cal-dots">' + dots + "</div></div>";
+      }
+      grid.innerHTML = html;
+    }
+
+    grid.addEventListener("click", (e) => {
+      const cell = e.target.closest("[data-cal-day]");
+      if (!cell) return;
+      selectedDayKey = cell.dataset.calDay;
+      renderGrid();
+      const showAll = document.getElementById("cal-show-all");
+      if (showAll) showAll.style.display = "inline";
+      document.querySelectorAll("#cal-agenda-list .agenda-item").forEach((item) => {
+        const k = dayKey(new Date(Number(item.dataset.startTs) * 1000));
+        item.style.display = k === selectedDayKey ? "" : "none";
+      });
+    });
+
+    const showAllBtn = document.getElementById("cal-show-all");
+    if (showAllBtn) {
+      showAllBtn.addEventListener("click", () => {
+        selectedDayKey = null;
+        showAllBtn.style.display = "none";
+        renderGrid();
+        document.querySelectorAll("#cal-agenda-list .agenda-item").forEach((it) => {
+          it.style.display = "";
         });
       });
     }
-    if (!onlyMailboxes) {
-      const actions = [
-        { label: "Compose new email", sub: "Action", href: "/compose" + (activeMailboxId ? "?mailbox_id=" + encodeURIComponent(activeMailboxId) : "") },
-        { label: "Go to Sent", sub: "Folder", href: "/inbox?folder=sent" + (activeMailboxId ? "&mailbox_id=" + encodeURIComponent(activeMailboxId) : "") },
-        { label: "Go to Drafts", sub: "Folder", href: "/inbox?folder=drafts" + (activeMailboxId ? "&mailbox_id=" + encodeURIComponent(activeMailboxId) : "") },
-        { label: "Go to Archive", sub: "Folder", href: "/inbox?folder=archive" + (activeMailboxId ? "&mailbox_id=" + encodeURIComponent(activeMailboxId) : "") },
-        { label: "Go to Trash", sub: "Folder", href: "/inbox?folder=trash" + (activeMailboxId ? "&mailbox_id=" + encodeURIComponent(activeMailboxId) : "") },
-        { label: "Open Contacts", sub: "Workspace", href: "/contacts" },
-        { label: "Open Calendar", sub: "Workspace", href: "/calendar" },
-        { label: "Open Drive", sub: "Workspace", href: "/drive" },
-        { label: "Open Settings & Security", sub: "Workspace", href: "/settings" },
-        { label: "Open Admin Console", sub: "Workspace", href: "/admin" },
-        { label: "Switch Theme: Light", sub: "Appearance", action: () => applyTheme("light") },
-        { label: "Switch Theme: Dark", sub: "Appearance", action: () => applyTheme("dark") },
-        { label: "Switch Theme: System", sub: "Appearance", action: () => applyTheme("system") },
-      ];
-      items.push(...actions);
-    }
-    return needle
-      ? items.filter((it) => (it.label + " " + it.sub).toLowerCase().includes(needle))
-      : items;
-  }
 
-  let currentPaletteItems = [];
-  function runPaletteItem(it) {
-    closeModals();
-    if (it.action) it.action();
-    else if (it.href) navigateSmooth(it.href, true);
-  }
+    const prev = document.getElementById("cal-prev");
+    const next = document.getElementById("cal-next");
+    const today = document.getElementById("cal-today");
+    if (prev) prev.onclick = () => { viewMonth--; if (viewMonth < 0) { viewMonth = 11; viewYear--; } renderGrid(); };
+    if (next) next.onclick = () => { viewMonth++; if (viewMonth > 11) { viewMonth = 0; viewYear++; } renderGrid(); };
+    if (today) today.onclick = () => { const n = new Date(); viewYear = n.getFullYear(); viewMonth = n.getMonth(); renderGrid(); };
 
-  function renderPalette() {
-    if (!paletteResults) return;
-    paletteResults.innerHTML = "";
-    if (!currentPaletteItems.length) {
-      paletteResults.innerHTML = "<div class='muted' style='padding:12px'>No matching accounts or commands.</div>";
-      return;
-    }
-    let activeEl = null;
-    currentPaletteItems.forEach((it, idx) => {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "palette-item" + (idx === paletteIdx ? " active" : "");
-      btn.setAttribute("role", "option");
-      btn.setAttribute("aria-selected", idx === paletteIdx ? "true" : "false");
-      btn.innerHTML = "<span></span><span class='muted'></span>";
-      btn.children[0].textContent = it.label;
-      btn.children[1].textContent = it.sub;
-      btn.addEventListener("mouseenter", () => {
-        if (paletteIdx !== idx) {
-          paletteIdx = idx;
-          paletteResults.querySelectorAll(".palette-item").forEach((el, i) => {
-            el.classList.toggle("active", i === paletteIdx);
-            el.setAttribute("aria-selected", i === paletteIdx ? "true" : "false");
+    // Natural Language Quick-Add
+    const nlInput = document.getElementById("fan-nl-input");
+    const nlForm = document.getElementById("fan-nl-form");
+    const focusBtn = document.getElementById("cal-focus-nl");
+    if (focusBtn && nlInput) focusBtn.onclick = () => nlInput.focus();
+    if (nlInput) {
+      const updateTokens = () => {
+        const p = parseNaturalEvent(nlInput.value);
+        const tEl = document.getElementById("tok-title");
+        const pWrap = document.getElementById("tok-person-wrap");
+        const pEl = document.getElementById("tok-person");
+        const tmEl = document.getElementById("tok-time");
+        const lWrap = document.getElementById("tok-loc-wrap");
+        const lEl = document.getElementById("tok-loc");
+        if (tEl) tEl.textContent = p.title;
+        if (pWrap && pEl) {
+          pWrap.style.display = p.person ? "inline-flex" : "none";
+          pEl.textContent = p.person;
+        }
+        if (tmEl) {
+          tmEl.textContent = p.start.toLocaleString([], {
+            weekday: "short",
+            month: "short",
+            day: "numeric",
+            hour: "numeric",
+            minute: "2-digit",
           });
         }
+        if (lWrap && lEl) {
+          lWrap.style.display = p.location ? "inline-flex" : "none";
+          lEl.textContent = p.location;
+        }
+      };
+      nlInput.addEventListener("input", updateTokens);
+      updateTokens();
+    }
+    if (nlForm && nlInput) {
+      nlForm.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        if (!nlInput.value.trim()) return;
+        const p = parseNaturalEvent(nlInput.value);
+        const res = await fetch("/api/calendar/events", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: p.title,
+            location: p.location || null,
+            starts_at: Math.floor(p.start.getTime() / 1000),
+            ends_at: Math.floor(p.end.getTime() / 1000),
+            all_day: false,
+          }),
+        });
+        if (res.ok) {
+          toast("Event added: " + p.title);
+          pjaxNavigate("/calendar");
+        } else {
+          toast("Could not add event");
+        }
       });
-      btn.addEventListener("click", () => runPaletteItem(it));
-      if (idx === paletteIdx) activeEl = btn;
-      paletteResults.appendChild(btn);
-    });
-    if (activeEl) activeEl.scrollIntoView({ block: "nearest" });
+    }
+
+    renderGrid();
   }
+
+  /* 6. Full CRM Contacts Workspace (P4) */
+  function initCrmContacts() {
+    const rowsEl = document.getElementById("crm-rows");
+    if (!rowsEl) return;
+
+    const starredSet = new Set(JSON.parse(localStorage.getItem("mg_starred_contacts") || "[]"));
+    const saveStarred = () => localStorage.setItem("mg_starred_contacts", JSON.stringify(Array.from(starredSet)));
+
+    function syncStars() {
+      rowsEl.querySelectorAll("[data-crm-star]").forEach((btn) => {
+        btn.classList.toggle("starred", starredSet.has(btn.dataset.crmStar));
+      });
+    }
+    syncStars();
+
+    let activeFilter = "all";
+    function filterRows() {
+      const q = (document.getElementById("crm-search-input")?.value || "").trim().toLowerCase();
+      rowsEl.querySelectorAll(".crm-row").forEach((row) => {
+        let ok = true;
+        if (activeFilter === "starred") ok = starredSet.has(row.dataset.crmId);
+        else if (activeFilter.startsWith("org:")) ok = row.dataset.crmOrg === activeFilter.slice(4);
+        if (ok && q) {
+          const hay = (row.dataset.crmName + " " + row.dataset.crmEmail + " " + row.dataset.crmOrg).toLowerCase();
+          ok = hay.includes(q);
+        }
+        row.style.display = ok ? "" : "none";
+      });
+    }
+
+    document.querySelectorAll("[data-crm-filter]").forEach((btn) => {
+      btn.onclick = () => {
+        activeFilter = btn.dataset.crmFilter;
+        document.querySelectorAll("[data-crm-filter]").forEach((b) => b.classList.toggle("active", b === btn));
+        filterRows();
+      };
+    });
+    const searchEl = document.getElementById("crm-search-input");
+    if (searchEl) searchEl.addEventListener("input", filterRows);
+
+    function selectContact(row) {
+      rowsEl.querySelectorAll(".crm-row").forEach((r) => r.classList.toggle("active", r === row));
+      const body = document.getElementById("crm-inspector-body");
+      if (!body) return;
+      body.dataset.activeId = row.dataset.crmId;
+      const av = document.getElementById("crm-det-avatar");
+      if (av) {
+        av.className = "avatar lg " + row.dataset.crmTone;
+        av.textContent = row.dataset.crmInit;
+      }
+      document.getElementById("crm-det-name").textContent = row.dataset.crmName;
+      document.getElementById("crm-det-org").textContent = row.dataset.crmOrg || "";
+      document.getElementById("crm-det-email-link").href = "/compose?to=" + encodeURIComponent(row.dataset.crmEmail || "");
+      document.getElementById("crm-ed-name").value = row.dataset.crmName || "";
+      document.getElementById("crm-ed-email").value = row.dataset.crmEmail || "";
+      document.getElementById("crm-ed-phone").value = row.dataset.crmPhone || "";
+      document.getElementById("crm-ed-org").value = row.dataset.crmOrg || "";
+      document.getElementById("crm-ed-notes").value = row.dataset.crmNotes || "";
+      const st = document.getElementById("crm-save-status");
+      if (st) st.textContent = "";
+    }
+
+    function syncCrmBulk() {
+      const checked = Array.from(rowsEl.querySelectorAll(".crm-check:checked"));
+      const bar = document.getElementById("crm-bulk-bar");
+      const cnt = document.getElementById("crm-bulk-count");
+      if (!bar) return;
+      bar.classList.toggle("open", checked.length > 0);
+      if (cnt) cnt.textContent = checked.length + " selected";
+    }
+
+    rowsEl.addEventListener("click", (e) => {
+      const star = e.target.closest("[data-crm-star]");
+      if (star) {
+        e.stopPropagation();
+        const id = star.dataset.crmStar;
+        if (starredSet.has(id)) starredSet.delete(id);
+        else starredSet.add(id);
+        saveStarred();
+        syncStars();
+        filterRows();
+        return;
+      }
+      if (e.target.closest(".row-check-wrap")) {
+        syncCrmBulk();
+        return;
+      }
+      const row = e.target.closest(".crm-row");
+      if (row) selectContact(row);
+    });
+
+    const copyBtn = document.getElementById("crm-det-copy");
+    if (copyBtn) {
+      copyBtn.onclick = () => {
+        const em = document.getElementById("crm-ed-email")?.value;
+        if (em && navigator.clipboard) {
+          navigator.clipboard.writeText(em);
+          toast("Copied " + em);
+        }
+      };
+    }
+
+    const delBtn = document.getElementById("crm-det-delete");
+    if (delBtn) {
+      delBtn.onclick = async () => {
+        const id = document.getElementById("crm-inspector-body")?.dataset.activeId;
+        if (!id) return;
+        const r = await fetch("/api/contacts/" + encodeURIComponent(id), { method: "DELETE" });
+        if (r.ok) {
+          toast("Contact deleted");
+          pjaxNavigate("/contacts");
+        }
+      };
+    }
+
+    const editForm = document.getElementById("crm-edit-form");
+    if (editForm) {
+      editForm.onsubmit = async (e) => {
+        e.preventDefault();
+        const id = document.getElementById("crm-inspector-body")?.dataset.activeId;
+        if (!id) return;
+        const payload = {
+          full_name: document.getElementById("crm-ed-name").value,
+          email: document.getElementById("crm-ed-email").value || null,
+          phone: document.getElementById("crm-ed-phone").value || null,
+          organization: document.getElementById("crm-ed-org").value || null,
+          notes: document.getElementById("crm-ed-notes").value || null,
+        };
+        const r = await fetch("/api/contacts/" + encodeURIComponent(id), {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(payload),
+        });
+        if (r.ok) {
+          const st = document.getElementById("crm-save-status");
+          if (st) st.textContent = "Saved";
+          toast("Contact updated");
+          pjaxNavigate("/contacts");
+        }
+      };
+    }
+
+    const bulkEmail = document.getElementById("crm-bulk-email");
+    if (bulkEmail) {
+      bulkEmail.onclick = () => {
+        const emails = Array.from(rowsEl.querySelectorAll(".crm-check:checked"))
+          .map((c) => c.closest(".crm-row")?.dataset.crmEmail)
+          .filter(Boolean);
+        if (emails.length) window.location.href = "/compose?to=" + encodeURIComponent(emails.join(", "));
+      };
+    }
+    const bulkDel = document.getElementById("crm-bulk-delete");
+    if (bulkDel) {
+      bulkDel.onclick = async () => {
+        const ids = Array.from(rowsEl.querySelectorAll(".crm-check:checked")).map((c) => c.dataset.crmCheck);
+        await Promise.all(ids.map((id) => fetch("/api/contacts/" + encodeURIComponent(id), { method: "DELETE" })));
+        toast("Deleted " + ids.length + " contact(s)");
+        pjaxNavigate("/contacts");
+      };
+    }
+
+    const createForm = document.getElementById("create-contact-form");
+    if (createForm) {
+      createForm.onsubmit = async (e) => {
+        e.preventDefault();
+        const fd = new FormData(createForm);
+        const r = await fetch("/api/contacts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            full_name: fd.get("full_name"),
+            email: fd.get("email") || null,
+            phone: fd.get("phone") || null,
+            organization: fd.get("organization") || null,
+          }),
+        });
+        if (r.ok) {
+          toast("Contact created");
+          pjaxNavigate("/contacts");
+        }
+      };
+    }
+  }
+
+  /* 7. Drive D2 + D3 Grid/List + Filter + Upload */
+  function initDrive() {
+    const drop = document.getElementById("drive-dropzone");
+    if (!drop) return;
+    const savedView = localStorage.getItem("mg_drive_view") || "grid";
+    drop.dataset.view = savedView;
+    document.querySelectorAll("[data-drive-view]").forEach((b) => {
+      b.classList.toggle("active", b.dataset.driveView === savedView);
+      b.onclick = () => {
+        const v = b.dataset.driveView;
+        localStorage.setItem("mg_drive_view", v);
+        drop.dataset.view = v;
+        document.querySelectorAll("[data-drive-view]").forEach((x) => x.classList.toggle("active", x === b));
+      };
+    });
+    document.querySelectorAll("[data-drive-filter]").forEach((b) => {
+      b.onclick = () => {
+        const cat = b.dataset.driveFilter;
+        document.querySelectorAll("[data-drive-filter]").forEach((x) => x.classList.toggle("active", x === b));
+        drop.querySelectorAll("[data-drive-item]").forEach((item) => {
+          item.style.display = cat === "all" || item.dataset.driveCat === cat ? "" : "none";
+        });
+      };
+    });
+    async function uploadFile(file) {
+      if (!file) return;
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let bin = "";
+      for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+      const r = await fetch("/api/drive/files", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          filename: file.name,
+          content_type: file.type || "application/octet-stream",
+          content_base64: btoa(bin),
+        }),
+      });
+      if (r.ok) {
+        toast("Uploaded " + file.name);
+        pjaxNavigate("/drive");
+      } else {
+        toast("Upload failed");
+      }
+    }
+    const fileInput = document.getElementById("drive-file-input");
+    const upBtn = document.getElementById("drive-upload-btn");
+    if (upBtn && fileInput) upBtn.onclick = () => fileInput.click();
+    if (fileInput) fileInput.onchange = () => uploadFile(fileInput.files[0]);
+    drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("dragover"); });
+    drop.addEventListener("dragleave", () => drop.classList.remove("dragover"));
+    drop.addEventListener("drop", (e) => {
+      e.preventDefault();
+      drop.classList.remove("dragover");
+      if (e.dataTransfer.files[0]) uploadFile(e.dataTransfer.files[0]);
+    });
+  }
+
+  /* 8. Admin Branding & Logo Upload */
+  function initAdmin() {
+    const form = document.getElementById("branding-form");
+    if (form) {
+      form.onsubmit = async (e) => {
+        e.preventDefault();
+        const fd = new FormData(form);
+        const r = await fetch("/api/admin/domains/dom_demo/branding", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            app_name: fd.get("app_name") || null,
+            accent_color: fd.get("accent_color") || null,
+          }),
+        });
+        if (r.ok) toast("Branding saved");
+      };
+    }
+    const logoInput = document.getElementById("logo-file-input");
+    if (logoInput) {
+      logoInput.onchange = async () => {
+        const f = logoInput.files[0];
+        if (!f) return;
+        const r = await fetch("/api/admin/domains/dom_demo/logo", {
+          method: "POST",
+          headers: { "Content-Type": f.type || "image/png" },
+          body: await f.arrayBuffer(),
+        });
+        if (r.ok) {
+          toast("Logo uploaded");
+          pjaxNavigate("/admin");
+        }
+      };
+    }
+  }
+
+  /* 9. Lightbox */
+  async function openLightbox(url, name, mime) {
+    const lb = document.getElementById("lightbox");
+    const stage = document.getElementById("lightbox-stage");
+    const title = document.getElementById("lightbox-title");
+    const dl = document.getElementById("lightbox-download");
+    if (!lb || !stage) return;
+    title.textContent = name || "Preview";
+    dl.href = url.replace("?disposition=inline", "");
+    stage.innerHTML = '<span style="color:#9aa0ab">Loading…</span>';
+    lb.classList.add("open");
+    if ((mime || "").startsWith("image/")) {
+      stage.innerHTML = '<img src="' + esc(url) + '" alt="' + esc(name) + '">';
+    } else {
+      try {
+        const res = await fetch(url);
+        const txt = await res.text();
+        stage.innerHTML = "<pre>" + esc(txt) + "</pre>";
+      } catch {
+        stage.innerHTML = '<span style="color:#f87171">Preview unavailable</span>';
+      }
+    }
+  }
+
+  /* 10. Command Palette & Search Modal */
+  let paletteIdx = 0;
+  let paletteItems = [];
 
   async function openPalette() {
-    if (!paletteModal) return;
-    closeModals();
-    paletteModal.classList.add("open");
-    const mbs = await loadMailboxes();
-    paletteIdx = 0;
-    currentPaletteItems = buildPaletteItems(mbs, "");
-    renderPalette();
-    paletteInput.value = "";
-    paletteInput.focus();
-  }
+    const m = document.getElementById("palette-modal");
+    const inp = document.getElementById("palette-input");
+    const res = document.getElementById("palette-results");
+    if (!m || !inp || !res) return;
+    m.classList.add("open");
+    inp.value = "";
+    inp.focus();
 
-  if (paletteInput && paletteModal) {
-    paletteInput.addEventListener("input", async () => {
-      const mbs = await loadMailboxes();
-      paletteIdx = 0;
-      currentPaletteItems = buildPaletteItems(mbs, paletteInput.value);
-      renderPalette();
-    });
-    paletteModal.addEventListener("keydown", (e) => {
-      if (!paletteModal.classList.contains("open")) return;
-      const len = currentPaletteItems.length;
-      if (e.key === "ArrowDown" && len > 0) {
-        e.preventDefault();
-        paletteIdx = (paletteIdx + 1) % len;
-        renderPalette();
-      } else if (e.key === "ArrowUp" && len > 0) {
-        e.preventDefault();
-        paletteIdx = (paletteIdx - 1 + len) % len;
-        renderPalette();
-      } else if (e.key === "Enter" && currentPaletteItems[paletteIdx]) {
-        e.preventDefault();
-        runPaletteItem(currentPaletteItems[paletteIdx]);
-      }
-    });
-  }
-
-  /* 6. Dual-Scope Search Overlay (Cmd+F Current Account vs Cmd+Shift+F Global) */
-  const searchModal = document.getElementById("search-modal");
-  const searchInput = document.getElementById("search-overlay-input");
-  const searchScopeLabel = document.getElementById("search-scope-pill");
-  const searchResultsEl = document.getElementById("search-overlay-results");
-  let searchScopeMailbox = "";
-  let searchTimer = null;
-  let searchIdx = -1;
-
-  function openSearchOverlay(globalMode) {
-    if (!searchModal) return;
-    closeModals();
-    searchScopeMailbox = globalMode ? "" : (document.body.dataset.mailboxId || activeMailboxId);
-    const addr = document.body.dataset.mailboxAddress || activeMailboxAddr;
-    if (searchScopeLabel) {
-      searchScopeLabel.textContent = searchScopeMailbox ? "In: " + addr : "All Accounts";
+    let mailboxes = [];
+    try {
+      const r = await fetch("/api/mailboxes");
+      const d = await r.json();
+      mailboxes = d.mailboxes || [];
+    } catch {
+      mailboxes = [];
     }
-    searchIdx = -1;
-    searchModal.classList.add("open");
-    searchInput.focus();
-    searchInput.select();
+    const base = [
+      { label: "All Mailboxes", sub: "Unified inbox", href: "/inbox?folder=inbox" },
+      ...mailboxes.map((mb) => ({
+        label: mb.address,
+        sub: "Switch mailbox",
+        href: "/inbox?folder=inbox&mailbox_id=" + encodeURIComponent(mb.id),
+      })),
+      { label: "Compose new message", sub: "Action", href: "/compose" },
+      { label: "Contacts", sub: "Workspace", href: "/contacts" },
+      { label: "Calendar", sub: "Workspace", href: "/calendar" },
+      { label: "Drive", sub: "Workspace", href: "/drive" },
+      { label: "Settings", sub: "Preferences", href: "/settings" },
+    ];
+    const render = () => {
+      const q = inp.value.trim().toLowerCase().replace(/^[@>]/, "");
+      paletteItems = base.filter((it) => (it.label + " " + it.sub).toLowerCase().includes(q));
+      if (paletteIdx >= paletteItems.length) paletteIdx = 0;
+      res.innerHTML = paletteItems
+        .map(
+          (it, idx) =>
+            '<button type="button" class="modal-item' +
+            (idx === paletteIdx ? " focused" : "") +
+            '" data-pal-idx="' +
+            idx +
+            '"><span>' +
+            esc(it.label) +
+            '</span><span class="drive-file-meta">' +
+            esc(it.sub) +
+            "</span></button>"
+        )
+        .join("");
+    };
+    inp.oninput = () => { paletteIdx = 0; render(); };
+    inp.onkeydown = (e) => {
+      if (e.key === "ArrowDown") { e.preventDefault(); paletteIdx = (paletteIdx + 1) % Math.max(1, paletteItems.length); render(); }
+      else if (e.key === "ArrowUp") { e.preventDefault(); paletteIdx = (paletteIdx - 1 + paletteItems.length) % Math.max(1, paletteItems.length); render(); }
+      else if (e.key === "Enter" && paletteItems[paletteIdx]) { e.preventDefault(); m.classList.remove("open"); pjaxNavigate(paletteItems[paletteIdx].href); }
+      else if (e.key === "Escape") m.classList.remove("open");
+    };
+    res.onclick = (e) => {
+      const b = e.target.closest("[data-pal-idx]");
+      if (b && paletteItems[Number(b.dataset.palIdx)]) {
+        m.classList.remove("open");
+        pjaxNavigate(paletteItems[Number(b.dataset.palIdx)].href);
+      }
+    };
+    render();
   }
 
-  function highlightSearchRow() {
-    if (!searchResultsEl) return;
-    const rows = searchResultsEl.querySelectorAll(".palette-item");
-    rows.forEach((el, i) => {
-      const on = i === searchIdx;
-      el.classList.toggle("active", on);
-      if (on) el.scrollIntoView({ block: "nearest" });
-    });
+  let searchGlobal = false;
+  function openSearchModal(globalMode) {
+    searchGlobal = !!globalMode;
+    const m = document.getElementById("search-modal");
+    const inp = document.getElementById("search-modal-input");
+    const badge = document.getElementById("search-scope-badge");
+    const res = document.getElementById("search-modal-results");
+    if (!m || !inp || !res) return;
+    if (badge) badge.textContent = searchGlobal ? "All accounts" : "Current account";
+    m.classList.add("open");
+    inp.value = "";
+    inp.focus();
+    res.innerHTML = '<div class="empty-reader"><span>Type to search messages…</span></div>';
+    let timer = null;
+    inp.oninput = () => {
+      clearTimeout(timer);
+      const q = inp.value.trim();
+      if (!q) return;
+      timer = setTimeout(async () => {
+        const mb = !searchGlobal ? document.body.dataset.mailboxId : "";
+        const url = "/api/search?q=" + encodeURIComponent(q) + (mb ? "&mailbox_id=" + encodeURIComponent(mb) : "");
+        const r = await fetch(url);
+        const d = await r.json();
+        const items = d.items || [];
+        res.innerHTML = items.length
+          ? items
+              .map(
+                (it) =>
+                  '<a class="modal-item" href="/messages/' +
+                  encodeURIComponent(it.id) +
+                  '"><span>' +
+                  esc(it.subject) +
+                  '</span><span class="drive-file-meta">' +
+                  esc(it.sender_address || "") +
+                  "</span></a>"
+              )
+              .join("")
+          : '<div class="empty-reader"><span>No matches</span></div>';
+      }, 160);
+    };
   }
 
-  async function runOverlaySearch() {
-    if (!searchResultsEl) return;
-    const q = (searchInput.value || "").trim();
-    searchIdx = -1;
-    if (!q) {
-      searchResultsEl.innerHTML = "<div class='muted' style='padding:12px'>Type to search messages. Press Enter for full results page.</div>";
+  /* 11. Zero-Flash PJAX Navigation */
+  async function pjaxNavigate(href, push = true) {
+    const bar = document.getElementById("nav-progress");
+    if (bar) { bar.classList.remove("done"); bar.classList.add("active"); }
+    try {
+      const res = await fetch(href, { headers: { "X-Requested-With": "pjax" } });
+      if (!res.ok) { window.location.href = href; return; }
+      const html = await res.text();
+      const doc = new DOMParser().parseFromString(html, "text/html");
+      const newArea = doc.querySelector(".workspace-area");
+      const curArea = document.querySelector(".workspace-area");
+      const newSidebar = doc.querySelector(".sidebar");
+      const curSidebar = document.querySelector(".sidebar");
+      if (!newArea || !curArea) { window.location.href = href; return; }
+
+      // Preserve existing AI sidebar DOM if open
+      const curAi = document.getElementById("ai-sidebar");
+      curArea.innerHTML = newArea.innerHTML;
+      const replacedAi = document.getElementById("ai-sidebar");
+      if (curAi && replacedAi) replacedAi.replaceWith(curAi);
+
+      if (newSidebar && curSidebar) curSidebar.innerHTML = newSidebar.innerHTML;
+      document.title = doc.title;
+      document.body.dataset.mailboxId = doc.body.dataset.mailboxId || "";
+      document.body.dataset.mailboxAddress = doc.body.dataset.mailboxAddress || "";
+      if (push) history.pushState({}, "", href);
+      applyTheme();
+      initPage();
+    } catch {
+      window.location.href = href;
+    } finally {
+      if (bar) {
+        bar.classList.add("done");
+        setTimeout(() => bar.classList.remove("active", "done"), 220);
+      }
+    }
+  }
+
+  function initPage() {
+    formatTimestamps();
+    syncBulkToolbar();
+    initFantasticalCalendar();
+    initCrmContacts();
+    initDrive();
+    initAdmin();
+  }
+
+  /* Global Delegated Event Listeners */
+  document.addEventListener("click", async (e) => {
+    // Theme chips
+    const themeBtn = e.target.closest("[data-set-theme]");
+    if (themeBtn) {
+      applyTheme(themeBtn.dataset.setTheme);
       return;
     }
-    const url = "/api/search?q=" + encodeURIComponent(q) + (searchScopeMailbox ? "&mailbox_id=" + encodeURIComponent(searchScopeMailbox) : "");
-    const res = await fetch(url);
-    if (!res.ok) return;
-    const data = await res.json();
-    const items = data.items || [];
-    searchResultsEl.innerHTML = "";
-    if (!items.length) {
-      searchResultsEl.innerHTML = "<div class='muted' style='padding:12px'>No matching messages found.</div>";
+
+    // Sidebar toggle
+    if (e.target.closest("[data-sidebar-toggle]")) {
+      if (window.innerWidth <= 780) document.body.classList.toggle("drawer-open");
+      else document.body.classList.toggle("sidebar-collapsed");
       return;
     }
-    items.slice(0, 12).forEach((m) => {
-      const a = document.createElement("a");
-      a.className = "palette-item";
-      a.href = "/messages/" + encodeURIComponent(m.id);
-      a.innerHTML = "<span><strong></strong> — <span class='muted'></span></span><span class='muted tabular'></span>";
-      a.querySelector("strong").textContent = m.subject;
-      a.querySelector("span.muted").textContent = m.sender_name;
-      a.children[1].textContent = formatTime(m.received_at);
-      searchResultsEl.appendChild(a);
-    });
-  }
 
-  if (searchInput && searchModal) {
-    searchInput.addEventListener("input", () => {
-      clearTimeout(searchTimer);
-      searchTimer = setTimeout(runOverlaySearch, 160);
-    });
-    searchModal.addEventListener("keydown", (e) => {
-      if (!searchModal.classList.contains("open")) return;
-      const rows = searchResultsEl ? searchResultsEl.querySelectorAll(".palette-item") : [];
-      if (e.key === "ArrowDown" && rows.length > 0) {
-        e.preventDefault();
-        searchIdx = (searchIdx + 1) % rows.length;
-        highlightSearchRow();
-      } else if (e.key === "ArrowUp" && rows.length > 0) {
-        e.preventDefault();
-        searchIdx = searchIdx <= 0 ? rows.length - 1 : searchIdx - 1;
-        highlightSearchRow();
-      } else if (e.key === "Enter") {
-        e.preventDefault();
-        if (searchIdx >= 0 && rows[searchIdx]) {
-          const href = rows[searchIdx].getAttribute("href");
-          closeModals();
-          if (href) navigateSmooth(href, true);
-        } else {
-          const q = encodeURIComponent(searchInput.value.trim());
-          const mb = searchScopeMailbox ? "&mailbox_id=" + encodeURIComponent(searchScopeMailbox) : "";
-          closeModals();
-          navigateSmooth("/search?q=" + q + mb, true);
-        }
-      }
-    });
-  }
-
-  /* 7. Full-Screen Lightbox Attachment Carousel */
-  const lightbox = document.getElementById("lightbox-modal");
-  const lightboxTitle = document.getElementById("lightbox-title");
-  const lightboxBody = document.getElementById("lightbox-body");
-  const lightboxDownload = document.getElementById("lightbox-download");
-  let lightboxItems = [];
-  let lightboxIdx = 0;
-
-  async function showLightboxItem(idx) {
-    if (!lightboxItems.length) return;
-    lightboxIdx = (idx + lightboxItems.length) % lightboxItems.length;
-    const item = lightboxItems[lightboxIdx];
-    lightboxTitle.textContent = item.name + " (" + formatBytes(item.size) + ")";
-    lightboxDownload.href = item.downloadUrl;
-    lightboxBody.innerHTML = "<div class='muted'>Loading preview...</div>";
-    const ct = (item.type || "").toLowerCase();
-    if (ct.startsWith("image/") && !ct.includes("svg")) {
-      const img = document.createElement("img");
-      img.src = item.inlineUrl;
-      img.alt = item.name;
-      lightboxBody.innerHTML = "";
-      lightboxBody.appendChild(img);
-    } else if (ct === "application/pdf") {
-      const frame = document.createElement("iframe");
-      frame.src = item.inlineUrl;
-      frame.title = item.name;
-      lightboxBody.innerHTML = "";
-      lightboxBody.appendChild(frame);
-    } else if (ct.startsWith("text/") || ct === "application/json") {
-      const res = await fetch(item.inlineUrl);
-      const txt = res.ok ? await res.text() : "Preview unavailable.";
-      const pre = document.createElement("pre");
-      pre.textContent = txt.slice(0, 200000);
-      lightboxBody.innerHTML = "";
-      lightboxBody.appendChild(pre);
-    } else if (ct.startsWith("audio/")) {
-      const aud = document.createElement("audio");
-      aud.controls = true;
-      aud.src = item.inlineUrl;
-      lightboxBody.innerHTML = "";
-      lightboxBody.appendChild(aud);
-    } else if (ct.startsWith("video/")) {
-      const vid = document.createElement("video");
-      vid.controls = true;
-      vid.src = item.inlineUrl;
-      vid.style.maxWidth = "100%";
-      lightboxBody.innerHTML = "";
-      lightboxBody.appendChild(vid);
-    } else {
-      lightboxBody.innerHTML = "<div class='muted'>Inline preview is not available for this file type. Use Download above.</div>";
+    // User avatar popover
+    const userBtn = e.target.closest("#user-menu-btn");
+    const userPop = document.getElementById("user-menu-popover");
+    if (userBtn && userPop) {
+      e.stopPropagation();
+      userPop.classList.toggle("open");
+      return;
     }
-  }
-
-  document.addEventListener("click", (e) => {
-    const prevBtn = e.target.closest("[data-preview-url]");
-    if (prevBtn && lightbox) {
-      e.preventDefault();
-      const all = Array.from(document.querySelectorAll("[data-preview-url]"));
-      lightboxItems = all.map((el) => ({
-        name: el.dataset.previewName || "file",
-        type: el.dataset.previewType || "application/octet-stream",
-        size: el.dataset.previewSize || "0",
-        inlineUrl: el.dataset.previewUrl,
-        downloadUrl: el.dataset.downloadUrl || el.dataset.previewUrl,
-      }));
-      const idx = all.indexOf(prevBtn);
-      closeModals();
-      lightbox.classList.add("open");
-      showLightboxItem(idx >= 0 ? idx : 0);
+    if (userPop && !e.target.closest("#user-menu-popover")) {
+      userPop.classList.remove("open");
     }
-    if (e.target.closest("#lightbox-prev")) showLightboxItem(lightboxIdx - 1);
-    if (e.target.closest("#lightbox-next")) showLightboxItem(lightboxIdx + 1);
-    if (e.target.closest("[data-close-modal]")) closeModals();
-    if (e.target.classList.contains("modal-backdrop")) closeModals();
-    if (e.target.closest("[data-open-palette]")) openPalette();
-    if (e.target.closest("[data-open-search-local]")) openSearchOverlay(false);
-    if (e.target.closest("[data-open-search-global]")) openSearchOverlay(true);
-  });
 
-  function closeModals() {
-    document.querySelectorAll(".modal-backdrop.open").forEach((m) => m.classList.remove("open"));
-  }
+    // Inbox filter popover
+    const fltBtn = e.target.closest("#inbox-filter-btn");
+    const fltPop = document.getElementById("inbox-filter-popover");
+    if (fltBtn && fltPop) {
+      e.stopPropagation();
+      fltPop.classList.toggle("open");
+      return;
+    }
+    const fltOpt = e.target.closest("[data-inbox-filter]");
+    if (fltOpt) {
+      applyInboxFilter(fltOpt.dataset.inboxFilter);
+      if (fltPop) fltPop.classList.remove("open");
+      return;
+    }
+    if (fltPop && !e.target.closest("#inbox-filter-popover")) {
+      fltPop.classList.remove("open");
+    }
 
-  /* 8. Global Keyboard Shortcuts */
-  document.addEventListener("keydown", (e) => {
-    const mod = e.metaKey || e.ctrlKey;
-    if (mod && e.key.toLowerCase() === "k") {
-      e.preventDefault();
+    // AI Assistant controls
+    if (e.target.closest("#ai-toggle-btn") || e.target.closest("#reader-ask-ai")) {
+      document.body.classList.toggle("ai-open");
+      if (!document.body.classList.contains("ai-open")) document.body.classList.remove("ai-expanded");
+      return;
+    }
+    if (e.target.closest("#ai-open-for-msg")) {
+      const b = e.target.closest("#ai-open-for-msg");
+      setAiContext(b.dataset.msgId, b.dataset.msgSubject);
+      document.body.classList.add("ai-open");
+      return;
+    }
+    if (e.target.closest("#ai-expand-btn")) {
+      document.body.classList.toggle("ai-expanded");
+      return;
+    }
+    if (e.target.closest("#ai-close-btn")) {
+      document.body.classList.remove("ai-open", "ai-expanded");
+      return;
+    }
+    if (e.target.closest("#ai-ctx-clear")) {
+      setAiContext(null, null);
+      return;
+    }
+    const aiCard = e.target.closest("[data-ai-prompt]");
+    if (aiCard) {
+      sendAiPrompt(aiCard.dataset.aiPrompt);
+      return;
+    }
+
+    // Palette & Search modal triggers
+    if (e.target.closest("[data-open-palette]")) {
+      if (userPop) userPop.classList.remove("open");
       openPalette();
       return;
     }
-    if (mod && e.shiftKey && e.key.toLowerCase() === "f") {
-      e.preventDefault();
-      openSearchOverlay(true);
+    if (e.target.closest("[data-open-search-local]")) {
+      openSearchModal(false);
       return;
     }
-    if (mod && !e.shiftKey && e.key.toLowerCase() === "f") {
-      if (searchModal && searchModal.classList.contains("open") && document.activeElement === searchInput) {
-        closeModals();
-        return; // Second Cmd+F passes through to browser native find
-      }
-      e.preventDefault();
-      openSearchOverlay(false);
+    if (e.target.closest("#search-scope-toggle")) {
+      openSearchModal(!searchGlobal);
       return;
     }
-    if (e.key === "Escape") {
-      closeModals();
-      setDrawer(false);
-      return;
-    }
-    if (lightbox && lightbox.classList.contains("open")) {
-      if (e.key === "ArrowLeft") showLightboxItem(lightboxIdx - 1);
-      if (e.key === "ArrowRight") showLightboxItem(lightboxIdx + 1);
-    }
-    const tag = (document.activeElement && document.activeElement.tagName) || "";
-    if (!mod && !["INPUT", "TEXTAREA", "SELECT"].includes(tag) && e.key === "c") {
-      window.location.href = "/compose" + (activeMailboxId ? "?mailbox_id=" + encodeURIComponent(activeMailboxId) : "");
-    }
-  });
 
-  /* 9. 3-Pane Live Reader on Wide Desktop (/inbox) */
-  const readerPane = document.getElementById("live-reader");
-  async function loadMessageIntoReader(msgId, allowImages) {
-    const readerPane = document.getElementById("live-reader");
-    if (!readerPane) return;
-    readerPane.innerHTML = "<div class='muted'>Loading message...</div>";
-    const res = await fetch("/api/messages/" + encodeURIComponent(msgId) + (allowImages ? "?images=1" : ""));
-    if (!res.ok) {
-      readerPane.innerHTML = "<div class='muted'>Unable to load message.</div>";
+    // Generic modals
+    const openM = e.target.closest("[data-open-modal]");
+    if (openM) {
+      document.getElementById(openM.dataset.openModal)?.classList.add("open");
       return;
     }
-    const d = await res.json();
-    const s = d.summary;
-    const trusted = getTrustedSenders().includes((s.sender_address || "").toLowerCase());
-    if (!allowImages && d.blocked_remote_images > 0 && trusted) {
-      return loadMessageIntoReader(msgId, true);
+    const closeM = e.target.closest("[data-close-modal]");
+    if (closeM) {
+      document.getElementById(closeM.dataset.closeModal)?.classList.remove("open");
+      return;
     }
-    let html = "<div class='card card-pad'>";
-    html += "<div class='action-toolbar'>";
-    html += "<a class='btn btn-primary' href='/compose?reply_to=" + encodeURIComponent(s.id) + "'>Reply</a>";
-    html += "<button type='button' class='icon-btn' data-msg-action='archive' data-msg-id='" + s.id + "'>Archive</button>";
-    html += "<button type='button' class='icon-btn danger' data-msg-action='trash' data-msg-id='" + s.id + "'>Trash</button>";
-    html += "<button type='button' class='icon-btn' data-msg-action='toggle-read' data-msg-id='" + s.id + "' data-is-read='" + (s.is_read ? "1" : "0") + "'>" + (s.is_read ? "Mark unread" : "Mark read") + "</button>";
-    html += "<a class='icon-btn' href='/messages/" + encodeURIComponent(s.id) + "' style='margin-left:auto'>Open full</a>";
-    html += "</div>";
-    html += "<h2 style='margin:0 0 8px'>" + escapeHtml(s.subject) + "</h2>";
-    html += "<div class='muted' style='margin-bottom:14px'>From " + escapeHtml(s.sender_name) + " &lt;" + escapeHtml(s.sender_address) + "&gt; &middot; " + formatFullTime(s.received_at) + "</div>";
-    if (!allowImages && d.blocked_remote_images > 0) {
-      html += "<div class='privacy-banner'><span>" + d.blocked_remote_images + " remote image(s) blocked for privacy.</span><span style='display:flex;gap:6px'><button type='button' class='icon-btn' id='reader-load-img'>Show once</button><button type='button' class='icon-btn' id='reader-trust-sender'>Always trust</button></span></div>";
+    if (e.target.classList.contains("modal-backdrop")) {
+      e.target.classList.remove("open");
+      return;
     }
-    if (d.body_html_sanitized) {
-      html += "<div class='email-html-box email-prose'>" + d.body_html_sanitized + "</div>";
-    } else {
-      html += "<pre class='email-prose' style='white-space:pre-wrap;font-family:inherit'>" + escapeHtml(d.body_text) + "</pre>";
+    if (e.target.closest("#lightbox-close")) {
+      document.getElementById("lightbox")?.classList.remove("open");
+      return;
     }
-    if (d.attachments && d.attachments.length) {
-      html += "<div class='att-grid'>";
-      d.attachments.forEach((a) => {
-        const inlineUrl = "/api/attachments/" + encodeURIComponent(a.id) + "?disposition=inline";
-        const dlUrl = "/api/attachments/" + encodeURIComponent(a.id);
-        html += "<div class='att-card'><div class='att-card-meta'><div class='att-card-name'>" + escapeHtml(a.filename) + "</div><div class='muted tabular'>" + formatBytes(a.size_bytes) + "</div></div><button type='button' class='icon-btn' data-preview-url='" + inlineUrl + "' data-download-url='" + dlUrl + "' data-preview-name='" + escapeHtml(a.filename) + "' data-preview-type='" + escapeHtml(a.content_type) + "' data-preview-size='" + a.size_bytes + "'>Preview</button><a class='icon-btn' href='" + dlUrl + "'>Download</a></div>";
+
+    // Preview lightbox
+    const prevBtn = e.target.closest("[data-preview-url]");
+    if (prevBtn) {
+      openLightbox(prevBtn.dataset.previewUrl, prevBtn.dataset.previewName, prevBtn.dataset.previewMime);
+      return;
+    }
+
+    // Reload images / trust sender
+    const relImg = e.target.closest("[data-reload-images]");
+    if (relImg) {
+      loadMessageIntoReader(relImg.dataset.reloadImages, true);
+      return;
+    }
+    const trustBtn = e.target.closest("[data-trust-sender]");
+    if (trustBtn) {
+      toast("Trusted images from " + trustBtn.dataset.trustSender);
+      const id = aiContext.id;
+      if (id) loadMessageIntoReader(id, true);
+      return;
+    }
+
+    // Live reader message open
+    const liveLink = e.target.closest("[data-live-msg]");
+    if (liveLink && document.getElementById("live-reader") && window.innerWidth > 780) {
+      e.preventDefault();
+      loadMessageIntoReader(liveLink.dataset.liveMsg, false);
+      return;
+    }
+
+    // Row star toggle
+    const starBtn = e.target.closest("[data-star-btn]");
+    if (starBtn) {
+      const id = starBtn.dataset.starBtn;
+      const next = starBtn.dataset.starred !== "1";
+      await fetch("/api/messages/" + encodeURIComponent(id) + "/star", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ is_starred: next }),
       });
-      html += "</div>";
-    }
-    html += "</div>";
-    readerPane.innerHTML = html;
-    const loadImgBtn = document.getElementById("reader-load-img");
-    if (loadImgBtn) loadImgBtn.addEventListener("click", () => loadMessageIntoReader(msgId, true));
-    const trustBtn = document.getElementById("reader-trust-sender");
-    if (trustBtn) trustBtn.addEventListener("click", () => { trustSender(s.sender_address); loadMessageIntoReader(msgId, true); });
-  }
-
-  function escapeHtml(s) {
-    return String(s || "").replace(/[&<>\"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-  }
-
-  function syncBulkToolbar() {
-    const checks = Array.from(document.querySelectorAll(".row-check"));
-    const selected = checks.filter((c) => c.checked);
-    const bulkBar = document.getElementById("toolbar-bulk");
-    const defBar = document.getElementById("toolbar-default");
-    const countEl = document.getElementById("bulk-count");
-    const selectAll = document.getElementById("select-all-cb");
-    checks.forEach((c) => {
-      const r = c.closest(".msg-row");
-      if (r) r.classList.toggle("checked", c.checked);
-    });
-    if (bulkBar && defBar) {
-      const hasSel = selected.length > 0;
-      bulkBar.style.display = hasSel ? "flex" : "none";
-      defBar.style.display = hasSel ? "none" : "flex";
-    }
-    if (countEl) countEl.textContent = selected.length + " selected";
-    if (selectAll) {
-      selectAll.checked = checks.length > 0 && selected.length === checks.length;
-      selectAll.indeterminate = selected.length > 0 && selected.length < checks.length;
-    }
-  }
-
-  let lastCheckedIdx = -1;
-  document.addEventListener("change", (e) => {
-    if (e.target && e.target.id === "select-all-cb") {
-      const on = e.target.checked;
-      document.querySelectorAll(".row-check").forEach((c) => { c.checked = on; });
-      syncBulkToolbar();
-      return;
-    }
-    if (e.target && e.target.classList.contains("row-check")) {
-      syncBulkToolbar();
-    }
-  });
-
-  document.addEventListener("click", async (e) => {
-    if (e.target && e.target.classList.contains("row-check")) {
-      const checks = Array.from(document.querySelectorAll(".row-check"));
-      const idx = checks.indexOf(e.target);
-      if (e.shiftKey && lastCheckedIdx >= 0 && idx >= 0) {
-        const [a, b] = idx > lastCheckedIdx ? [lastCheckedIdx, idx] : [idx, lastCheckedIdx];
-        for (let i = a; i <= b; i++) checks[i].checked = e.target.checked;
-        syncBulkToolbar();
-      }
-      lastCheckedIdx = idx;
+      starBtn.dataset.starred = next ? "1" : "0";
+      starBtn.classList.toggle("starred", next);
+      const row = starBtn.closest(".msg-row");
+      if (row) row.dataset.starred = next ? "1" : "0";
       return;
     }
 
-    const bulkBtn = e.target.closest("[data-bulk-action]");
-    if (bulkBtn) {
-      e.preventDefault();
-      const act = bulkBtn.dataset.bulkAction;
-      const ids = Array.from(document.querySelectorAll(".row-check:checked")).map((c) => c.dataset.msgCheck);
-      if (!ids.length) return;
-      await Promise.all(ids.map((id) => {
-        if (act === "archive" || act === "trash") {
-          return fetch("/api/messages/" + encodeURIComponent(id) + "/move", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ folder: act }),
-          });
-        }
-        if (act === "read" || act === "unread") {
-          return fetch("/api/messages/" + encodeURIComponent(id) + "/read", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ is_read: act === "read" }),
-          });
-        }
-        if (act === "star") {
-          return fetch("/api/messages/" + encodeURIComponent(id) + "/star", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ is_starred: true }),
-          });
-        }
-        return Promise.resolve();
-      }));
-      navigateSmooth(window.location.href, false);
-      return;
-    }
-
-    const actionBtn = e.target.closest("[data-msg-action]");
-    if (actionBtn) {
-      e.preventDefault();
-      e.stopPropagation();
-      const id = actionBtn.dataset.msgId;
-      const act = actionBtn.dataset.msgAction;
+    // Row hover actions & reader actions
+    const rowAct = e.target.closest("[data-row-act]");
+    if (rowAct) {
+      const act = rowAct.dataset.rowAct;
+      const id = rowAct.dataset.rowId;
       if (act === "archive" || act === "trash") {
         await fetch("/api/messages/" + encodeURIComponent(id) + "/move", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ folder: act }),
         });
-        navigateSmooth(window.location.href, false);
-      } else if (act === "read" || act === "unread" || act === "toggle-read") {
-        const nextRead = act === "read" ? true : act === "unread" ? false : actionBtn.dataset.isRead !== "1";
+        rowAct.closest(".msg-row")?.remove();
+        toast(act === "archive" ? "Archived" : "Moved to Trash");
+      } else {
+        await fetch("/api/messages/" + encodeURIComponent(id) + "/read", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ is_read: act === "read" }),
+        });
+        pjaxNavigate(window.location.pathname + window.location.search, false);
+      }
+      return;
+    }
+
+    const msgAct = e.target.closest("[data-msg-action]");
+    if (msgAct) {
+      const act = msgAct.dataset.msgAction;
+      const id = msgAct.dataset.msgId;
+      if (act === "archive" || act === "trash") {
+        await fetch("/api/messages/" + encodeURIComponent(id) + "/move", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ folder: act }),
+        });
+        toast(act === "archive" ? "Archived" : "Moved to Trash");
+        pjaxNavigate("/inbox");
+      } else if (act === "toggle-read") {
+        const nextRead = msgAct.dataset.isRead !== "1";
         await fetch("/api/messages/" + encodeURIComponent(id) + "/read", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ is_read: nextRead }),
         });
-        navigateSmooth(window.location.href, false);
-      } else if (act === "star") {
-        const nextStar = actionBtn.dataset.starred !== "1";
-        await fetch("/api/messages/" + encodeURIComponent(id) + "/star", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ is_starred: nextStar }),
-        });
-        navigateSmooth(window.location.href, false);
+        toast(nextRead ? "Marked as read" : "Marked as unread");
+        pjaxNavigate(window.location.pathname + window.location.search, false);
       }
       return;
     }
 
-    const msgLink = e.target.closest(".msg-link");
-    const readerPane = document.getElementById("live-reader");
-    if (msgLink && readerPane && window.innerWidth >= 1200 && !e.metaKey && !e.ctrlKey) {
-      e.preventDefault();
-      const row = msgLink.closest(".msg-row[data-message-id]");
-      if (!row) return;
-      document.querySelectorAll(".msg-row.selected").forEach((r) => r.classList.remove("selected"));
-      row.classList.add("selected");
-      loadMessageIntoReader(row.dataset.messageId, false);
-    }
-  });
-
-  /* 10. Tabs & Interactive Workspace Actions (Contacts, Calendar, Drive, Admin, Settings) */
-  document.addEventListener("click", async (e) => {
-    const tab = e.target.closest("[data-tab-target]");
-    if (tab) {
-      const group = tab.closest("[data-tabs]");
-      if (group) {
-        group.querySelectorAll("[data-tab-target]").forEach((t) => t.classList.remove("active"));
-        group.querySelectorAll(".tab-panel").forEach((p) => p.classList.remove("active"));
-        tab.classList.add("active");
-        const panel = group.querySelector("#" + tab.dataset.tabTarget);
-        if (panel) panel.classList.add("active");
-      }
-    }
-    const delBtn = e.target.closest("[data-delete-url]");
-    if (delBtn) {
-      e.preventDefault();
-      if (!confirm("Delete this item?")) return;
-      const res = await fetch(delBtn.dataset.deleteUrl, { method: "DELETE" });
-      if (res.ok) window.location.reload();
-    }
-    const openModalBtn = e.target.closest("[data-open-modal]");
-    if (openModalBtn) {
-      const m = document.getElementById(openModalBtn.dataset.openModal);
-      if (m) m.classList.add("open");
-    }
-  });
-
-  /* 11. Page Hydration (runs on initial load AND after smooth client-side navigation) */
-  function hydratePage() {
-    applyTheme(localStorage.getItem("mail_gol_theme") || "system");
-    applyDensity(localStorage.getItem("mail_gol_density") || "comfortable");
-
-    document.querySelectorAll("[data-unix-time]").forEach((el) => {
-      const ts = el.dataset.unixTime;
-      el.textContent = el.dataset.timeStyle === "full" ? formatFullTime(ts) : formatTime(ts);
-      el.title = formatFullTime(ts);
-    });
-
-    /* Calendar Create Form */
-    const calForm = document.getElementById("calendar-create-form");
-    if (calForm && !calForm.dataset.bound) {
-      calForm.dataset.bound = "1";
-      calForm.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const fd = new FormData(calForm);
-        const starts = Math.floor(new Date(fd.get("starts_at")).getTime() / 1000);
-        const ends = Math.floor(new Date(fd.get("ends_at")).getTime() / 1000);
-        const res = await fetch("/api/calendar/events", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            title: fd.get("title"),
-            location: fd.get("location") || null,
-            description: fd.get("description") || null,
-            starts_at: starts,
-            ends_at: ends,
-          }),
-        });
-        if (res.ok) navigateSmooth(window.location.href, false);
-        else alert("Check that End time is after Start time.");
-      });
-    }
-
-    /* Interactive Monthly Calendar Grid */
-    const calGrid = document.getElementById("cal-month-grid");
-    const calDataEl = document.getElementById("cal-events-data");
-    if (calGrid && calDataEl && !calGrid.dataset.bound) {
-      calGrid.dataset.bound = "1";
-      let events = [];
-      try { events = JSON.parse(calDataEl.textContent || "[]"); } catch (_) {}
-      const firstDate = events.length ? new Date(events[0].starts_at * 1000) : new Date();
-      let viewYear = firstDate.getFullYear();
-      let viewMonth = firstDate.getMonth();
-      let selectedDayKey = "";
-
-      function dayKey(d) {
-        return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
-      }
-
-      function drawMonth() {
-        const label = document.getElementById("cal-month-label");
-        const dt = new Date(viewYear, viewMonth, 1);
-        if (label) label.textContent = dt.toLocaleDateString(undefined, { month: "long", year: "numeric" });
-        const startOffset = dt.getDay();
-        const gridStart = new Date(viewYear, viewMonth, 1 - startOffset);
-        const todayKey = dayKey(new Date());
-        const byDay = {};
-        events.forEach((ev) => {
-          const k = dayKey(new Date(ev.starts_at * 1000));
-          (byDay[k] = byDay[k] || []).push(ev);
-        });
-        calGrid.innerHTML = "";
-        for (let i = 0; i < 42; i++) {
-          const cellDate = new Date(gridStart.getFullYear(), gridStart.getMonth(), gridStart.getDate() + i);
-          const k = dayKey(cellDate);
-          const cell = document.createElement("div");
-          cell.className = "cal-day"
-            + (cellDate.getMonth() !== viewMonth ? " other-month" : "")
-            + (k === todayKey ? " today" : "")
-            + (k === selectedDayKey ? " selected" : "");
-          const num = document.createElement("span");
-          num.className = "cal-day-num";
-          num.textContent = String(cellDate.getDate());
-          cell.appendChild(num);
-          (byDay[k] || []).slice(0, 3).forEach((ev) => {
-            const pill = document.createElement("div");
-            pill.className = "cal-ev-pill";
-            pill.textContent = ev.title;
-            pill.title = ev.title;
-            cell.appendChild(pill);
-          });
-          cell.addEventListener("click", () => {
-            selectedDayKey = selectedDayKey === k ? "" : k;
-            drawMonth();
-            const agendaTitle = document.getElementById("cal-agenda-title");
-            const cards = document.querySelectorAll("#cal-agenda-list .agenda-card");
-            if (!selectedDayKey) {
-              if (agendaTitle) agendaTitle.textContent = "Upcoming Events";
-              cards.forEach((c) => { c.style.display = "flex"; });
-            } else {
-              if (agendaTitle) agendaTitle.textContent = cellDate.toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
-              cards.forEach((c) => {
-                const ck = dayKey(new Date(Number(c.dataset.evStart) * 1000));
-                c.style.display = ck === selectedDayKey ? "flex" : "none";
-              });
-            }
-          });
-          calGrid.appendChild(cell);
-        }
-      }
-
-      const prevBtn = document.getElementById("cal-prev");
-      const nextBtn = document.getElementById("cal-next");
-      const todayBtn = document.getElementById("cal-today");
-      if (prevBtn) prevBtn.addEventListener("click", () => { viewMonth -= 1; if (viewMonth < 0) { viewMonth = 11; viewYear -= 1; } drawMonth(); });
-      if (nextBtn) nextBtn.addEventListener("click", () => { viewMonth += 1; if (viewMonth > 11) { viewMonth = 0; viewYear += 1; } drawMonth(); });
-      if (todayBtn) todayBtn.addEventListener("click", () => { const n = new Date(); viewYear = n.getFullYear(); viewMonth = n.getMonth(); selectedDayKey = ""; drawMonth(); });
-      drawMonth();
-    }
-
-    /* Drive Upload Button + Drag-and-Drop */
-    const driveUpBtn = document.getElementById("drive-upload-btn");
-    const dropzone = document.getElementById("drive-dropzone");
-    const fileInput = document.getElementById("drive-file-input");
-    if (driveUpBtn && fileInput && !driveUpBtn.dataset.bound) {
-      driveUpBtn.dataset.bound = "1";
-      driveUpBtn.addEventListener("click", () => fileInput.click());
-    }
-    if (dropzone && fileInput && !dropzone.dataset.bound) {
-      dropzone.dataset.bound = "1";
-      async function uploadDriveFiles(files) {
-        for (const f of files) {
-          await fetch("/api/drive/files", {
-            method: "POST",
-            headers: {
-              "X-Filename": f.name,
-              "Content-Type": f.type || "application/octet-stream",
-            },
-            body: f,
-          });
-        }
-        navigateSmooth(window.location.href, false);
-      }
-      dropzone.addEventListener("click", () => fileInput.click());
-      fileInput.addEventListener("change", () => { if (fileInput.files.length) uploadDriveFiles(fileInput.files); });
-      dropzone.addEventListener("dragover", (e) => { e.preventDefault(); dropzone.classList.add("dragover"); });
-      dropzone.addEventListener("dragleave", () => dropzone.classList.remove("dragover"));
-      dropzone.addEventListener("drop", (e) => {
-        e.preventDefault();
-        dropzone.classList.remove("dragover");
-        if (e.dataTransfer && e.dataTransfer.files.length) uploadDriveFiles(e.dataTransfer.files);
-      });
-    }
-
-    /* Admin Logo Upload */
-    const logoBtn = document.getElementById("admin-logo-btn");
-    const logoInput = document.getElementById("admin-logo-input");
-    const logoStatus = document.getElementById("admin-logo-status");
-    const logoPreview = document.getElementById("admin-logo-preview");
-    if (logoBtn && logoInput && !logoBtn.dataset.bound) {
-      logoBtn.dataset.bound = "1";
-      logoBtn.addEventListener("click", () => logoInput.click());
-      logoInput.addEventListener("change", async () => {
-        const f = logoInput.files && logoInput.files[0];
-        if (!f) return;
-        if (logoStatus) logoStatus.textContent = "Uploading...";
-        const res = await fetch("/api/admin/domains/dom_demo/logo", {
-          method: "POST",
-          headers: { "Content-Type": f.type || "image/png" },
-          body: f,
-        });
-        if (res.ok) {
-          const data = await res.json();
-          if (logoPreview && data.logo_url) {
-            logoPreview.innerHTML = "<img src='" + escapeHtml(data.logo_url) + "' alt='Logo'>";
+    // Bulk inbox actions
+    const bulkBtn = e.target.closest("[data-bulk-act]");
+    if (bulkBtn) {
+      const act = bulkBtn.dataset.bulkAct;
+      const ids = Array.from(document.querySelectorAll(".row-check:checked")).map((c) => c.dataset.msgCheck);
+      await Promise.all(
+        ids.map((id) => {
+          if (act === "archive" || act === "trash") {
+            return fetch("/api/messages/" + encodeURIComponent(id) + "/move", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ folder: act }),
+            });
           }
-          if (logoStatus) logoStatus.textContent = "Logo updated";
-          navigateSmooth(window.location.href, false);
-        } else if (logoStatus) {
-          logoStatus.textContent = "Upload failed (PNG/JPG/WebP/GIF, max 2 MB)";
-        }
-      });
-    }
-
-    /* Admin Forms */
-    const brandingForm = document.getElementById("admin-branding-form");
-    if (brandingForm && !brandingForm.dataset.bound) {
-      brandingForm.dataset.bound = "1";
-      brandingForm.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const fd = new FormData(brandingForm);
-        const res = await fetch("/api/admin/domains/dom_demo/branding", {
-          method: "PUT",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            app_name: fd.get("app_name"),
-            accent_color: fd.get("accent_color"),
-            logo_url: fd.get("logo_url") || null,
-          }),
-        });
-        if (res.ok) window.location.reload();
-      });
-    }
-    const createUserForm = document.getElementById("admin-create-user-form");
-    if (createUserForm && !createUserForm.dataset.bound) {
-      createUserForm.dataset.bound = "1";
-      createUserForm.addEventListener("submit", async (e) => {
-        e.preventDefault();
-        const fd = new FormData(createUserForm);
-        const res = await fetch("/api/admin/users", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            email: fd.get("email"),
-            display_name: fd.get("display_name"),
-            password: fd.get("password") || null,
-            role: fd.get("role") || "member",
-          }),
-        });
-        if (res.ok) navigateSmooth(window.location.href, false);
-        else alert("Could not create user.");
-      });
-    }
-
-    /* Settings Trusted Senders List */
-    const trustedListEl = document.getElementById("trusted-senders-list");
-    if (trustedListEl) {
-      const senders = getTrustedSenders();
-      if (!senders.length) {
-        trustedListEl.innerHTML = "<div class='muted'>No trusted senders yet. Remote images are blocked by default.</div>";
-      } else {
-        trustedListEl.innerHTML = "";
-        senders.forEach((s) => {
-          const row = document.createElement("div");
-          row.className = "user-row";
-          row.innerHTML = "<span></span><button type='button' class='icon-btn danger'>Remove</button>";
-          row.children[0].textContent = s;
-          row.children[1].addEventListener("click", () => { untrustSender(s); hydratePage(); });
-          trustedListEl.appendChild(row);
-        });
-      }
-    }
-  }
-
-  /* 12. Smooth Zero-Flash Client-Side Navigation (PJAX + View Transitions) */
-  async function navigateSmooth(url, pushHistory) {
-    const curShell = document.querySelector(".shell");
-    if (!curShell) {
-      window.location.href = url;
+          if (act === "read" || act === "unread") {
+            return fetch("/api/messages/" + encodeURIComponent(id) + "/read", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ is_read: act === "read" }),
+            });
+          }
+          return fetch("/api/messages/" + encodeURIComponent(id) + "/star", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ is_starred: true }),
+          });
+        })
+      );
+      toast("Updated " + ids.length + " message(s)");
+      pjaxNavigate(window.location.pathname + window.location.search, false);
       return;
     }
-    const bar = document.getElementById("nav-progress");
-    if (bar) { bar.classList.remove("done"); bar.classList.add("loading"); }
-    try {
-      const res = await fetch(url, { headers: { "X-Requested-With": "mail-gol-nav" } });
-      if (!res.ok || !res.headers.get("content-type")?.includes("text/html")) {
-        window.location.href = url;
-        return;
-      }
-      const html = await res.text();
-      const doc = new DOMParser().parseFromString(html, "text/html");
-      const nextShell = doc.querySelector(".shell");
-      if (!nextShell) {
-        window.location.href = res.url || url;
-        return;
-      }
-      const swap = () => {
-        document.title = doc.title;
-        document.body.dataset.mailboxId = doc.body.dataset.mailboxId || "";
-        document.body.dataset.mailboxAddress = doc.body.dataset.mailboxAddress || "All Mailboxes";
-        curShell.className = nextShell.className;
-        curShell.innerHTML = nextShell.innerHTML;
-        const curBottom = document.querySelector(".bottom-nav");
-        const nextBottom = doc.querySelector(".bottom-nav");
-        if (curBottom && nextBottom) curBottom.innerHTML = nextBottom.innerHTML;
-        const mainContent = curShell.querySelector(".main, .pane-list");
-        if (mainContent) mainContent.classList.add("page-enter");
-        closeModals();
-        setDrawer(false);
-        hydratePage();
-      };
-      if (document.startViewTransition) {
-        document.startViewTransition(swap);
-      } else {
-        swap();
-      }
-      if (pushHistory) history.pushState({}, "", res.url || url);
-    } catch (_) {
-      window.location.href = url;
-    } finally {
-      if (bar) {
-        bar.classList.remove("loading");
-        bar.classList.add("done");
-        setTimeout(() => bar.classList.remove("done"), 220);
+
+    // Delete calendar event / drive file
+    const delEv = e.target.closest("[data-delete-event]");
+    if (delEv) {
+      const r = await fetch("/api/calendar/events/" + encodeURIComponent(delEv.dataset.deleteEvent), { method: "DELETE" });
+      if (r.ok) { toast("Event deleted"); pjaxNavigate("/calendar"); }
+      return;
+    }
+    const delDrv = e.target.closest("[data-delete-drive]");
+    if (delDrv) {
+      const r = await fetch("/api/drive/files/" + encodeURIComponent(delDrv.dataset.deleteDrive), { method: "DELETE" });
+      if (r.ok) { toast("File deleted"); pjaxNavigate("/drive"); }
+      return;
+    }
+
+    // PJAX internal links
+    const a = e.target.closest("a[href]");
+    if (
+      a &&
+      a.origin === window.location.origin &&
+      !a.hasAttribute("download") &&
+      !a.pathname.startsWith("/api/") &&
+      !a.pathname.startsWith("/logout") &&
+      !e.metaKey &&
+      !e.ctrlKey &&
+      !e.shiftKey
+    ) {
+      e.preventDefault();
+      if (userPop) userPop.classList.remove("open");
+      pjaxNavigate(a.pathname + a.search);
+    }
+  });
+
+  document.addEventListener("change", (e) => {
+    if (e.target.id === "select-all-cb") {
+      document.querySelectorAll(".row-check").forEach((c) => {
+        c.checked = e.target.checked;
+      });
+      syncBulkToolbar();
+    } else if (e.target.classList.contains("row-check")) {
+      syncBulkToolbar();
+    }
+  });
+
+  document.addEventListener("submit", (e) => {
+    if (e.target.id === "ai-chat-form") {
+      e.preventDefault();
+      const inp = document.getElementById("ai-prompt-input");
+      if (inp && inp.value.trim()) {
+        sendAiPrompt(inp.value);
+        inp.value = "";
       }
     }
-  }
+  });
 
-  document.addEventListener("click", (e) => {
-    if (e.defaultPrevented || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
-    const link = e.target.closest("a[href]");
-    if (!link) return;
-    const href = link.getAttribute("href") || "";
-    if (!href.startsWith("/") || href.startsWith("/api/") || href.startsWith("/logout") || link.hasAttribute("download") || link.target === "_blank") return;
-    if (link.closest(".msg-row[data-message-id]") && document.getElementById("live-reader") && window.innerWidth >= 1200) return;
-    e.preventDefault();
-    navigateSmooth(href, true);
+  document.addEventListener("keydown", (e) => {
+    const tag = (document.activeElement?.tagName || "").toLowerCase();
+    const inInput = tag === "input" || tag === "textarea" || tag === "select";
+    if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      openPalette();
+    } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+      e.preventDefault();
+      openSearchModal(e.shiftKey);
+    } else if (!inInput && e.key === "/") {
+      e.preventDefault();
+      openSearchModal(false);
+    } else if (e.key === "Escape") {
+      document.querySelectorAll(".modal-backdrop.open, .lightbox-backdrop.open").forEach((m) => m.classList.remove("open"));
+    }
   });
 
   window.addEventListener("popstate", () => {
-    navigateSmooth(window.location.href, false);
+    pjaxNavigate(window.location.pathname + window.location.search, false);
   });
 
-  hydratePage();
+  initPage();
 })();

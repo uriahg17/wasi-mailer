@@ -37,6 +37,7 @@ use crate::outbound::{
 use crate::pim::{
     CalendarEventInput, ContactInput, create_calendar_event, create_contact, delete_calendar_event,
     delete_contact, list_calendar_events, list_contacts, render_icalendar, render_vcard,
+    update_contact,
 };
 use crate::repo::{
     User, find_user_by_id, find_user_for_login, get_attachment, get_message_detail_with_options,
@@ -1543,6 +1544,163 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 }
                 Err(e) => e.into_response(),
             }
+        }
+    })?;
+
+    // PUT /api/contacts/:id
+    let s = Arc::clone(&state);
+    let router = router.put("/api/contacts/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(v) => v.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            let input: ContactInput = match req.json() {
+                Ok(p) => p,
+                Err(e) => return e.into_response(),
+            };
+            match update_contact(s.db.as_ref(), &user.id, &id, &input, s.clock.now_unix()).await {
+                Ok(Some(c)) => Json(c).into_response(),
+                Ok(None) => GolError::NotFound("contact not found".to_owned()).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // POST /api/ai/chat (local context-aware mail assistant; strictly scoped by MailboxScope)
+    let s = Arc::clone(&state);
+    let router = router.post("/api/ai/chat", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct AiChatReq {
+                prompt: String,
+                #[serde(default)]
+                message_id: Option<String>,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let payload: AiChatReq = match req.json() {
+                Ok(p) => p,
+                Err(e) => return e.into_response(),
+            };
+            let prompt = payload.prompt.trim();
+            if prompt.is_empty() {
+                return GolError::BadRequest("prompt is required".to_owned()).into_response();
+            }
+            let scope = match resolve_mailbox_scope(
+                s.db.as_ref(),
+                &user.id,
+                MailboxPermission::ReadOnly,
+            )
+            .await
+            {
+                Ok(sc) => sc,
+                Err(e) => return e.into_response(),
+            };
+            let msg_ctx = if let Some(ref mid) = payload.message_id {
+                get_message_detail_with_options(s.db.as_ref(), &scope, mid, false)
+                    .await
+                    .ok()
+                    .flatten()
+            } else {
+                None
+            };
+            let lower = prompt.to_ascii_lowercase();
+            let (reply, draft_reply) = if let Some(detail) = msg_ctx {
+                let sender = if detail.summary.sender_name.is_empty() {
+                    detail.summary.sender_address.as_str()
+                } else {
+                    detail.summary.sender_name.as_str()
+                };
+                let body = if detail.body_text.trim().is_empty() {
+                    detail.summary.snippet.as_str()
+                } else {
+                    detail.body_text.as_str()
+                };
+                if lower.contains("summar") {
+                    let att_note = if detail.attachments.is_empty() {
+                        String::new()
+                    } else {
+                        let names: Vec<&str> = detail
+                            .attachments
+                            .iter()
+                            .map(|a| a.filename.as_str())
+                            .collect();
+                        format!("\n- Attachments: {}", names.join(", "))
+                    };
+                    (
+                        format!(
+                            "Summary of \"{}\":\n- From: {} <{}>\n- Key message: {}{}",
+                            detail.summary.subject,
+                            sender,
+                            detail.summary.sender_address,
+                            body.trim(),
+                            att_note
+                        ),
+                        None,
+                    )
+                } else if lower.contains("reply") || lower.contains("draft") {
+                    let draft = format!(
+                        "Hi {},\n\nThanks for sending over \"{}\". I've reviewed the details and will follow up shortly with next steps.\n\nBest,\n{}",
+                        sender, detail.summary.subject, user.display_name
+                    );
+                    (
+                        format!("Suggested reply to {}:\n\n{}", sender, draft),
+                        Some(draft),
+                    )
+                } else if lower.contains("action") || lower.contains("next step") {
+                    let mut items = vec![format!(
+                        "1. Review message from {} regarding \"{}\"",
+                        sender, detail.summary.subject
+                    )];
+                    if !detail.attachments.is_empty() {
+                        items.push(format!(
+                            "2. Inspect {} attachment(s): {}",
+                            detail.attachments.len(),
+                            detail
+                                .attachments
+                                .iter()
+                                .map(|a| a.filename.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        ));
+                    }
+                    items.push(format!(
+                        "{}. Reply to {} if confirmation or feedback is needed",
+                        items.len() + 1,
+                        detail.summary.sender_address
+                    ));
+                    (format!("Action items:\n{}", items.join("\n")), None)
+                } else {
+                    (
+                        format!(
+                            "Context from \"{}\" ({}):\n{}\n\nYou can ask me to summarize, list action items, or draft a reply.",
+                            detail.summary.subject,
+                            detail.summary.sender_address,
+                            body.trim()
+                        ),
+                        None,
+                    )
+                }
+            } else {
+                (
+                    "Select an email to summarize, extract action items, or draft a reply — or ask about your workspace.".to_owned(),
+                    None,
+                )
+            };
+            Json(serde_json::json!({
+                "reply": reply,
+                "draft_reply": draft_reply,
+            }))
+            .into_response()
         }
     })?;
 

@@ -119,6 +119,69 @@ pub async fn create_contact(
     })
 }
 
+/// Updates an existing contact owned by `user_id`.
+pub async fn update_contact(
+    db: &dyn Database,
+    user_id: &str,
+    contact_id: &str,
+    input: &ContactInput,
+    now_unix: i64,
+) -> Result<Option<Contact>> {
+    input.validate()?;
+    let email = input
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let phone = input
+        .phone
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let org = input
+        .organization
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let notes = input
+        .notes
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let affected = db
+        .execute(
+            "UPDATE contacts
+             SET full_name = ?, email = ?, phone = ?, organization = ?, notes = ?, updated_at = ?
+             WHERE id = ? AND user_id = ?",
+            &[
+                SqlValue::from(input.full_name.trim()),
+                SqlValue::from(email.clone()),
+                SqlValue::from(phone.clone()),
+                SqlValue::from(org.clone()),
+                SqlValue::from(notes.clone()),
+                SqlValue::from(now_unix),
+                SqlValue::from(contact_id),
+                SqlValue::from(user_id),
+            ],
+        )
+        .await?;
+    if affected == 0 {
+        return Ok(None);
+    }
+    Ok(Some(Contact {
+        id: contact_id.to_owned(),
+        full_name: input.full_name.trim().to_owned(),
+        email,
+        phone,
+        organization: org,
+        notes,
+    }))
+}
+
 /// Lists all contacts owned by `user_id`.
 pub async fn list_contacts(db: &dyn Database, user_id: &str) -> Result<Vec<Contact>> {
     let rows = db
