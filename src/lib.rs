@@ -1,6 +1,7 @@
 //! `mail-gol` — Clean-room pure-Rust WebAssembly webmail server built on `gol`.
 
 pub mod access;
+pub mod admin;
 pub mod inbound;
 pub mod outbound;
 pub mod providers;

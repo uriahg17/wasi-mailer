@@ -19,6 +19,11 @@ use http::{StatusCode, header};
 use serde::Deserialize;
 
 use crate::access::{MailboxPermission, resolve_mailbox_scope};
+use crate::admin::{
+    BrandingInput, CreateUserInput, ForwardingInput, GrantAccessInput, create_forwarding_rule,
+    create_user_with_mailbox, delete_forwarding_rule, get_domain_branding, grant_mailbox_access,
+    list_forwarding_rules, list_users, revoke_mailbox_access, upsert_domain_branding,
+};
 use crate::outbound::{
     DraftInput, SendInput, delete_draft, save_draft, send_message, update_draft,
 };
@@ -823,6 +828,256 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     *resp.status_mut() = e.status_code();
                     resp
                 }
+            }
+        }
+    })?;
+
+    // GET /api/admin/users
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/users", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            match list_users(s.db.as_ref(), &user).await {
+                Ok(users) => Json(serde_json::json!({ "users": users })).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // POST /api/admin/users
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/users", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let input: CreateUserInput = match req.json() {
+                Ok(p) => p,
+                Err(e) => return e.into_response(),
+            };
+            match create_user_with_mailbox(s.db.as_ref(), &user, &input, s.clock.now_unix()).await {
+                Ok(created) => {
+                    let mut resp = Json(created).into_response();
+                    *resp.status_mut() = StatusCode::CREATED;
+                    resp
+                }
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // POST /api/admin/mailboxes/:id/access
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/mailboxes/:id/access", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let mailbox_id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            let input: GrantAccessInput = match req.json() {
+                Ok(p) => p,
+                Err(e) => return e.into_response(),
+            };
+            match grant_mailbox_access(
+                s.db.as_ref(),
+                &user,
+                &mailbox_id,
+                &input,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // DELETE /api/admin/mailboxes/:id/access/:user_id
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/admin/mailboxes/:id/access/:user_id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let mailbox_id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            let target_user_id = match req.path_params().require("user_id") {
+                Ok(id) => id.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            match revoke_mailbox_access(s.db.as_ref(), &user, &mailbox_id, &target_user_id).await {
+                Ok(true) => Json(serde_json::json!({ "revoked": true })).into_response(),
+                Ok(false) => {
+                    GolError::NotFound("access grant not found".to_owned()).into_response()
+                }
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // GET /api/domains/:id/branding
+    let s = Arc::clone(&state);
+    let router = router.get("/api/domains/:id/branding", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(e) = authenticate(&s, &req).await {
+                return e.into_response();
+            }
+            let domain_id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            match get_domain_branding(s.db.as_ref(), &domain_id).await {
+                Ok(branding) => Json(branding).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // PUT /api/admin/domains/:id/branding
+    let s = Arc::clone(&state);
+    let router = router.put("/api/admin/domains/:id/branding", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let domain_id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            let input: BrandingInput = match req.json() {
+                Ok(p) => p,
+                Err(e) => return e.into_response(),
+            };
+            match upsert_domain_branding(
+                s.db.as_ref(),
+                &user,
+                &domain_id,
+                &input,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(branding) => Json(branding).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // GET /api/mailboxes/:id/forwarding
+    let s = Arc::clone(&state);
+    let router = router.get("/api/mailboxes/:id/forwarding", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let mailbox_id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            let full_scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess)
+                    .await
+                {
+                    Ok(sc) => sc,
+                    Err(e) => return e.into_response(),
+                };
+            match list_forwarding_rules(s.db.as_ref(), &full_scope, &mailbox_id).await {
+                Ok(rules) => Json(serde_json::json!({ "rules": rules })).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // POST /api/mailboxes/:id/forwarding
+    let s = Arc::clone(&state);
+    let router = router.post("/api/mailboxes/:id/forwarding", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let mailbox_id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            let input: ForwardingInput = match req.json() {
+                Ok(p) => p,
+                Err(e) => return e.into_response(),
+            };
+            let full_scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess)
+                    .await
+                {
+                    Ok(sc) => sc,
+                    Err(e) => return e.into_response(),
+                };
+            match create_forwarding_rule(
+                s.db.as_ref(),
+                &full_scope,
+                &mailbox_id,
+                &input,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(rule) => {
+                    let mut resp = Json(rule).into_response();
+                    *resp.status_mut() = StatusCode::CREATED;
+                    resp
+                }
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // DELETE /api/forwarding/:id
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/forwarding/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let rule_id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            let full_scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess)
+                    .await
+                {
+                    Ok(sc) => sc,
+                    Err(e) => return e.into_response(),
+                };
+            match delete_forwarding_rule(s.db.as_ref(), &full_scope, &rule_id).await {
+                Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),
+                Ok(false) => {
+                    GolError::NotFound("forwarding rule not found".to_owned()).into_response()
+                }
+                Err(e) => e.into_response(),
             }
         }
     })?;

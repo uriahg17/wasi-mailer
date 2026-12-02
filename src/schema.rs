@@ -174,4 +174,29 @@ END;
         postgres_sql: None,
         mysql_sql: None,
     },
+    Migration {
+        version: "0005",
+        name: "admin_branding_forwarding",
+        sqlite_sql: r"
+CREATE TABLE IF NOT EXISTS domain_branding (
+    domain_id TEXT PRIMARY KEY NOT NULL REFERENCES domains(id) ON DELETE CASCADE,
+    app_name TEXT NOT NULL,
+    logo_url TEXT,
+    accent_color TEXT NOT NULL DEFAULT '#2563eb',
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS forwarding_rules (
+    id TEXT PRIMARY KEY NOT NULL,
+    mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    forward_to TEXT NOT NULL,
+    keep_copy INTEGER NOT NULL DEFAULT 1,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_forwarding_mailbox ON forwarding_rules(mailbox_id, enabled);
+",
+        postgres_sql: None,
+        mysql_sql: None,
+    },
 ];
