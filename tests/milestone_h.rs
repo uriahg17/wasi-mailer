@@ -67,7 +67,7 @@ async fn login(app: &TestApp, email: &str) -> String {
 
 #[test]
 fn all_migrations_ship_sqlite_postgres_and_mysql_dialects() {
-    assert_eq!(MIGRATIONS.len(), 10);
+    assert_eq!(MIGRATIONS.len(), 12);
     for m in MIGRATIONS {
         assert!(
             !m.sqlite_sql.trim().is_empty(),
@@ -168,6 +168,16 @@ async fn admin_backup_export_restore_and_mbox_import() {
         .unwrap_or_else(|| unreachable!());
     assert!(!doc.users.is_empty());
     assert!(!doc.messages.is_empty());
+    assert!(
+        doc.additional_tables
+            .iter()
+            .any(|table| table.table == "api_keys")
+    );
+    assert!(
+        doc.additional_tables
+            .iter()
+            .any(|table| table.table == "webhook_deliveries")
+    );
 
     // Restore into a completely fresh SQLite DB and verify round-trip
     let fresh_db = SqliteDatabase::in_memory()

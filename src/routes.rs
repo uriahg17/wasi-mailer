@@ -198,6 +198,24 @@ async fn authenticate(state: &AppState, req: &Request) -> Result<User> {
     if user.disabled {
         return Err(GolError::Unauthorized("account disabled".to_owned()));
     }
+    let now = state.clock.now_unix();
+    state
+        .db
+        .execute(
+            "UPDATE sessions
+             SET user_agent = ?, ip = ?, last_seen_at = ?
+             WHERE id = ? AND (last_seen_at IS NULL OR last_seen_at <= ?)",
+            &[
+                gol::db::SqlValue::from(
+                    req.header_str(&http::HeaderName::from_static("user-agent")),
+                ),
+                gol::db::SqlValue::from(request_ip(req)),
+                gol::db::SqlValue::from(now),
+                gol::db::SqlValue::from(verified.session_id.as_str()),
+                gol::db::SqlValue::from(now.saturating_sub(60)),
+            ],
+        )
+        .await?;
     Ok(user)
 }
 
@@ -637,7 +655,18 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             match put_prefs(s.db.as_ref(), &user.id, patch, s.clock.now_unix()).await {
-                Ok(preferences) => Json(preferences).into_response(),
+                Ok(preferences) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&user.id),
+                        "settings.preferences.update",
+                        Some(("user", &user.id)),
+                        serde_json::json!({}),
+                    )
+                    .await;
+                    Json(preferences).into_response()
+                }
                 Err(error) => error.into_response(),
             }
         }
@@ -3876,20 +3905,42 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         })?;
     }
 
-    // GET /settings (SSR appearance, privacy, and security settings)
+    // GET /settings
+    let router = router.get("/settings", move |_req| async move {
+        Redirect::found("/settings/account").into_response()
+    })?;
     let s = Arc::clone(&state);
-    let router = router.get("/settings", move |req| {
+    let router = router.get("/settings/:section", move |req| {
         let s = Arc::clone(&s);
         async move {
             let Ok(user) = authenticate(&s, &req).await else {
                 return Redirect::found("/login").into_response();
             };
+            let section = match req.path_params().require("section") {
+                Ok(section) => section.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            if ![
+                "account",
+                "inbox",
+                "security",
+                "api-keys",
+                "app-passwords",
+                "rules",
+                "mailboxes",
+                "import",
+                "export",
+            ]
+            .contains(&section.as_str())
+            {
+                return GolError::NotFound("settings page not found".to_owned()).into_response();
+            }
             let scope =
                 match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
                     .await
                 {
                     Ok(sc) => sc,
-                    Err(e) => return e.into_response(),
+                    Err(error) => return error.into_response(),
                 };
             let mailboxes = list_accessible_mailboxes(s.db.as_ref(), &user.id)
                 .await
@@ -3901,19 +3952,20 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let passkeys = list_passkeys(s.db.as_ref(), &user.id)
                 .await
                 .unwrap_or_default();
+            let active_nav = format!("settings:{section}");
             let ctx = ShellContext {
                 user: &user,
                 mailboxes: &mailboxes,
                 folders: &folders,
                 active_mailbox_id: None,
-                active_nav: "settings",
+                active_nav: &active_nav,
                 branding: branding.as_ref(),
                 shortcuts_enabled: get_prefs(s.db.as_ref(), &user.id)
                     .await
                     .map(|preferences| preferences.shortcuts_enabled)
                     .unwrap_or(true),
             };
-            Html(render_settings_page(&ctx, &passkeys)).into_response()
+            Html(render_settings_page(&ctx, &passkeys, &section)).into_response()
         }
     })?;
 

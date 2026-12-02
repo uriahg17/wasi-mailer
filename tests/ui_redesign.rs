@@ -162,7 +162,7 @@ async fn mailboxes_scoped_search_inline_attachments_and_redesigned_pages() {
         "/calendar",
         "/drive",
         "/admin",
-        "/settings",
+        "/settings/account",
     ] {
         let resp = app.get(path, &headers).await;
         assert_eq!(resp.status(), StatusCode::OK, "failed on {path}");

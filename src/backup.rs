@@ -46,7 +46,226 @@ pub struct BackupDocument {
     /// Per-user preference rows.
     #[serde(default)]
     pub user_preferences: Vec<BackupUserPreferences>,
+    /// Additional settings and administration tables in schema order.
+    #[serde(default)]
+    pub additional_tables: Vec<BackupTableRows>,
 }
+
+/// Rows for a migration-owned table not represented by a dedicated backup type.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupTableRows {
+    /// Allowlisted table name.
+    pub table: String,
+    /// Ordered column names.
+    pub columns: Vec<String>,
+    /// Rows encoded in the same column order.
+    pub rows: Vec<Vec<serde_json::Value>>,
+}
+
+const ADDITIONAL_BACKUP_TABLES: &[(&str, &[&str])] = &[
+    (
+        "api_keys",
+        &[
+            "id",
+            "user_id",
+            "name",
+            "key_hash",
+            "key_prefix",
+            "scopes_json",
+            "mailbox_ids_json",
+            "created_at",
+            "last_used_at",
+            "expires_at",
+            "revoked_at",
+        ],
+    ),
+    (
+        "app_passwords",
+        &[
+            "id",
+            "user_id",
+            "label",
+            "password_hash",
+            "created_at",
+            "last_used_at",
+            "revoked_at",
+        ],
+    ),
+    (
+        "inbox_rules",
+        &[
+            "id",
+            "user_id",
+            "name",
+            "enabled",
+            "priority",
+            "conditions_json",
+            "actions_json",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "auto_replies",
+        &[
+            "mailbox_id",
+            "enabled",
+            "subject",
+            "body_text",
+            "starts_at",
+            "ends_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "auto_reply_deliveries",
+        &[
+            "id",
+            "mailbox_id",
+            "recipient_hash",
+            "window_start",
+            "sent_at",
+        ],
+    ),
+    (
+        "mailbox_aliases",
+        &["id", "mailbox_id", "address", "display_name", "created_at"],
+    ),
+    (
+        "mailbox_settings",
+        &[
+            "mailbox_id",
+            "signature",
+            "sharing_enabled",
+            "trash_retention_days",
+            "updated_at",
+        ],
+    ),
+    (
+        "import_jobs",
+        &[
+            "id",
+            "user_id",
+            "mailbox_id",
+            "source",
+            "status",
+            "filename",
+            "progress",
+            "error",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "spam_rules",
+        &[
+            "id",
+            "field",
+            "pattern",
+            "action",
+            "priority",
+            "enabled",
+            "created_at",
+        ],
+    ),
+    (
+        "spam_training",
+        &[
+            "id",
+            "message_id",
+            "mailbox_id",
+            "label",
+            "trained_by",
+            "created_at",
+        ],
+    ),
+    (
+        "webhooks",
+        &[
+            "id",
+            "name",
+            "target_url",
+            "secret_box",
+            "events_json",
+            "enabled",
+            "retry_limit",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
+        "webhook_deliveries",
+        &[
+            "id",
+            "webhook_id",
+            "event_type",
+            "payload_json",
+            "status",
+            "attempts",
+            "next_attempt_at",
+            "response_code",
+            "response_body",
+            "created_at",
+            "delivered_at",
+        ],
+    ),
+    (
+        "admin_api_keys",
+        &[
+            "id",
+            "name",
+            "key_hash",
+            "key_prefix",
+            "scopes_json",
+            "created_at",
+            "last_used_at",
+            "expires_at",
+            "revoked_at",
+        ],
+    ),
+    (
+        "backup_jobs",
+        &[
+            "id",
+            "actor_user_id",
+            "status",
+            "storage_key",
+            "checksum",
+            "size_bytes",
+            "error",
+            "created_at",
+            "completed_at",
+        ],
+    ),
+    (
+        "ai_usage",
+        &[
+            "id",
+            "user_id",
+            "model",
+            "request_type",
+            "input_tokens",
+            "output_tokens",
+            "cost_micros",
+            "created_at",
+        ],
+    ),
+    (
+        "routing_rules",
+        &[
+            "id",
+            "domain_id",
+            "mailbox_id",
+            "match_field",
+            "match_value",
+            "action",
+            "action_value",
+            "priority",
+            "enabled",
+            "phase",
+        ],
+    ),
+];
 
 /// Serialized application setting row.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -443,6 +662,40 @@ pub async fn export_backup(
         });
     }
 
+    let mut additional_tables = Vec::new();
+    for (table, columns) in ADDITIONAL_BACKUP_TABLES {
+        let column_list = columns.join(", ");
+        let query = format!("SELECT {column_list} FROM {table}");
+        let mut rows = Vec::new();
+        for row in db.query(&query, &[]).await? {
+            let mut values = Vec::with_capacity(columns.len());
+            for column in *columns {
+                let value = match row.get(column) {
+                    Some(SqlValue::Null) => serde_json::Value::Null,
+                    Some(SqlValue::Integer(value)) => serde_json::Value::from(*value),
+                    Some(SqlValue::Real(value)) => serde_json::Number::from_f64(*value)
+                        .map_or(serde_json::Value::Null, serde_json::Value::Number),
+                    Some(SqlValue::Text(value)) => serde_json::Value::String(value.clone()),
+                    Some(SqlValue::Blob(value)) => {
+                        serde_json::Value::String(format!("hex:{}", hex::encode(value)))
+                    }
+                    None => {
+                        return Err(GolError::Internal(format!(
+                            "backup row for {table} omitted {column}"
+                        )));
+                    }
+                };
+                values.push(value);
+            }
+            rows.push(values);
+        }
+        additional_tables.push(BackupTableRows {
+            table: (*table).to_owned(),
+            columns: columns.iter().map(|column| (*column).to_owned()).collect(),
+            rows,
+        });
+    }
+
     Ok(BackupDocument {
         format_version: 1,
         exported_at: now_unix,
@@ -457,6 +710,7 @@ pub async fn export_backup(
         app_settings,
         audit_logs,
         user_preferences,
+        additional_tables,
     })
 }
 
@@ -685,6 +939,88 @@ pub async fn restore_backup(
         )
         .await?;
         restored += 1;
+    }
+
+    for table in &doc.additional_tables {
+        let Some((_, expected_columns)) = ADDITIONAL_BACKUP_TABLES
+            .iter()
+            .find(|(name, _)| *name == table.table)
+        else {
+            return Err(GolError::BadRequest(format!(
+                "backup contains an unsupported table: {}",
+                table.table
+            )));
+        };
+        if table
+            .columns
+            .iter()
+            .map(String::as_str)
+            .ne(expected_columns.iter().copied())
+        {
+            return Err(GolError::BadRequest(format!(
+                "backup columns do not match table {}",
+                table.table
+            )));
+        }
+        let column_list = table.columns.join(", ");
+        let placeholders = vec!["?"; table.columns.len()].join(", ");
+        let insert = match db.dialect() {
+            SqlDialect::Mysql => {
+                format!(
+                    "INSERT IGNORE INTO {} ({column_list}) VALUES ({placeholders})",
+                    table.table
+                )
+            }
+            SqlDialect::Sqlite => {
+                format!(
+                    "INSERT OR IGNORE INTO {} ({column_list}) VALUES ({placeholders})",
+                    table.table
+                )
+            }
+            SqlDialect::Postgres => {
+                format!(
+                    "INSERT INTO {} ({column_list}) VALUES ({placeholders}) ON CONFLICT DO NOTHING",
+                    table.table
+                )
+            }
+        };
+        for row in &table.rows {
+            if row.len() != table.columns.len() {
+                return Err(GolError::BadRequest(format!(
+                    "backup row has an invalid column count for {}",
+                    table.table
+                )));
+            }
+            let mut params = Vec::with_capacity(row.len());
+            for value in row {
+                params.push(match value {
+                    serde_json::Value::Null => SqlValue::Null,
+                    serde_json::Value::Bool(value) => SqlValue::from(*value),
+                    serde_json::Value::Number(value) => value.as_i64().map_or_else(
+                        || value.as_f64().map_or(SqlValue::Null, SqlValue::from),
+                        SqlValue::from,
+                    ),
+                    serde_json::Value::String(value) => {
+                        if let Some(encoded) = value.strip_prefix("hex:") {
+                            SqlValue::from(hex::decode(encoded).map_err(|error| {
+                                GolError::BadRequest(format!(
+                                    "backup contains invalid binary data: {error}"
+                                ))
+                            })?)
+                        } else {
+                            SqlValue::from(value.as_str())
+                        }
+                    }
+                    serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
+                        return Err(GolError::BadRequest(
+                            "backup table values must be scalar".to_owned(),
+                        ));
+                    }
+                });
+            }
+            db.execute(&insert, &params).await?;
+            restored += 1;
+        }
     }
 
     Ok(restored)

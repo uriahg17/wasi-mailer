@@ -2,7 +2,7 @@
 
 use gol::db::Migration;
 
-/// Embedded forward-only migrations (`0001`–`0010`) for `mail-gol`.
+/// Embedded forward-only migrations (`0001`–`0012`) for `mail-gol`.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: "0001",
@@ -849,6 +849,597 @@ INSERT INTO folders (id, mailbox_id, slug, name, system_role, sort_order)
 SELECT CONCAT('fld_', mb.id, '_scheduled'), mb.id, 'scheduled', 'Scheduled', 'scheduled', 7
 FROM mailboxes mb
 WHERE NOT EXISTS (SELECT 1 FROM folders f WHERE f.mailbox_id = mb.id AND f.slug = 'scheduled');
+",
+        ),
+    },
+    Migration {
+        version: "0011",
+        name: "settings_parity",
+        sqlite_sql: r"
+ALTER TABLE users ADD COLUMN reset_email TEXT;
+ALTER TABLE users ADD COLUMN avatar_key TEXT;
+ALTER TABLE sessions ADD COLUMN user_agent TEXT;
+ALTER TABLE sessions ADD COLUMN ip TEXT;
+ALTER TABLE sessions ADD COLUMN last_seen_at INTEGER;
+CREATE INDEX IF NOT EXISTS idx_sessions_last_seen ON sessions(user_id, last_seen_at DESC);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    key_prefix TEXT NOT NULL,
+    scopes_json TEXT NOT NULL DEFAULT '[]',
+    mailbox_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER,
+    expires_at INTEGER,
+    revoked_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS app_passwords (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    password_hash TEXT NOT NULL UNIQUE,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER,
+    revoked_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_app_passwords_user ON app_passwords(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS inbox_rules (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    priority INTEGER NOT NULL DEFAULT 100,
+    conditions_json TEXT NOT NULL DEFAULT '[]',
+    actions_json TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_inbox_rules_user ON inbox_rules(user_id, enabled, priority);
+
+CREATE TABLE IF NOT EXISTS auto_replies (
+    mailbox_id TEXT PRIMARY KEY NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    enabled INTEGER NOT NULL DEFAULT 0,
+    subject TEXT NOT NULL DEFAULT '',
+    body_text TEXT NOT NULL DEFAULT '',
+    starts_at INTEGER,
+    ends_at INTEGER,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auto_reply_deliveries (
+    id TEXT PRIMARY KEY NOT NULL,
+    mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    recipient_hash TEXT NOT NULL,
+    window_start INTEGER NOT NULL,
+    sent_at INTEGER NOT NULL,
+    UNIQUE(mailbox_id, recipient_hash, window_start)
+);
+CREATE INDEX IF NOT EXISTS idx_auto_reply_deliveries_sent ON auto_reply_deliveries(mailbox_id, sent_at);
+
+CREATE TABLE IF NOT EXISTS mailbox_aliases (
+    id TEXT PRIMARY KEY NOT NULL,
+    mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    address TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mailbox_aliases_mailbox ON mailbox_aliases(mailbox_id);
+
+CREATE TABLE IF NOT EXISTS mailbox_settings (
+    mailbox_id TEXT PRIMARY KEY NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    signature TEXT NOT NULL DEFAULT '',
+    sharing_enabled INTEGER NOT NULL DEFAULT 0,
+    trash_retention_days INTEGER NOT NULL DEFAULT 30,
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS import_jobs (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    source TEXT NOT NULL,
+    status TEXT NOT NULL,
+    filename TEXT,
+    progress INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_import_jobs_user ON import_jobs(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_import_jobs_mailbox ON import_jobs(mailbox_id, created_at DESC);
+",
+        postgres_sql: Some(
+            r"
+ALTER TABLE users ADD COLUMN IF NOT EXISTS reset_email TEXT;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_key TEXT;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS user_agent TEXT;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS ip TEXT;
+ALTER TABLE sessions ADD COLUMN IF NOT EXISTS last_seen_at BIGINT;
+CREATE INDEX IF NOT EXISTS idx_sessions_last_seen ON sessions(user_id, last_seen_at DESC);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    key_prefix TEXT NOT NULL,
+    scopes_json TEXT NOT NULL DEFAULT '[]',
+    mailbox_ids_json TEXT NOT NULL DEFAULT '[]',
+    created_at BIGINT NOT NULL,
+    last_used_at BIGINT,
+    expires_at BIGINT,
+    revoked_at BIGINT
+);
+CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS app_passwords (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    password_hash TEXT NOT NULL UNIQUE,
+    created_at BIGINT NOT NULL,
+    last_used_at BIGINT,
+    revoked_at BIGINT
+);
+CREATE INDEX IF NOT EXISTS idx_app_passwords_user ON app_passwords(user_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS inbox_rules (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    priority INTEGER NOT NULL DEFAULT 100,
+    conditions_json TEXT NOT NULL DEFAULT '[]',
+    actions_json TEXT NOT NULL DEFAULT '[]',
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_inbox_rules_user ON inbox_rules(user_id, enabled, priority);
+
+CREATE TABLE IF NOT EXISTS auto_replies (
+    mailbox_id TEXT PRIMARY KEY NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    subject TEXT NOT NULL DEFAULT '',
+    body_text TEXT NOT NULL DEFAULT '',
+    starts_at BIGINT,
+    ends_at BIGINT,
+    updated_at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS auto_reply_deliveries (
+    id TEXT PRIMARY KEY NOT NULL,
+    mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    recipient_hash TEXT NOT NULL,
+    window_start BIGINT NOT NULL,
+    sent_at BIGINT NOT NULL,
+    UNIQUE(mailbox_id, recipient_hash, window_start)
+);
+CREATE INDEX IF NOT EXISTS idx_auto_reply_deliveries_sent ON auto_reply_deliveries(mailbox_id, sent_at);
+
+CREATE TABLE IF NOT EXISTS mailbox_aliases (
+    id TEXT PRIMARY KEY NOT NULL,
+    mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    address TEXT NOT NULL UNIQUE,
+    display_name TEXT NOT NULL DEFAULT '',
+    created_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mailbox_aliases_mailbox ON mailbox_aliases(mailbox_id);
+
+CREATE TABLE IF NOT EXISTS mailbox_settings (
+    mailbox_id TEXT PRIMARY KEY NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    signature TEXT NOT NULL DEFAULT '',
+    sharing_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+    trash_retention_days INTEGER NOT NULL DEFAULT 30,
+    updated_at BIGINT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS import_jobs (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    source TEXT NOT NULL,
+    status TEXT NOT NULL,
+    filename TEXT,
+    progress INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_import_jobs_user ON import_jobs(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_import_jobs_mailbox ON import_jobs(mailbox_id, created_at DESC);
+",
+        ),
+        mysql_sql: Some(
+            r"
+ALTER TABLE users ADD COLUMN reset_email TEXT NULL;
+ALTER TABLE users ADD COLUMN avatar_key TEXT NULL;
+ALTER TABLE sessions ADD COLUMN user_agent TEXT NULL;
+ALTER TABLE sessions ADD COLUMN ip TEXT NULL;
+ALTER TABLE sessions ADD COLUMN last_seen_at BIGINT NULL;
+CREATE INDEX idx_sessions_last_seen ON sessions(user_id, last_seen_at DESC);
+
+CREATE TABLE IF NOT EXISTS api_keys (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    user_id VARCHAR(64) NOT NULL,
+    name VARCHAR(255) NOT NULL,
+    key_hash VARCHAR(128) NOT NULL UNIQUE,
+    key_prefix VARCHAR(32) NOT NULL,
+    scopes_json LONGTEXT NOT NULL,
+    mailbox_ids_json LONGTEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    last_used_at BIGINT NULL,
+    expires_at BIGINT NULL,
+    revoked_at BIGINT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    INDEX idx_api_keys_user (user_id, created_at DESC)
+);
+
+CREATE TABLE IF NOT EXISTS app_passwords (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    user_id VARCHAR(64) NOT NULL,
+    label VARCHAR(255) NOT NULL,
+    password_hash VARCHAR(128) NOT NULL UNIQUE,
+    created_at BIGINT NOT NULL,
+    last_used_at BIGINT NULL,
+    revoked_at BIGINT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    INDEX idx_app_passwords_user (user_id, created_at DESC)
+);
+
+CREATE TABLE IF NOT EXISTS inbox_rules (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    user_id VARCHAR(64) NOT NULL,
+    name VARCHAR(255) NOT NULL,
+    enabled TINYINT(1) NOT NULL DEFAULT 1,
+    priority INT NOT NULL DEFAULT 100,
+    conditions_json LONGTEXT NOT NULL,
+    actions_json LONGTEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    INDEX idx_inbox_rules_user (user_id, enabled, priority)
+);
+
+CREATE TABLE IF NOT EXISTS auto_replies (
+    mailbox_id VARCHAR(64) PRIMARY KEY NOT NULL,
+    enabled TINYINT(1) NOT NULL DEFAULT 0,
+    subject TEXT NOT NULL,
+    body_text LONGTEXT NOT NULL,
+    starts_at BIGINT NULL,
+    ends_at BIGINT NULL,
+    updated_at BIGINT NOT NULL,
+    FOREIGN KEY (mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS auto_reply_deliveries (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    mailbox_id VARCHAR(64) NOT NULL,
+    recipient_hash VARCHAR(128) NOT NULL,
+    window_start BIGINT NOT NULL,
+    sent_at BIGINT NOT NULL,
+    UNIQUE KEY uq_auto_reply_window (mailbox_id, recipient_hash, window_start),
+    INDEX idx_auto_reply_deliveries_sent (mailbox_id, sent_at),
+    FOREIGN KEY (mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS mailbox_aliases (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    mailbox_id VARCHAR(64) NOT NULL,
+    address VARCHAR(255) NOT NULL UNIQUE,
+    display_name VARCHAR(255) NOT NULL DEFAULT '',
+    created_at BIGINT NOT NULL,
+    INDEX idx_mailbox_aliases_mailbox (mailbox_id),
+    FOREIGN KEY (mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS mailbox_settings (
+    mailbox_id VARCHAR(64) PRIMARY KEY NOT NULL,
+    signature LONGTEXT NOT NULL,
+    sharing_enabled TINYINT(1) NOT NULL DEFAULT 0,
+    trash_retention_days INT NOT NULL DEFAULT 30,
+    updated_at BIGINT NOT NULL,
+    FOREIGN KEY (mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS import_jobs (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    user_id VARCHAR(64) NOT NULL,
+    mailbox_id VARCHAR(64) NOT NULL,
+    source VARCHAR(32) NOT NULL,
+    status VARCHAR(32) NOT NULL,
+    filename VARCHAR(255),
+    progress INT NOT NULL DEFAULT 0,
+    error TEXT,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    INDEX idx_import_jobs_user (user_id, created_at DESC),
+    INDEX idx_import_jobs_mailbox (mailbox_id, created_at DESC),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE
+);
+",
+        ),
+    },
+    Migration {
+        version: "0012",
+        name: "admin_parity",
+        sqlite_sql: r"
+ALTER TABLE mailboxes ADD COLUMN catch_all INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE routing_rules ADD COLUMN phase TEXT NOT NULL DEFAULT 'primary';
+
+CREATE TABLE IF NOT EXISTS spam_rules (
+    id TEXT PRIMARY KEY NOT NULL,
+    field TEXT NOT NULL,
+    pattern TEXT NOT NULL,
+    action TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 100,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_spam_rules_order ON spam_rules(enabled, priority);
+
+CREATE TABLE IF NOT EXISTS spam_training (
+    id TEXT PRIMARY KEY NOT NULL,
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    trained_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(message_id)
+);
+
+CREATE TABLE IF NOT EXISTS webhooks (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    target_url TEXT NOT NULL,
+    secret_box TEXT NOT NULL,
+    events_json TEXT NOT NULL DEFAULT '[]',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    retry_limit INTEGER NOT NULL DEFAULT 5,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_webhooks_enabled ON webhooks(enabled, created_at);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    id TEXT PRIMARY KEY NOT NULL,
+    webhook_id TEXT NOT NULL REFERENCES webhooks(id) ON DELETE CASCADE,
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER,
+    response_code INTEGER,
+    response_body TEXT,
+    created_at INTEGER NOT NULL,
+    delivered_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_retry ON webhook_deliveries(status, next_attempt_at);
+
+CREATE TABLE IF NOT EXISTS admin_api_keys (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    key_prefix TEXT NOT NULL,
+    scopes_json TEXT NOT NULL DEFAULT '[]',
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER,
+    expires_at INTEGER,
+    revoked_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS backup_jobs (
+    id TEXT PRIMARY KEY NOT NULL,
+    actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    status TEXT NOT NULL,
+    storage_key TEXT,
+    checksum TEXT,
+    size_bytes INTEGER,
+    error TEXT,
+    created_at INTEGER NOT NULL,
+    completed_at INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS ai_usage (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    model TEXT NOT NULL,
+    request_type TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL DEFAULT 0,
+    output_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_micros INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_usage_created ON ai_usage(created_at DESC);
+",
+        postgres_sql: Some(
+            r"
+ALTER TABLE mailboxes ADD COLUMN IF NOT EXISTS catch_all BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE routing_rules ADD COLUMN IF NOT EXISTS phase TEXT NOT NULL DEFAULT 'primary';
+
+CREATE TABLE IF NOT EXISTS spam_rules (
+    id TEXT PRIMARY KEY NOT NULL,
+    field TEXT NOT NULL,
+    pattern TEXT NOT NULL,
+    action TEXT NOT NULL,
+    priority INTEGER NOT NULL DEFAULT 100,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_spam_rules_order ON spam_rules(enabled, priority);
+
+CREATE TABLE IF NOT EXISTS spam_training (
+    id TEXT PRIMARY KEY NOT NULL,
+    message_id TEXT NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    mailbox_id TEXT NOT NULL REFERENCES mailboxes(id) ON DELETE CASCADE,
+    label TEXT NOT NULL,
+    trained_by TEXT REFERENCES users(id) ON DELETE SET NULL,
+    created_at BIGINT NOT NULL,
+    UNIQUE(message_id)
+);
+
+CREATE TABLE IF NOT EXISTS webhooks (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    target_url TEXT NOT NULL,
+    secret_box TEXT NOT NULL,
+    events_json TEXT NOT NULL DEFAULT '[]',
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    retry_limit INTEGER NOT NULL DEFAULT 5,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_webhooks_enabled ON webhooks(enabled, created_at);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    id TEXT PRIMARY KEY NOT NULL,
+    webhook_id TEXT NOT NULL REFERENCES webhooks(id) ON DELETE CASCADE,
+    event_type TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    status TEXT NOT NULL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at BIGINT,
+    response_code INTEGER,
+    response_body TEXT,
+    created_at BIGINT NOT NULL,
+    delivered_at BIGINT
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_retry ON webhook_deliveries(status, next_attempt_at);
+
+CREATE TABLE IF NOT EXISTS admin_api_keys (
+    id TEXT PRIMARY KEY NOT NULL,
+    name TEXT NOT NULL,
+    key_hash TEXT NOT NULL UNIQUE,
+    key_prefix TEXT NOT NULL,
+    scopes_json TEXT NOT NULL DEFAULT '[]',
+    created_at BIGINT NOT NULL,
+    last_used_at BIGINT,
+    expires_at BIGINT,
+    revoked_at BIGINT
+);
+
+CREATE TABLE IF NOT EXISTS backup_jobs (
+    id TEXT PRIMARY KEY NOT NULL,
+    actor_user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    status TEXT NOT NULL,
+    storage_key TEXT,
+    checksum TEXT,
+    size_bytes BIGINT,
+    error TEXT,
+    created_at BIGINT NOT NULL,
+    completed_at BIGINT
+);
+
+CREATE TABLE IF NOT EXISTS ai_usage (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT REFERENCES users(id) ON DELETE SET NULL,
+    model TEXT NOT NULL,
+    request_type TEXT NOT NULL,
+    input_tokens BIGINT NOT NULL DEFAULT 0,
+    output_tokens BIGINT NOT NULL DEFAULT 0,
+    cost_micros BIGINT NOT NULL DEFAULT 0,
+    created_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ai_usage_created ON ai_usage(created_at DESC);
+",
+        ),
+        mysql_sql: Some(
+            r"
+ALTER TABLE mailboxes ADD COLUMN catch_all TINYINT(1) NOT NULL DEFAULT 0;
+ALTER TABLE routing_rules ADD COLUMN phase VARCHAR(32) NOT NULL DEFAULT 'primary';
+
+CREATE TABLE IF NOT EXISTS spam_rules (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    field VARCHAR(64) NOT NULL,
+    pattern VARCHAR(512) NOT NULL,
+    action VARCHAR(32) NOT NULL,
+    priority INT NOT NULL DEFAULT 100,
+    enabled TINYINT(1) NOT NULL DEFAULT 1,
+    created_at BIGINT NOT NULL,
+    INDEX idx_spam_rules_order (enabled, priority)
+);
+
+CREATE TABLE IF NOT EXISTS spam_training (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    message_id VARCHAR(64) NOT NULL UNIQUE,
+    mailbox_id VARCHAR(64) NOT NULL,
+    label VARCHAR(32) NOT NULL,
+    trained_by VARCHAR(64),
+    created_at BIGINT NOT NULL,
+    FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE,
+    FOREIGN KEY (mailbox_id) REFERENCES mailboxes(id) ON DELETE CASCADE,
+    FOREIGN KEY (trained_by) REFERENCES users(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS webhooks (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    name VARCHAR(255) NOT NULL,
+    target_url VARCHAR(2048) NOT NULL,
+    secret_box TEXT NOT NULL,
+    events_json LONGTEXT NOT NULL,
+    enabled TINYINT(1) NOT NULL DEFAULT 1,
+    retry_limit INT NOT NULL DEFAULT 5,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    INDEX idx_webhooks_enabled (enabled, created_at)
+);
+
+CREATE TABLE IF NOT EXISTS webhook_deliveries (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    webhook_id VARCHAR(64) NOT NULL,
+    event_type VARCHAR(128) NOT NULL,
+    payload_json LONGTEXT NOT NULL,
+    status VARCHAR(32) NOT NULL,
+    attempts INT NOT NULL DEFAULT 0,
+    next_attempt_at BIGINT NULL,
+    response_code INT NULL,
+    response_body TEXT,
+    created_at BIGINT NOT NULL,
+    delivered_at BIGINT NULL,
+    INDEX idx_webhook_deliveries_retry (status, next_attempt_at),
+    FOREIGN KEY (webhook_id) REFERENCES webhooks(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS admin_api_keys (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    name VARCHAR(255) NOT NULL,
+    key_hash VARCHAR(128) NOT NULL UNIQUE,
+    key_prefix VARCHAR(32) NOT NULL,
+    scopes_json LONGTEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    last_used_at BIGINT NULL,
+    expires_at BIGINT NULL,
+    revoked_at BIGINT NULL
+);
+
+CREATE TABLE IF NOT EXISTS backup_jobs (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    actor_user_id VARCHAR(64),
+    status VARCHAR(32) NOT NULL,
+    storage_key VARCHAR(512),
+    checksum VARCHAR(128),
+    size_bytes BIGINT,
+    error TEXT,
+    created_at BIGINT NOT NULL,
+    completed_at BIGINT NULL,
+    FOREIGN KEY (actor_user_id) REFERENCES users(id) ON DELETE SET NULL
+);
+
+CREATE TABLE IF NOT EXISTS ai_usage (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    user_id VARCHAR(64),
+    model VARCHAR(255) NOT NULL,
+    request_type VARCHAR(64) NOT NULL,
+    input_tokens BIGINT NOT NULL DEFAULT 0,
+    output_tokens BIGINT NOT NULL DEFAULT 0,
+    cost_micros BIGINT NOT NULL DEFAULT 0,
+    created_at BIGINT NOT NULL,
+    INDEX idx_ai_usage_created (created_at DESC),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
+);
 ",
         ),
     },

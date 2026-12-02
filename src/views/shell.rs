@@ -362,6 +362,29 @@ pub(super) fn render_shell_page(
             r#"<a class="compose-pill" href="/inbox" title="Back to Mail">{ICO_CHEV_L}<span>Back to Mail</span></a>
         <nav aria-label="Admin sections">{admin_nav}</nav>"#
         )
+    } else if let Some(settings_slug) = ctx.active_nav.strip_prefix("settings:") {
+        let items = [
+            ("account", "Account", ICO_USERS),
+            ("inbox", "Inbox", ICO_MAIL),
+            ("security", "Security", ICO_SHIELD),
+            ("api-keys", "API keys", ICO_KB),
+            ("app-passwords", "App passwords", ICO_SHIELD),
+            ("rules", "Rules", ICO_FILTER),
+            ("mailboxes", "Mailboxes", ICO_GRID),
+            ("import", "Import", ICO_ARCHIVE),
+            ("export", "Export", ICO_DOWNLOAD),
+        ];
+        let mut settings_nav = String::new();
+        for (slug, label, icon) in items {
+            let cls = if settings_slug == slug { " active" } else { "" };
+            settings_nav.push_str(&format!(
+                r#"<li><a class="nav-link{cls}" href="/settings/{slug}" title="{label}">{icon}<span class="nav-label">{label}</span></a></li>"#
+            ));
+        }
+        format!(
+            r#"<a class="compose-pill" href="/inbox" title="Back to Mail">{ICO_CHEV_L}<span>Back to Mail</span></a>
+        <nav aria-label="Settings sections"><div class="nav-section">Settings</div><ul class="nav-list">{settings_nav}</ul></nav>"#
+        )
     } else {
         format!(
             r#"<a class="compose-pill" href="{compose_href}" title="Compose">{ICO_PENCIL}<span>Compose</span></a>
@@ -416,7 +439,7 @@ pub(super) fn render_shell_page(
             <button type="button" class="theme-chip" data-set-theme="light">Light</button>
             <button type="button" class="theme-chip" data-set-theme="dark">Dark</button>
           </div>
-          <a class="popover-item" href="/settings">{ICO_SETTINGS}<span>Settings</span></a>
+          <a class="popover-item" href="/settings/account">{ICO_SETTINGS}<span>Settings</span></a>
           <button type="button" class="popover-item" data-open-palette>{ICO_KB}<span>Command palette</span></button>
           <button type="button" class="popover-item" data-open-shortcuts>{ICO_KB}<span>Keyboard shortcuts</span><kbd>?</kbd></button>
           <form method="post" action="/logout" style="margin:0">
