@@ -1,5 +1,6 @@
 /* mail-gol — Linear Obsidian Dark & Crisp Light Design System (MIT clean-room) */
 :root {
+  color-scheme: light;
   --bg: #f6f7f9;
   --chrome: #f1f2f5;
   --surface: #ffffff;
@@ -40,6 +41,7 @@
 
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
+    color-scheme: dark;
     --bg: #111316;
     --chrome: #15171b;
     --surface: #181a1f;
@@ -70,6 +72,7 @@
 }
 
 :root[data-theme="dark"] {
+  color-scheme: dark;
   --bg: #111316;
   --chrome: #15171b;
   --surface: #181a1f;
@@ -113,6 +116,32 @@ html, body {
 }
 a { color: inherit; text-decoration: none; }
 button, input, textarea, select { font-family: inherit; color: inherit; }
+input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 15px;
+  height: 15px;
+  border-radius: 4px;
+  border: 1.5px solid var(--border-strong);
+  background: transparent;
+  cursor: pointer;
+  display: inline-grid;
+  place-items: center;
+  transition: background 100ms ease, border-color 100ms ease;
+}
+input[type="checkbox"]:hover { border-color: var(--accent); }
+input[type="checkbox"]:checked {
+  background: var(--accent);
+  border-color: var(--accent);
+}
+input[type="checkbox"]:checked::after {
+  content: "";
+  width: 8px;
+  height: 4.5px;
+  border-left: 1.8px solid #fff;
+  border-bottom: 1.8px solid #fff;
+  transform: rotate(-45deg) translate(0.5px, -0.5px);
+}
 svg { display: block; flex-shrink: 0; }
 
 /* Subtle top progress indicator for PJAX */
@@ -765,12 +794,14 @@ body.ai-open.ai-expanded .page-pane {
 .reader-sender-row {
   display: flex;
   align-items: center;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px 12px;
   padding-bottom: 18px;
   border-bottom: 1px solid var(--border);
   margin-bottom: 18px;
 }
-.reader-sender-meta { flex: 1; min-width: 0; }
+.reader-sender-meta { flex: 1; min-width: 160px; overflow: hidden; }
+.reader-sender-meta > div { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .reader-sender-name {
   font-size: 13.5px;
   font-weight: 600;
