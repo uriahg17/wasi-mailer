@@ -1437,6 +1437,7 @@
     });
     const initialContact = rowsEl.querySelector(".crm-row");
     if (initialContact && window.innerWidth > 1099) selectContact(initialContact);
+    else rowsEl.querySelectorAll(".crm-row.active").forEach((r) => r.classList.remove("active"));
 
     const copyBtn = document.getElementById("crm-det-copy");
     if (copyBtn) {
