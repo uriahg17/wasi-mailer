@@ -250,6 +250,24 @@ async fn dispatch_due_calendar_reminders(state: &AppState, now: i64) -> Result<u
                 .await?;
             return Err(error);
         }
+        let push_payload = serde_json::json!({
+            "title": "Calendar reminder",
+            "body": format!("{} starts in {} minutes", event.text("title")?, reminder_minutes),
+            "url": "/calendar",
+            "tag": format!("calendar-reminder-{id}"),
+        });
+        if let Err(error) = crate::push::send_to_user(
+            state.db.as_ref(),
+            state.provider_http.as_ref(),
+            &state.secret_key,
+            &user_id,
+            &push_payload,
+            now,
+        )
+        .await
+        {
+            tracing::warn!(%error, user_id, "calendar reminder push failed");
+        }
         dispatched = dispatched.saturating_add(1);
     }
     Ok(dispatched)

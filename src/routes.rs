@@ -97,6 +97,7 @@ fn invalidate_dns_status(state: &AppState, domain_id: &str) -> Result<()> {
 
 const APP_CSS: &str = include_str!("../static/app.css");
 const APP_JS: &str = include_str!("../static/app.js");
+const SERVICE_WORKER_JS: &str = include_str!("../static/sw.js");
 
 /// Clock provider for deterministic testing and portable timestamps.
 pub trait Clock: Send + Sync {
@@ -4867,6 +4868,89 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     })?;
 
     let s = Arc::clone(&state);
+    let router = router.get("/api/settings/push/vapid-key", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let _user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            match crate::push::vapid_public_key(s.db.as_ref(), &s.secret_key, s.clock.now_unix())
+                .await
+            {
+                Ok(public_key) => {
+                    Json(serde_json::json!({ "public_key": public_key })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/settings/push/subscriptions", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct Input {
+                endpoint: String,
+                keys: Keys,
+            }
+            #[derive(Deserialize)]
+            struct Keys {
+                p256dh: String,
+                auth: String,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let input: Input = match req.json() {
+                Ok(input) => input,
+                Err(_) => {
+                    return settings_validation_response("subscription", "invalid JSON payload");
+                }
+            };
+            match crate::push::save_subscription(
+                s.db.as_ref(),
+                &user.id,
+                &input.endpoint,
+                &input.keys.p256dh,
+                &input.keys.auth,
+                &s.secret_key,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(()) => Json(serde_json::json!({ "saved": true })).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/settings/push/subscriptions", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct Input {
+                endpoint: String,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let input: Input = match req.json() {
+                Ok(input) => input,
+                Err(_) => {
+                    return settings_validation_response("subscription", "invalid JSON payload");
+                }
+            };
+            match crate::push::remove_subscription(s.db.as_ref(), &user.id, &input.endpoint).await {
+                Ok(removed) => Json(serde_json::json!({ "removed": removed })).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
     let router = router.get("/api/settings/auto-reply", move |req| {
         let s = Arc::clone(&s);
         async move {
@@ -6463,6 +6547,22 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         .into_response();
         append_header(&mut resp, header::CACHE_CONTROL, "no-cache");
         resp
+    })?;
+
+    let router = router.get("/sw.js", |_req| async {
+        let mut response = Binary {
+            content_type: "application/javascript; charset=utf-8".to_owned(),
+            body: Bytes::from_static(SERVICE_WORKER_JS.as_bytes()),
+            content_disposition: None,
+        }
+        .into_response();
+        append_header(&mut response, header::CACHE_CONTROL, "no-cache");
+        append_header(
+            &mut response,
+            header::HeaderName::from_static("service-worker-allowed"),
+            "/",
+        );
+        response
     })?;
 
     // GET /static/app.js (content-hashed ?v= in HTML; no-cache prevents stale runtime)

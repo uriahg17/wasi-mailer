@@ -276,6 +276,19 @@ pub async fn run_scheduled_backup(
 
 const ADDITIONAL_BACKUP_TABLES: &[(&str, &[&str])] = &[
     (
+        "push_subscriptions",
+        &[
+            "id",
+            "user_id",
+            "endpoint",
+            "endpoint_hash",
+            "p256dh",
+            "auth_secret",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
         "calendar_events",
         &[
             "id",

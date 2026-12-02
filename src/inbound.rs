@@ -281,6 +281,21 @@ pub async fn process_inbound_job_with_resolver_and_secret(
     resolver: Option<&dyn MailTransportResolver>,
     secret_key: &[u8; 32],
 ) -> Result<QueueOutcome> {
+    process_inbound_job_with_resolver_and_secret_and_http(
+        db, store, job, resolver, secret_key, None,
+    )
+    .await
+}
+
+/// Processes an inbound job and optionally delivers new-message push notifications.
+pub async fn process_inbound_job_with_resolver_and_secret_and_http(
+    db: &dyn Database,
+    store: &dyn ObjectStore,
+    job: &InboundJob,
+    resolver: Option<&dyn MailTransportResolver>,
+    secret_key: &[u8; 32],
+    push_http: Option<&dyn gol::http_client::HttpClient>,
+) -> Result<QueueOutcome> {
     // 1. Idempotency check
     if let Some(existing) = db
         .query_one(
@@ -764,6 +779,40 @@ pub async fn process_inbound_job_with_resolver_and_secret(
         .await
     {
         tracing::warn!(mailbox_id, error = %error, "could not persist inbound notification");
+    }
+    if let Some(http) = push_http {
+        let users = db
+            .query(
+                "SELECT user_id FROM mailbox_members WHERE mailbox_id = ?",
+                &[SqlValue::from(mailbox_id.as_str())],
+            )
+            .await;
+        match users {
+            Ok(users) => {
+                let payload = serde_json::json!({
+                    "title": subject,
+                    "body": format!("New message from {sender_name}"),
+                    "url": "/inbox",
+                    "tag": format!("message-{msg_id}"),
+                });
+                for row in users {
+                    if let Ok(user_id) = row.text("user_id")
+                        && let Err(error) = crate::push::send_to_user(
+                            db,
+                            http,
+                            secret_key,
+                            &user_id,
+                            &payload,
+                            job.received_at,
+                        )
+                        .await
+                    {
+                        tracing::warn!(%error, user_id, "new-message push failed");
+                    }
+                }
+            }
+            Err(error) => tracing::warn!(mailbox_id, %error, "could not load push recipients"),
+        }
     }
     Ok(QueueOutcome::Ack)
 }

@@ -58,6 +58,8 @@ pub fn render_settings_page(
     <label class="settings-toggle"><input type="checkbox" name="latest_first"><span>Show newest messages first</span></label>
     <label class="settings-toggle"><input type="checkbox" name="shortcuts_enabled"><span>Enable keyboard shortcuts</span></label>
     <label class="settings-toggle"><input type="checkbox" name="notifications_enabled"><span>Desktop notifications</span></label>
+    <label class="settings-toggle"><input type="checkbox" id="settings-push-enabled"><span>Web Push notifications for this browser</span></label>
+    <p id="settings-push-status" role="status" class="muted">Receive notifications when mail-gol is in the background.</p>
     <label class="settings-toggle"><input type="checkbox" name="track_opens_default"><span>Enable open tracking by default</span></label>
     <div class="settings-actions"><span id="settings-inbox-status" role="status"></span><button class="pill-btn primary" type="submit">Save preferences</button></div>
   </form>

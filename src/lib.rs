@@ -21,6 +21,7 @@ pub mod outbound;
 pub mod pim;
 pub mod prefs;
 pub mod providers;
+pub mod push;
 pub mod repo;
 pub mod routes;
 pub mod routing;

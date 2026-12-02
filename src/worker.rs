@@ -16,7 +16,7 @@ use gol::storage::{ObjectStore, r2::R2Store};
 use worker::MessageExt;
 
 use crate::import::process_import_job_chunk;
-use crate::inbound::{InboundJob, ingest_raw_email, process_inbound_job_with_resolver_and_secret};
+use crate::inbound::{InboundJob, ingest_raw_email};
 use crate::outbound::process_outbound_job;
 use crate::providers::DomainTransportResolver;
 use crate::routes::{AppState, Clock, build_router};
@@ -499,7 +499,7 @@ pub async fn queue(
     let transport_resolver = DomainTransportResolver::with_runtime(
         Arc::clone(&db) as Arc<dyn Database>,
         mail_transport,
-        provider_http,
+        Arc::clone(&provider_http),
         secret_key,
     );
     if let Ok(binding) = env.send_email("EMAIL") {
@@ -685,12 +685,13 @@ pub async fn queue(
             msg.ack();
             continue;
         };
-        let result = process_inbound_job_with_resolver_and_secret(
+        let result = crate::inbound::process_inbound_job_with_resolver_and_secret_and_http(
             db.as_ref(),
             store.as_ref(),
             &job,
             Some(&transport_resolver),
             &secret_key,
+            Some(provider_http.as_ref()),
         )
         .await;
         if matches!(&result, Ok(QueueOutcome::Ack)) {

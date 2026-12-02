@@ -2348,7 +2348,68 @@
   initDrive();
   initAdmin();
   initSettings();
+  initWebPushSettings();
   initComposer();
+  }
+
+  function initWebPushSettings() {
+    const toggle = document.getElementById("settings-push-enabled");
+    if (!toggle || toggle.dataset.initialized) return;
+    toggle.dataset.initialized = "true";
+    const status = document.getElementById("settings-push-status");
+    const setStatus = (text) => { if (status) status.textContent = text; };
+    if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {
+      toggle.disabled = true;
+      setStatus("Web Push is not supported in this browser.");
+      return;
+    }
+    let registration;
+    navigator.serviceWorker.register("/sw.js").then(async (value) => {
+      registration = value;
+      const subscription = await registration.pushManager.getSubscription();
+      toggle.checked = Boolean(subscription);
+      if (subscription) {
+        await settingsJson("/api/settings/push/subscriptions", {
+          method: "POST", body: JSON.stringify(subscription.toJSON())
+        });
+      }
+    }).catch(() => {
+      toggle.disabled = true;
+      setStatus("Could not register the notification service worker.");
+    });
+    toggle.addEventListener("change", async () => {
+      toggle.disabled = true;
+      try {
+        registration ||= await navigator.serviceWorker.register("/sw.js");
+        if (toggle.checked) {
+          const permission = Notification.permission === "default" ? await Notification.requestPermission() : Notification.permission;
+          if (permission !== "granted") throw new Error("Notification permission was not granted.");
+          const { public_key: publicKey } = await settingsJson("/api/settings/push/vapid-key");
+          let subscription = await registration.pushManager.getSubscription();
+          if (!subscription) {
+            const encodedKey = publicKey.replaceAll("-", "+").replaceAll("_", "/");
+            const paddedKey = encodedKey + "=".repeat((4 - encodedKey.length % 4) % 4);
+            const applicationServerKey = Uint8Array.from(atob(paddedKey), (c) => c.charCodeAt(0));
+            subscription = await registration.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey });
+          }
+          await settingsJson("/api/settings/push/subscriptions", { method: "POST", body: JSON.stringify(subscription.toJSON()) });
+          toggle.checked = true;
+          setStatus("Web Push is enabled for this browser.");
+        } else {
+          const subscription = await registration.pushManager.getSubscription();
+          if (subscription) {
+            await settingsJson("/api/settings/push/subscriptions", { method: "DELETE", body: JSON.stringify({ endpoint: subscription.endpoint }) });
+            await subscription.unsubscribe();
+          }
+          setStatus("Web Push is disabled for this browser.");
+        }
+      } catch (error) {
+        toggle.checked = !toggle.checked;
+        setStatus(error.message || "Could not update Web Push settings.");
+      } finally {
+        toggle.disabled = false;
+      }
+    });
   }
 
   function initUserAvatar() {

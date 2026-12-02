@@ -29,13 +29,16 @@ bytes = "1.11"
 gol = { path = "../gol", default-features = false }
 hex = "0.4"
 hmac = "0.12"
+hkdf = "0.12"
 html-escape = "0.2"
 http = "1.4"
 lettre = { version = "0.11.24", default-features = false, features = ["builder", "smtp-transport", "tokio1-rustls-tls"], optional = true }
 qrcodegen = "1.8"
 mail-builder = { version = "0.4", default-features = false }
 mail-parser = { version = "0.11", default-features = false }
-p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8", "ecdh"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+getrandom = { version = "0.2", features = ["js"] }
 rsa = { version = "0.9.8", features = ["sha1", "sha2"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
