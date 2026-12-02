@@ -40,8 +40,9 @@ use crate::import::process_import_job_chunk;
 use crate::inbound::ingest_raw_email;
 use crate::jmap::{JmapRequest, build_jmap_session, execute_jmap};
 use crate::mfa::{
-    RegisterPasskeyInput, enroll_totp, issue_passkey_challenge, list_passkeys,
-    regenerate_recovery_codes, register_passkey, verify_and_enable_totp, verify_mfa_or_recovery,
+    PasskeyAssertionInput, RegisterPasskeyInput, enroll_totp, issue_passkey_challenge,
+    list_passkeys, regenerate_recovery_codes, register_passkey, verify_and_enable_totp,
+    verify_mfa_or_recovery, verify_passkey_assertion,
 };
 use crate::outbound::{
     DraftInput, SendInput, delete_draft, retry_outbound_job, save_draft, send_message,
@@ -2614,6 +2615,30 @@ const MFA_CHALLENGE_COOKIE: &str = "mail_gol_mfa_challenge";
 const MFA_CHALLENGE_TTL_SECS: i64 = 300;
 const STEP_UP_TTL_SECS: i64 = 600;
 
+fn passkey_origin_and_rp_id(state: &AppState, req: &Request) -> Result<(String, String)> {
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|value| value.to_str().ok())
+        .filter(|origin| {
+            state
+                .allowed_origins
+                .iter()
+                .any(|allowed| allowed == origin)
+        })
+        .ok_or_else(|| GolError::Unauthorized("invalid passkey origin".to_owned()))?
+        .to_owned();
+    let uri = origin
+        .parse::<http::Uri>()
+        .map_err(|_| GolError::Unauthorized("invalid passkey origin".to_owned()))?;
+    let rp_id = uri
+        .host()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| GolError::Unauthorized("invalid passkey origin".to_owned()))?
+        .to_owned();
+    Ok((origin, rp_id))
+}
+
 async fn perform_login(state: &AppState, email: &str, pw: &str) -> Result<LoginOutcome> {
     let rl_key = format!("login:{}", email.trim().to_ascii_lowercase());
     enforce_rate_limit(
@@ -3957,6 +3982,233 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     e.into_response()
                 }
             }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/auth/passkey/challenge", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct PasskeyChallengeRequest {
+                #[serde(default)]
+                email: Option<String>,
+            }
+            let body: PasskeyChallengeRequest = match req.json() {
+                Ok(body) => body,
+                Err(error) => return error.into_response(),
+            };
+            let (user_id, purpose) = if let Some(token) = req.cookie(MFA_CHALLENGE_COOKIE) {
+                let token_hash = password::hash_token_sha256(&token);
+                match s
+                    .db
+                    .query_one(
+                        "SELECT user_id FROM login_mfa_challenges
+                         WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? AND attempts < 5",
+                        &[
+                            gol::db::SqlValue::from(token_hash.as_str()),
+                            gol::db::SqlValue::from(s.clock.now_unix()),
+                        ],
+                    )
+                    .await
+                {
+                    Ok(Some(row)) => match row.text("user_id") {
+                        Ok(user_id) => (user_id, "mfa_assertion"),
+                        Err(error) => return error.into_response(),
+                    },
+                    Ok(None) => {
+                        return GolError::Unauthorized("passkey sign-in unavailable".to_owned())
+                            .into_response();
+                    }
+                    Err(error) => return error.into_response(),
+                }
+            } else {
+                let Some(email) = body.email.as_deref().map(str::trim).filter(|v| !v.is_empty())
+                else {
+                    return GolError::Unauthorized("passkey sign-in unavailable".to_owned())
+                        .into_response();
+                };
+                let email_key = email.to_ascii_lowercase();
+                if enforce_rate_limit(
+                    s.rate_limiter.as_ref(),
+                    &format!("login:{email_key}"),
+                    10,
+                    60,
+                    s.clock.now_unix(),
+                )
+                .await
+                .is_err()
+                {
+                    return GolError::Unauthorized("passkey sign-in unavailable".to_owned())
+                        .into_response();
+                }
+                match find_user_for_login(s.db.as_ref(), email).await {
+                    Ok(Some(record)) if !record.user.disabled => {
+                        (record.user.id, "login_assertion")
+                    }
+                    _ => {
+                        return GolError::Unauthorized("passkey sign-in unavailable".to_owned())
+                            .into_response();
+                    }
+                }
+            };
+            let credentials = match list_passkeys(s.db.as_ref(), &user_id).await {
+                Ok(credentials) if !credentials.is_empty() => credentials,
+                _ => {
+                    return GolError::Unauthorized("passkey sign-in unavailable".to_owned())
+                        .into_response();
+                }
+            };
+            match issue_passkey_challenge(
+                s.db.as_ref(),
+                &user_id,
+                purpose,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(challenge) => Json(serde_json::json!({
+                    "challenge": challenge.challenge,
+                    "credentials": credentials.into_iter().map(|credential| credential.credential_id).collect::<Vec<_>>()
+                }))
+                .into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/auth/passkey/verify", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let input: PasskeyAssertionInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            let (origin, rp_id) = match passkey_origin_and_rp_id(&s, &req) {
+                Ok(origin) => origin,
+                Err(error) => return error.into_response(),
+            };
+            let assertion = match verify_passkey_assertion(
+                s.db.as_ref(),
+                &input,
+                &origin,
+                &rp_id,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(assertion) => assertion,
+                Err(error) => {
+                    if let Some(token) = req.cookie(MFA_CHALLENGE_COOKIE) {
+                        let token_hash = password::hash_token_sha256(&token);
+                        let _ =
+                            s.db.execute(
+                                "UPDATE login_mfa_challenges SET attempts = attempts + 1
+                                 WHERE token_hash = ? AND used_at IS NULL AND attempts < 5",
+                                &[gol::db::SqlValue::from(token_hash.as_str())],
+                            )
+                            .await;
+                    }
+                    return error.into_response();
+                }
+            };
+            if assertion.purpose == "mfa_assertion" {
+                let Some(token) = req.cookie(MFA_CHALLENGE_COOKIE) else {
+                    return GolError::Unauthorized("invalid or expired MFA challenge".to_owned())
+                        .into_response();
+                };
+                let token_hash = password::hash_token_sha256(&token);
+                let challenge = match s
+                    .db
+                    .query_one(
+                        "SELECT id FROM login_mfa_challenges
+                         WHERE token_hash = ? AND user_id = ? AND used_at IS NULL
+                           AND expires_at > ? AND attempts < 5",
+                        &[
+                            gol::db::SqlValue::from(token_hash.as_str()),
+                            gol::db::SqlValue::from(assertion.user_id.as_str()),
+                            gol::db::SqlValue::from(s.clock.now_unix()),
+                        ],
+                    )
+                    .await
+                {
+                    Ok(Some(challenge)) => challenge,
+                    Ok(None) => {
+                        return GolError::Unauthorized(
+                            "invalid or expired MFA challenge".to_owned(),
+                        )
+                        .into_response();
+                    }
+                    Err(error) => return error.into_response(),
+                };
+                let challenge_id = match challenge.text("id") {
+                    Ok(id) => id,
+                    Err(error) => return error.into_response(),
+                };
+                match s
+                    .db
+                    .execute(
+                        "UPDATE login_mfa_challenges SET used_at = ?
+                         WHERE id = ? AND used_at IS NULL AND expires_at > ? AND attempts < 5",
+                        &[
+                            gol::db::SqlValue::from(s.clock.now_unix()),
+                            gol::db::SqlValue::from(challenge_id.as_str()),
+                            gol::db::SqlValue::from(s.clock.now_unix()),
+                        ],
+                    )
+                    .await
+                {
+                    Ok(1) => {}
+                    Ok(_) => {
+                        return GolError::Unauthorized(
+                            "invalid or expired MFA challenge".to_owned(),
+                        )
+                        .into_response();
+                    }
+                    Err(error) => return error.into_response(),
+                }
+            }
+            let user = match find_user_by_id(s.db.as_ref(), &assertion.user_id).await {
+                Ok(Some(user)) if !user.disabled => user,
+                Ok(_) => {
+                    return GolError::Unauthorized("passkey sign-in unavailable".to_owned())
+                        .into_response();
+                }
+                Err(error) => return error.into_response(),
+            };
+            let issued = match DbSessionStore::new(s.db.as_ref())
+                .create(&user.id, s.clock.now_unix(), DEFAULT_SESSION_TTL_SECS)
+                .await
+            {
+                Ok(issued) => issued,
+                Err(error) => return error.into_response(),
+            };
+            let cookie = build_session_cookie(
+                DEFAULT_SESSION_COOKIE,
+                &issued.raw_token,
+                DEFAULT_SESSION_TTL_SECS,
+                s.secure_cookies,
+            );
+            let next_path = if user_needs_onboarding(&s, &user).await {
+                "/onboarding"
+            } else {
+                "/inbox"
+            };
+            let mut response = Json(serde_json::json!({
+                "user": user,
+                "next_path": next_path
+            }))
+            .into_response();
+            append_header(&mut response, header::SET_COOKIE, &cookie);
+            if assertion.purpose == "mfa_assertion" {
+                append_header(
+                    &mut response,
+                    header::SET_COOKIE,
+                    &clear_session_cookie(MFA_CHALLENGE_COOKIE, s.secure_cookies),
+                );
+            }
+            response
         }
     })?;
 
@@ -13235,7 +13487,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .await
             {
                 Ok(Some(_)) => Html(
-                    r#"<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Verify sign-in — mail-gol</title><link rel="stylesheet" href="/static/app.css"></head><body><main class="login-shell"><section class="login-card"><h1>Verify it’s you</h1><p class="login-sub">Enter an authenticator code or a recovery code to finish signing in.</p><form method="post" action="/login/mfa" class="form-stack"><label class="field-label" for="code">Verification code</label><input class="input" id="code" name="code" autocomplete="one-time-code" inputmode="numeric" required autofocus><button class="pill-btn primary" type="submit">Continue</button></form></section></main></body></html>"#.to_owned(),
+                    r#"<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Verify sign-in — mail-gol</title><link rel="stylesheet" href="/static/app.css"></head><body><main class="login-shell"><section class="login-card"><h1>Verify it’s you</h1><p class="login-sub">Enter an authenticator code or a recovery code to finish signing in.</p><form method="post" action="/login/mfa" class="form-stack"><label class="field-label" for="code">Verification code</label><input class="input" id="code" name="code" autocomplete="one-time-code" inputmode="numeric" required autofocus><button class="pill-btn primary" type="submit">Continue</button></form><button class="pill-btn" type="button" id="mfa-passkey" data-mfa="true">Use a passkey</button><p class="login-sub" id="passkey-login-status" role="status" aria-live="polite"></p></section></main><script src="/static/app.js" defer></script></body></html>"#.to_owned(),
                 )
                 .into_response(),
                 Ok(None) => Redirect::see_other("/login").into_response(),

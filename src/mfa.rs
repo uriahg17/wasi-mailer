@@ -1,11 +1,19 @@
-//! RFC 6238 TOTP MFA, single-use SHA-256 recovery codes, and WebAuthn/Passkey challenge scaffolding.
+//! RFC 6238 TOTP MFA, single-use recovery codes, and WebAuthn assertion verification.
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use gol::auth::password::{generate_opaque_token, hash_token_sha256};
 use gol::db::{Database, SqlValue};
 use gol::error::{GolError, Result};
 use hmac::{Hmac, Mac};
+use p256::ecdsa::signature::Verifier;
+use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
+use p256::pkcs8::DecodePublicKey as P256DecodePublicKey;
+use rsa::RsaPublicKey;
+use rsa::pkcs1v15::VerifyingKey as RsaVerifyingKey;
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
+use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
 type HmacSha1 = Hmac<Sha1>;
@@ -323,8 +331,169 @@ pub struct RegisterPasskeyInput {
     pub credential_id: String,
     /// Human-readable label.
     pub label: String,
-    /// Base64/CBOR COSE public key material.
+    /// Base64url-encoded SubjectPublicKeyInfo DER from `AuthenticatorAttestationResponse.getPublicKey()`.
     pub public_key_cose: String,
+}
+
+/// WebAuthn assertion payload returned by `navigator.credentials.get`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PasskeyAssertionInput {
+    /// Challenge token issued for this login or MFA attempt.
+    pub challenge: String,
+    /// Base64url-encoded credential ID.
+    pub credential_id: String,
+    /// Base64url-encoded `clientDataJSON`.
+    pub client_data_json: String,
+    /// Base64url-encoded authenticator data.
+    pub authenticator_data: String,
+    /// Base64url-encoded signature.
+    pub signature: String,
+}
+
+/// Verified assertion identity and challenge purpose.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasskeyAssertionResult {
+    /// User who owns the credential.
+    pub user_id: String,
+    /// Either `login_assertion` or `mfa_assertion`.
+    pub purpose: String,
+}
+
+#[derive(Deserialize)]
+struct WebAuthnClientData {
+    #[serde(rename = "type")]
+    data_type: String,
+    challenge: String,
+    origin: String,
+}
+
+/// Verifies and consumes a WebAuthn assertion, including its one-time challenge and counter.
+pub async fn verify_passkey_assertion(
+    db: &dyn Database,
+    input: &PasskeyAssertionInput,
+    expected_origin: &str,
+    rp_id: &str,
+    now_unix: i64,
+) -> Result<PasskeyAssertionResult> {
+    let unauthorized = || GolError::Unauthorized("invalid passkey assertion".to_owned());
+    let challenge_row = db
+        .query_one(
+            "SELECT user_id, purpose FROM webauthn_challenges
+             WHERE challenge = ? AND expires_at > ?",
+            &[
+                SqlValue::from(input.challenge.as_str()),
+                SqlValue::from(now_unix),
+            ],
+        )
+        .await?
+        .ok_or_else(unauthorized)?;
+    let user_id = challenge_row.text("user_id")?;
+    let purpose = challenge_row.text("purpose")?;
+    if purpose != "login_assertion" && purpose != "mfa_assertion" {
+        return Err(unauthorized());
+    }
+
+    let client_data = URL_SAFE_NO_PAD
+        .decode(&input.client_data_json)
+        .map_err(|_| unauthorized())?;
+    let client: WebAuthnClientData =
+        serde_json::from_slice(&client_data).map_err(|_| unauthorized())?;
+    let supplied_challenge = URL_SAFE_NO_PAD
+        .decode(client.challenge)
+        .map_err(|_| unauthorized())?;
+    if client.data_type != "webauthn.get"
+        || client.origin != expected_origin
+        || supplied_challenge != input.challenge.as_bytes()
+    {
+        return Err(unauthorized());
+    }
+
+    let authenticator_data = URL_SAFE_NO_PAD
+        .decode(&input.authenticator_data)
+        .map_err(|_| unauthorized())?;
+    if authenticator_data.len() < 37 {
+        return Err(unauthorized());
+    }
+    let expected_rp_hash = Sha256::digest(rp_id.as_bytes());
+    if authenticator_data[..32] != expected_rp_hash[..]
+        || authenticator_data[32] & 0x01 == 0
+        || authenticator_data[32] & 0x04 == 0
+    {
+        return Err(unauthorized());
+    }
+    let sign_count = u32::from_be_bytes([
+        authenticator_data[33],
+        authenticator_data[34],
+        authenticator_data[35],
+        authenticator_data[36],
+    ]);
+
+    let credential = db
+        .query_one(
+            "SELECT public_key_cose, sign_count FROM passkey_credentials
+             WHERE credential_id = ? AND user_id = ?",
+            &[
+                SqlValue::from(input.credential_id.as_str()),
+                SqlValue::from(user_id.as_str()),
+            ],
+        )
+        .await?
+        .ok_or_else(unauthorized)?;
+    if i64::from(sign_count) <= credential.i64("sign_count")? {
+        return Err(unauthorized());
+    }
+    let public_key = URL_SAFE_NO_PAD
+        .decode(credential.text("public_key_cose")?)
+        .map_err(|_| unauthorized())?;
+    let signature = URL_SAFE_NO_PAD
+        .decode(&input.signature)
+        .map_err(|_| unauthorized())?;
+    let client_hash = Sha256::digest(&client_data);
+    let mut signed_data = Vec::with_capacity(authenticator_data.len() + client_hash.len());
+    signed_data.extend_from_slice(&authenticator_data);
+    signed_data.extend_from_slice(&client_hash);
+
+    let valid_signature = if let Ok(key) = P256VerifyingKey::from_public_key_der(&public_key) {
+        let signature = P256Signature::from_der(&signature).map_err(|_| unauthorized())?;
+        key.verify(&signed_data, &signature).is_ok()
+    } else if let Ok(key) = RsaPublicKey::from_public_key_der(&public_key) {
+        let signature =
+            rsa::pkcs1v15::Signature::try_from(signature.as_slice()).map_err(|_| unauthorized())?;
+        RsaVerifyingKey::<Sha256>::new(key)
+            .verify(&signed_data, &signature)
+            .is_ok()
+    } else {
+        false
+    };
+    if !valid_signature {
+        return Err(unauthorized());
+    }
+
+    let updated = db
+        .execute(
+            "UPDATE passkey_credentials SET sign_count = ?
+             WHERE credential_id = ? AND user_id = ? AND sign_count < ?",
+            &[
+                SqlValue::from(i64::from(sign_count)),
+                SqlValue::from(input.credential_id.as_str()),
+                SqlValue::from(user_id.as_str()),
+                SqlValue::from(i64::from(sign_count)),
+            ],
+        )
+        .await?;
+    let consumed = db
+        .execute(
+            "DELETE FROM webauthn_challenges WHERE challenge = ? AND expires_at > ?",
+            &[
+                SqlValue::from(input.challenge.as_str()),
+                SqlValue::from(now_unix),
+            ],
+        )
+        .await?;
+    if updated != 1 || consumed != 1 {
+        return Err(unauthorized());
+    }
+    Ok(PasskeyAssertionResult { user_id, purpose })
 }
 
 /// Consumes the challenge and stores the passkey credential for `user_id`.

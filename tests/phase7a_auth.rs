@@ -1,11 +1,17 @@
 #![allow(missing_docs)]
 
+use base64::Engine;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use gol::db::{Database, SqlValue};
 use gol::testing::TestApp;
 use http::{Method, StatusCode};
 use mail_gol::general::{load_general, save_general};
+use mail_gol::mfa::{PasskeyAssertionInput, issue_passkey_challenge, verify_passkey_assertion};
 use mail_gol::seed::DEMO_ALICE_EMAIL;
+use p256::ecdsa::{SigningKey, signature::Signer};
+use p256::pkcs8::EncodePublicKey;
+use sha2::{Digest, Sha256};
 
 #[path = "support/phase5.rs"]
 mod support;
@@ -699,4 +705,247 @@ async fn step_up_guards_sensitive_routes_and_expires_after_ten_minutes() {
         )
         .await;
     assert_eq!(expired.status(), StatusCode::UNAUTHORIZED);
+}
+
+fn p256_assertion(
+    signing_key: &SigningKey,
+    challenge: &str,
+    client_challenge: &str,
+    origin: &str,
+    rp_id: &str,
+    flags: u8,
+    sign_count: u32,
+) -> PasskeyAssertionInput {
+    let client_data = serde_json::json!({
+        "type": "webauthn.get",
+        "challenge": URL_SAFE_NO_PAD.encode(client_challenge.as_bytes()),
+        "origin": origin
+    })
+    .to_string()
+    .into_bytes();
+    let mut authenticator_data = Vec::with_capacity(37);
+    authenticator_data.extend_from_slice(&Sha256::digest(rp_id.as_bytes()));
+    authenticator_data.push(flags);
+    authenticator_data.extend_from_slice(&sign_count.to_be_bytes());
+    let mut signed_data = authenticator_data.clone();
+    signed_data.extend_from_slice(&Sha256::digest(&client_data));
+    let signature: p256::ecdsa::Signature = signing_key.sign(&signed_data);
+    PasskeyAssertionInput {
+        challenge: challenge.to_owned(),
+        credential_id: "cred_generated_p256".to_owned(),
+        client_data_json: URL_SAFE_NO_PAD.encode(client_data),
+        authenticator_data: URL_SAFE_NO_PAD.encode(authenticator_data),
+        signature: URL_SAFE_NO_PAD.encode(signature.to_der().as_bytes()),
+    }
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "generated WebAuthn assertions need actionable fixture failures"
+)]
+async fn generated_p256_assertions_cover_login_and_webauthn_security_checks() {
+    let harness = support::setup().await;
+    let now = 1_764_690_000;
+    let signing_key = SigningKey::from_bytes((&[37_u8; 32]).into()).expect("valid P-256 key");
+    let public_key = signing_key
+        .verifying_key()
+        .to_public_key_der()
+        .expect("SPKI public key");
+    harness
+        .db
+        .execute(
+            "INSERT INTO passkey_credentials
+             (credential_id, user_id, label, public_key_cose, sign_count, created_at)
+             VALUES (?, ?, ?, ?, 0, ?)",
+            &[
+                SqlValue::from("cred_generated_p256"),
+                SqlValue::from("usr_alice"),
+                SqlValue::from("Generated P-256"),
+                SqlValue::from(URL_SAFE_NO_PAD.encode(public_key.as_bytes())),
+                SqlValue::from(now),
+            ],
+        )
+        .await
+        .expect("store generated public key");
+
+    let challenge_response = harness
+        .app
+        .post_json(
+            "/api/auth/passkey/challenge",
+            &serde_json::json!({"email": DEMO_ALICE_EMAIL}),
+            &[("origin", "http://localhost:8787")],
+        )
+        .await;
+    assert_eq!(challenge_response.status(), StatusCode::OK);
+    let options: serde_json::Value =
+        serde_json::from_slice(challenge_response.body()).expect("challenge options");
+    assert_eq!(options["credentials"][0], "cred_generated_p256");
+    let challenge = options["challenge"].as_str().expect("challenge token");
+    let valid = p256_assertion(
+        &signing_key,
+        challenge,
+        challenge,
+        "http://localhost:8787",
+        "localhost",
+        0x05,
+        1,
+    );
+    let login = harness
+        .app
+        .post_json(
+            "/api/auth/passkey/verify",
+            &valid,
+            &[("origin", "http://localhost:8787")],
+        )
+        .await;
+    assert_eq!(login.status(), StatusCode::OK);
+    assert!(TestApp::extract_cookie(&login, gol::auth::DEFAULT_SESSION_COOKIE).is_some());
+    let replay = harness
+        .app
+        .post_json(
+            "/api/auth/passkey/verify",
+            &valid,
+            &[("origin", "http://localhost:8787")],
+        )
+        .await;
+    assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
+
+    harness
+        .db
+        .execute(
+            "INSERT INTO user_mfa (user_id, totp_secret_b32, enabled, created_at, verified_at)
+             VALUES (?, ?, 1, ?, ?)
+             ON CONFLICT(user_id) DO UPDATE SET enabled = 1, verified_at = excluded.verified_at",
+            &[
+                SqlValue::from("usr_alice"),
+                SqlValue::from("JBSWY3DPEHPK3PXP"),
+                SqlValue::from(now),
+                SqlValue::from(now),
+            ],
+        )
+        .await
+        .expect("enable MFA for passkey challenge");
+    let password_login = harness
+        .app
+        .post_json(
+            "/api/auth/login",
+            &serde_json::json!({"email": DEMO_ALICE_EMAIL, "password": mail_gol::seed::DEMO_PASSWORD}),
+            &[],
+        )
+        .await;
+    assert_eq!(password_login.status(), StatusCode::OK);
+    let mfa_cookie =
+        TestApp::extract_cookie(&password_login, "mail_gol_mfa_challenge").expect("pre-MFA cookie");
+    let mfa_options_response = harness
+        .app
+        .post_json(
+            "/api/auth/passkey/challenge",
+            &serde_json::json!({}),
+            &[("cookie", &mfa_cookie), ("origin", "http://localhost:8787")],
+        )
+        .await;
+    assert_eq!(mfa_options_response.status(), StatusCode::OK);
+    let mfa_options: serde_json::Value =
+        serde_json::from_slice(mfa_options_response.body()).expect("MFA passkey options");
+    let mfa_challenge = mfa_options["challenge"].as_str().expect("MFA challenge");
+    let mfa_assertion = p256_assertion(
+        &signing_key,
+        mfa_challenge,
+        mfa_challenge,
+        "http://localhost:8787",
+        "localhost",
+        0x05,
+        2,
+    );
+    let mfa_verified = harness
+        .app
+        .post_json(
+            "/api/auth/passkey/verify",
+            &mfa_assertion,
+            &[("cookie", &mfa_cookie), ("origin", "http://localhost:8787")],
+        )
+        .await;
+    assert_eq!(mfa_verified.status(), StatusCode::OK);
+    assert!(TestApp::extract_cookie(&mfa_verified, gol::auth::DEFAULT_SESSION_COOKIE).is_some());
+
+    for (client_challenge, origin, rp_id, flags, sign_count, expected_origin) in [
+        (
+            "wrong",
+            "http://localhost:8787",
+            "localhost",
+            0x05,
+            3,
+            "http://localhost:8787",
+        ),
+        (
+            "valid",
+            "http://localhost:8787",
+            "localhost",
+            0x04,
+            3,
+            "http://localhost:8787",
+        ),
+        (
+            "valid",
+            "http://localhost:8787",
+            "localhost",
+            0x01,
+            3,
+            "http://localhost:8787",
+        ),
+        (
+            "valid",
+            "http://localhost:8787",
+            "wrong.test",
+            0x05,
+            3,
+            "http://localhost:8787",
+        ),
+        (
+            "valid",
+            "http://localhost:8787",
+            "localhost",
+            0x05,
+            2,
+            "http://localhost:8787",
+        ),
+        (
+            "valid",
+            "http://localhost:8787",
+            "localhost",
+            0x05,
+            3,
+            "http://wrong.test",
+        ),
+    ] {
+        let next =
+            issue_passkey_challenge(harness.db.as_ref(), "usr_alice", "login_assertion", now)
+                .await
+                .expect("issue assertion challenge");
+        let assertion = p256_assertion(
+            &signing_key,
+            &next.challenge,
+            if client_challenge == "valid" {
+                &next.challenge
+            } else {
+                client_challenge
+            },
+            origin,
+            rp_id,
+            flags,
+            sign_count,
+        );
+        assert!(
+            verify_passkey_assertion(
+                harness.db.as_ref(),
+                &assertion,
+                expected_origin,
+                "localhost",
+                now,
+            )
+            .await
+            .is_err()
+        );
+    }
 }

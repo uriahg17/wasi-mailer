@@ -2285,6 +2285,67 @@
   }
   }
 
+  const decodeWebAuthn = (value) => {
+    const normalized = value.replace(/-/g, "+").replace(/_/g, "/");
+    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
+    return Uint8Array.from(atob(padded), (character) => character.charCodeAt(0));
+  };
+  const encodeWebAuthn = (value) => {
+    const bytes = new Uint8Array(value);
+    return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+  };
+  async function runPasskeySignIn(button) {
+    const status = document.getElementById("passkey-login-status");
+    const isMfa = button.dataset.mfa === "true";
+    const email = document.getElementById("email")?.value?.trim();
+    if (!isMfa && !email) {
+      status.textContent = "Enter your email address first.";
+      document.getElementById("email")?.focus();
+      return;
+    }
+    if (!navigator.credentials?.get) {
+      status.textContent = "Passkeys are unavailable in this browser.";
+      return;
+    }
+    button.disabled = true;
+    status.textContent = "Waiting for your passkey…";
+    try {
+      const options = await settingsJson("/api/auth/passkey/challenge", {
+        method: "POST",
+        body: JSON.stringify(isMfa ? {} : { email }),
+      });
+      const credential = await navigator.credentials.get({
+        publicKey: {
+          challenge: new TextEncoder().encode(options.challenge),
+          rpId: location.hostname,
+          allowCredentials: options.credentials.map((id) => ({
+            type: "public-key",
+            id: decodeWebAuthn(id),
+          })),
+          userVerification: "required",
+          timeout: 60000,
+        },
+      });
+      if (!credential) throw new Error("Passkey authentication was cancelled.");
+      const result = await settingsJson("/api/auth/passkey/verify", {
+        method: "POST",
+        body: JSON.stringify({
+          challenge: options.challenge,
+          credential_id: encodeWebAuthn(credential.rawId),
+          client_data_json: encodeWebAuthn(credential.response.clientDataJSON),
+          authenticator_data: encodeWebAuthn(credential.response.authenticatorData),
+          signature: encodeWebAuthn(credential.response.signature),
+        }),
+      });
+      location.assign(result.next_path || "/inbox");
+    } catch (error) {
+      status.textContent = error.message || "Could not verify this passkey.";
+      button.disabled = false;
+    }
+  }
+  document.getElementById("login-passkey")?.addEventListener("click", (event) => runPasskeySignIn(event.currentTarget));
+  document.getElementById("mfa-passkey")?.addEventListener("click", (event) => runPasskeySignIn(event.currentTarget));
+
   async function settingsJson(url, options = {}) {
     const response = await fetch(url, {
       ...options,
@@ -2892,17 +2953,17 @@
       if (!navigator.credentials?.create) return toast("Passkeys are unavailable in this browser");
       (async () => {
         const challenge = await settingsJson("/api/passkeys/challenge", { method: "POST", body: "{}" });
-        const decode = (value) => Uint8Array.from(atob(value.replace(/-/g, "+").replace(/_/g, "/")), (char) => char.charCodeAt(0));
         const credential = await navigator.credentials.create({ publicKey: {
-          challenge: decode(challenge.challenge), rp: { name: "mail-gol", id: location.hostname },
+          challenge: new TextEncoder().encode(challenge.challenge), rp: { name: "mail-gol", id: location.hostname },
           user: { id: new TextEncoder().encode(document.body.dataset.userId || "user"), name: document.body.dataset.userEmail || "user", displayName: document.body.dataset.userName || "User" },
           pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
-          authenticatorSelection: { residentKey: "preferred", userVerification: "preferred" },
+          authenticatorSelection: { residentKey: "preferred", userVerification: "required" },
           timeout: 60000, attestation: "none",
         } });
-        const encode = (value) => btoa(String.fromCharCode(...new Uint8Array(value))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
+        const publicKey = credential.response.getPublicKey?.();
+        if (!publicKey) throw new Error("This browser cannot export the passkey public key.");
         await settingsJson("/api/passkeys/register", { method: "POST", body: JSON.stringify({
-          challenge: challenge.challenge, credential_id: credential.id, label: prompt("Name this passkey") || "Passkey", public_key_cose: encode(credential.response.attestationObject),
+          challenge: challenge.challenge, credential_id: encodeWebAuthn(credential.rawId), label: prompt("Name this passkey") || "Passkey", public_key_cose: encodeWebAuthn(publicKey),
         }) });
         location.reload();
       })().catch((error) => toast(error.message));

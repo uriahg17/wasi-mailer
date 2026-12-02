@@ -543,6 +543,8 @@ pub fn render_login_page(error: Option<&str>, branding: Option<&DomainBranding>)
         </div>
         <button type="submit" class="pill-btn primary" style="justify-content:center;height:36px;width:100%">Sign in</button>
       </form>
+      <button type="button" class="pill-btn" id="login-passkey" style="justify-content:center;width:100%">Sign in with a passkey</button>
+      <p class="login-sub" id="passkey-login-status" role="status" aria-live="polite"></p>
       <div class="auth-links"><a href="/forgot-password">Forgot password?</a><a href="/register">Create an account</a></div>
     </div>
   </main>
