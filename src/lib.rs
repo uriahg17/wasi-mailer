@@ -4,6 +4,7 @@ pub mod access;
 pub mod admin;
 pub mod inbound;
 pub mod outbound;
+pub mod pim;
 pub mod providers;
 pub mod repo;
 pub mod routes;

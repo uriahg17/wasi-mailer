@@ -27,6 +27,10 @@ use crate::admin::{
 use crate::outbound::{
     DraftInput, SendInput, delete_draft, save_draft, send_message, update_draft,
 };
+use crate::pim::{
+    CalendarEventInput, ContactInput, create_calendar_event, create_contact, delete_calendar_event,
+    delete_contact, list_calendar_events, list_contacts, render_icalendar, render_vcard,
+};
 use crate::repo::{
     User, find_user_by_id, find_user_for_login, get_attachment, get_message_detail, list_folders,
     list_messages,
@@ -1077,6 +1081,178 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(false) => {
                     GolError::NotFound("forwarding rule not found".to_owned()).into_response()
                 }
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // GET /api/contacts
+    let s = Arc::clone(&state);
+    let router = router.get("/api/contacts", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            match list_contacts(s.db.as_ref(), &user.id).await {
+                Ok(contacts) => Json(serde_json::json!({ "contacts": contacts })).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // POST /api/contacts
+    let s = Arc::clone(&state);
+    let router = router.post("/api/contacts", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let input: ContactInput = match req.json() {
+                Ok(p) => p,
+                Err(e) => return e.into_response(),
+            };
+            match create_contact(s.db.as_ref(), &user.id, &input, s.clock.now_unix()).await {
+                Ok(c) => {
+                    let mut resp = Json(c).into_response();
+                    *resp.status_mut() = StatusCode::CREATED;
+                    resp
+                }
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // DELETE /api/contacts/:id
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/contacts/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(v) => v.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            match delete_contact(s.db.as_ref(), &user.id, &id).await {
+                Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),
+                Ok(false) => GolError::NotFound("contact not found".to_owned()).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // GET /api/contacts.vcf
+    let s = Arc::clone(&state);
+    let router = router.get("/api/contacts.vcf", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            match list_contacts(s.db.as_ref(), &user.id).await {
+                Ok(contacts) => Binary {
+                    content_type: "text/vcard; charset=utf-8".to_owned(),
+                    body: bytes::Bytes::from(render_vcard(&contacts)),
+                    content_disposition: Some("attachment; filename=\"contacts.vcf\"".to_owned()),
+                }
+                .into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // GET /api/calendar/events
+    let s = Arc::clone(&state);
+    let router = router.get("/api/calendar/events", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Debug, Default, Deserialize)]
+            struct CalQuery {
+                from: Option<i64>,
+                to: Option<i64>,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let cq: CalQuery = req.query().unwrap_or_default();
+            match list_calendar_events(s.db.as_ref(), &user.id, cq.from, cq.to).await {
+                Ok(events) => Json(serde_json::json!({ "events": events })).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // POST /api/calendar/events
+    let s = Arc::clone(&state);
+    let router = router.post("/api/calendar/events", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let input: CalendarEventInput = match req.json() {
+                Ok(p) => p,
+                Err(e) => return e.into_response(),
+            };
+            match create_calendar_event(s.db.as_ref(), &user.id, &input, s.clock.now_unix()).await {
+                Ok(ev) => {
+                    let mut resp = Json(ev).into_response();
+                    *resp.status_mut() = StatusCode::CREATED;
+                    resp
+                }
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // DELETE /api/calendar/events/:id
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/calendar/events/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(v) => v.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            match delete_calendar_event(s.db.as_ref(), &user.id, &id).await {
+                Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),
+                Ok(false) => {
+                    GolError::NotFound("calendar event not found".to_owned()).into_response()
+                }
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // GET /api/calendar.ics
+    let s = Arc::clone(&state);
+    let router = router.get("/api/calendar.ics", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            match list_calendar_events(s.db.as_ref(), &user.id, None, None).await {
+                Ok(events) => Binary {
+                    content_type: "text/calendar; charset=utf-8".to_owned(),
+                    body: bytes::Bytes::from(render_icalendar(&events)),
+                    content_disposition: Some("attachment; filename=\"calendar.ics\"".to_owned()),
+                }
+                .into_response(),
                 Err(e) => e.into_response(),
             }
         }

@@ -199,4 +199,39 @@ CREATE INDEX IF NOT EXISTS idx_forwarding_mailbox ON forwarding_rules(mailbox_id
         postgres_sql: None,
         mysql_sql: None,
     },
+    Migration {
+        version: "0006",
+        name: "contacts_calendar",
+        sqlite_sql: r"
+CREATE TABLE IF NOT EXISTS contacts (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    full_name TEXT NOT NULL,
+    email TEXT,
+    phone TEXT,
+    organization TEXT,
+    notes TEXT,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_contacts_user ON contacts(user_id, full_name ASC);
+
+CREATE TABLE IF NOT EXISTS calendar_events (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    uid TEXT UNIQUE NOT NULL,
+    title TEXT NOT NULL,
+    description TEXT,
+    location TEXT,
+    starts_at INTEGER NOT NULL,
+    ends_at INTEGER NOT NULL,
+    all_day INTEGER NOT NULL DEFAULT 0,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_calendar_user_time ON calendar_events(user_id, starts_at ASC);
+",
+        postgres_sql: None,
+        mysql_sql: None,
+    },
 ];
