@@ -364,7 +364,7 @@ pub(crate) fn signed_request_with_headers(
     })
 }
 
-fn timestamp_from_unix(unix_seconds: i64) -> Result<String> {
+pub(crate) fn timestamp_from_unix(unix_seconds: i64) -> Result<String> {
     if unix_seconds < 0 {
         return Err(GolError::Internal(
             "AWS signing clock is before the Unix epoch".to_owned(),
@@ -453,7 +453,7 @@ impl MailTransport for SesMailTransport {
     }
 }
 
-fn current_unix() -> Result<i64> {
+pub(crate) fn current_unix() -> Result<i64> {
     i64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)

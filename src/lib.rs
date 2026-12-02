@@ -30,6 +30,7 @@ pub mod seed;
 #[cfg(all(not(target_arch = "wasm32"), feature = "serve"))]
 pub mod smtp;
 pub mod spam;
+pub mod storage_s3;
 pub mod threading;
 pub mod trash;
 pub mod views;

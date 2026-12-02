@@ -11,7 +11,7 @@ use gol::queue::{QueueOutcome, QueueProducer, WorkersQueueProducer};
 use gol::rate_limit::MemoryRateLimiter;
 use gol::realtime::MemoryEventBus;
 use gol::runtime::workers::handle_worker_request;
-use gol::storage::r2::R2Store;
+use gol::storage::{ObjectStore, r2::R2Store};
 use worker::MessageExt;
 
 use crate::import::process_import_job_chunk;
@@ -19,6 +19,41 @@ use crate::inbound::{InboundJob, ingest_raw_email, process_inbound_job_with_reso
 use crate::outbound::process_outbound_job;
 use crate::providers::DomainTransportResolver;
 use crate::routes::{AppState, Clock, build_router};
+use crate::storage_s3::{S3Config, S3Store};
+
+fn worker_env_value(env: &worker::Env, name: &str) -> Option<String> {
+    env.secret(name)
+        .ok()
+        .map(|value| value.to_string())
+        .or_else(|| env.var(name).ok().map(|value| value.to_string()))
+}
+
+fn configured_store(env: &worker::Env) -> worker::Result<Arc<dyn ObjectStore>> {
+    let storage = worker_env_value(env, "MAIL_GOL_STORAGE").unwrap_or_default();
+    if storage.is_empty() || storage.eq_ignore_ascii_case("r2") {
+        return Ok(Arc::new(R2Store::new(env.bucket("BUCKET")?)));
+    }
+    if !storage.eq_ignore_ascii_case("s3") {
+        return Err(worker::Error::RustError(
+            "MAIL_GOL_STORAGE must be `r2` or `s3`".to_owned(),
+        ));
+    }
+    let required = |name: &str| {
+        worker_env_value(env, name)
+            .ok_or_else(|| worker::Error::RustError(format!("missing storage setting {name}")))
+    };
+    let config = S3Config::from_values(
+        &required("S3_ENDPOINT")?,
+        &required("S3_REGION")?,
+        &required("S3_BUCKET")?,
+        &required("S3_ACCESS_KEY_ID")?,
+        &required("S3_SECRET_ACCESS_KEY")?,
+        &worker_env_value(env, "S3_PATH_STYLE").unwrap_or_else(|| "false".to_owned()),
+    )
+    .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let http: Arc<dyn gol::http_client::HttpClient> = Arc::new(gol::http_client::WorkersHttpClient);
+    Ok(Arc::new(S3Store::new(http, config)))
+}
 
 struct WorkersMailTransport(worker::SendEmail);
 
@@ -65,7 +100,7 @@ pub async fn fetch(
     _ctx: worker::Context,
 ) -> worker::Result<worker::Response> {
     let d1 = env.d1("DB")?;
-    let bucket = env.bucket("BUCKET")?;
+    let store = configured_store(&env)?;
     let app_secret = env
         .secret("APP_SECRET")
         .ok()
@@ -91,7 +126,7 @@ pub async fn fetch(
     ));
     let state = Arc::new(AppState {
         db,
-        store: Arc::new(R2Store::new(bucket)),
+        store,
         queue,
         transport_resolver,
         provider_http,
@@ -115,9 +150,8 @@ pub async fn email(
     env: worker::Env,
     _ctx: worker::Context,
 ) -> worker::Result<()> {
-    let bucket = env.bucket("BUCKET")?;
     let queue = env.queue("INBOUND_QUEUE")?;
-    let store = R2Store::new(bucket);
+    let store = configured_store(&env)?;
     let producer = WorkersQueueProducer::new(queue);
 
     let from = message.from();
@@ -127,8 +161,15 @@ pub async fn email(
         .await?;
     let now = (worker::Date::now().as_millis() / 1_000) as i64;
 
-    if let Err(err) =
-        ingest_raw_email(&store, &producer, &from, &to, Bytes::from(raw_bytes), now).await
+    if let Err(err) = ingest_raw_email(
+        store.as_ref(),
+        &producer,
+        &from,
+        &to,
+        Bytes::from(raw_bytes),
+        now,
+    )
+    .await
     {
         message.set_reject(&err.public_message());
     }
@@ -143,7 +184,7 @@ pub async fn queue(
     _ctx: worker::Context,
 ) -> worker::Result<()> {
     let db = Arc::new(D1Adapter::new(env.d1("DB")?));
-    let store = R2Store::new(env.bucket("BUCKET")?);
+    let store = configured_store(&env)?;
     let mail_transport: Arc<dyn MailTransport> =
         Arc::new(WorkersMailTransport(env.send_email("OUTBOUND_EMAIL")?));
     let import_queue = WorkersQueueProducer::new(env.queue("INBOUND_QUEUE")?);
@@ -198,8 +239,14 @@ pub async fn queue(
                 msg.retry();
                 continue;
             }
-            match process_outbound_job(db.as_ref(), &store, &transport_resolver, message_id, now)
-                .await
+            match process_outbound_job(
+                db.as_ref(),
+                store.as_ref(),
+                &transport_resolver,
+                message_id,
+                now,
+            )
+            .await
             {
                 Ok(status) if status == "queued" => msg.retry(),
                 Ok(_) => msg.ack(),
@@ -274,7 +321,7 @@ pub async fn queue(
                 msg.ack();
                 continue;
             };
-            match process_import_job_chunk(db.as_ref(), &store, job_id, 200).await {
+            match process_import_job_chunk(db.as_ref(), store.as_ref(), job_id, 200).await {
                 Ok(report) if report.status == "processing" => {
                     let payload = serde_json::json!({ "kind": "import", "job_id": job_id });
                     match serde_json::to_vec(&payload) {
@@ -299,7 +346,7 @@ pub async fn queue(
         };
         let result = process_inbound_job_with_resolver_and_secret(
             db.as_ref(),
-            &store,
+            store.as_ref(),
             &job,
             Some(&transport_resolver),
             &secret_key,
