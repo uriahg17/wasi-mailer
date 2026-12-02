@@ -401,6 +401,19 @@ pub async fn process_inbound_job_with_resolver_and_secret(
     };
     let mailbox_id = mb_row.text("id")?;
     let domain_id = mb_row.text("domain_id")?;
+    let blocked_sender = db
+        .query_one(
+            "SELECT c.id FROM contacts c
+             JOIN mailbox_members mm ON mm.user_id = c.user_id
+             WHERE mm.mailbox_id = ? AND c.is_blocked = 1 AND LOWER(c.email) = LOWER(?)
+             LIMIT 1",
+            &[
+                SqlValue::from(mailbox_id.as_str()),
+                SqlValue::from(sender_address.as_str()),
+            ],
+        )
+        .await?
+        .is_some();
 
     let subject = parsed.subject().unwrap_or("(no subject)").to_owned();
     let rfc_message_id = parsed
@@ -548,6 +561,16 @@ pub async fn process_inbound_job_with_resolver_and_secret(
     folder_id = rule_effects.folder_id;
     decision.is_read = rule_effects.is_read;
     decision.is_starred = rule_effects.is_starred;
+    if blocked_sender
+        && let Some(spam_folder) = db
+            .query_one(
+                "SELECT id FROM folders WHERE mailbox_id = ? AND slug = 'spam'",
+                &[SqlValue::from(mailbox_id.as_str())],
+            )
+            .await?
+    {
+        folder_id = spam_folder.text("id")?;
+    }
     if let Some(folder) = db
         .query_one(
             "SELECT slug FROM folders WHERE id = ? AND mailbox_id = ?",

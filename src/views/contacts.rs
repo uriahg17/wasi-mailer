@@ -71,6 +71,14 @@ pub fn render_contacts_page(ctx: &ShellContext<'_>, contacts: &[Contact]) -> Str
         let phone = c.phone.as_deref().unwrap_or("");
         let org = c.organization.as_deref().unwrap_or("");
         let notes = c.notes.as_deref().unwrap_or("");
+        let unblock_button = if c.is_blocked {
+            format!(
+                r#"<button type="button" class="crm-action-circle" data-contact-unblock="{}" title="Unblock sender" aria-label="Unblock sender">{ICO_SHIELD}</button>"#,
+                encode_text(&c.id)
+            )
+        } else {
+            String::new()
+        };
         format!(
             r#"<div id="crm-inspector-body" data-active-id="{id}">
   <div class="crm-hero">
@@ -82,6 +90,7 @@ pub fn render_contacts_page(ctx: &ShellContext<'_>, contacts: &[Contact]) -> Str
       <button type="button" class="crm-action-circle" id="crm-det-copy" title="Copy email">{ICO_COPY}</button>
       <a class="crm-action-circle" href="/calendar" title="Schedule meeting">{ICO_CALENDAR}</a>
       <button type="button" class="crm-action-circle danger" id="crm-det-delete" title="Delete contact">{ICO_TRASH}</button>
+      {unblock_button}
     </div>
   </div>
   <form id="crm-edit-form" class="crm-field-group" style="margin-top:14px">

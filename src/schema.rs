@@ -1979,4 +1979,30 @@ CREATE TABLE follow_ups (
 ",
         ),
     },
+    Migration {
+        version: "0026",
+        name: "contact_blocking_and_activity",
+        sqlite_sql: r"
+ALTER TABLE contacts ADD COLUMN is_blocked INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE contacts ADD COLUMN avatar_key TEXT;
+ALTER TABLE contacts ADD COLUMN last_contacted_at INTEGER;
+CREATE INDEX IF NOT EXISTS idx_contacts_email ON contacts(user_id, email);
+",
+        postgres_sql: Some(
+            r"
+ALTER TABLE contacts ADD COLUMN IF NOT EXISTS is_blocked BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE contacts ADD COLUMN IF NOT EXISTS avatar_key TEXT;
+ALTER TABLE contacts ADD COLUMN IF NOT EXISTS last_contacted_at BIGINT;
+CREATE INDEX IF NOT EXISTS idx_contacts_email ON contacts(user_id, email);
+",
+        ),
+        mysql_sql: Some(
+            r"
+ALTER TABLE contacts ADD COLUMN is_blocked TINYINT(1) NOT NULL DEFAULT 0;
+ALTER TABLE contacts ADD COLUMN avatar_key VARCHAR(512) NULL;
+ALTER TABLE contacts ADD COLUMN last_contacted_at BIGINT NULL;
+CREATE INDEX idx_contacts_email ON contacts(user_id, email);
+",
+        ),
+    },
 ];

@@ -21,6 +21,8 @@ pub struct Contact {
     pub organization: Option<String>,
     /// Optional notes.
     pub notes: Option<String>,
+    /// Whether inbound messages from this sender belong in Spam.
+    pub is_blocked: bool,
 }
 
 /// Request payload for creating a contact.
@@ -116,6 +118,7 @@ pub async fn create_contact(
         phone,
         organization: org,
         notes,
+        is_blocked: false,
     })
 }
 
@@ -179,6 +182,7 @@ pub async fn update_contact(
         phone,
         organization: org,
         notes,
+        is_blocked: false,
     }))
 }
 
@@ -186,7 +190,7 @@ pub async fn update_contact(
 pub async fn list_contacts(db: &dyn Database, user_id: &str) -> Result<Vec<Contact>> {
     let rows = db
         .query(
-            "SELECT id, full_name, email, phone, organization, notes
+            "SELECT id, full_name, email, phone, organization, notes, is_blocked
              FROM contacts
              WHERE user_id = ?
              ORDER BY full_name ASC, id ASC",
@@ -202,9 +206,89 @@ pub async fn list_contacts(db: &dyn Database, user_id: &str) -> Result<Vec<Conta
             phone: r.opt_text("phone")?,
             organization: r.opt_text("organization")?,
             notes: r.opt_text("notes")?,
+            is_blocked: r.bool("is_blocked")?,
         });
     }
     Ok(out)
+}
+
+/// Blocks or unblocks a contact owned by `user_id`.
+pub async fn set_contact_blocked(
+    db: &dyn Database,
+    user_id: &str,
+    contact_id: &str,
+    blocked: bool,
+    now_unix: i64,
+) -> Result<bool> {
+    let affected = db
+        .execute(
+            "UPDATE contacts SET is_blocked = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+            &[
+                SqlValue::from(blocked),
+                SqlValue::from(now_unix),
+                SqlValue::from(contact_id),
+                SqlValue::from(user_id),
+            ],
+        )
+        .await?;
+    Ok(affected > 0)
+}
+
+/// Blocks a sender for the user, creating a contact record when needed.
+pub async fn block_sender_for_user(
+    db: &dyn Database,
+    user_id: &str,
+    full_name: &str,
+    email: &str,
+    now_unix: i64,
+) -> Result<()> {
+    let email = email.trim().to_ascii_lowercase();
+    if email.is_empty() || !is_valid_email(&email) {
+        return Err(gol::error::GolError::BadRequest(
+            "sender address is invalid".to_owned(),
+        ));
+    }
+    if let Some(row) = db
+        .query_one(
+            "SELECT id FROM contacts WHERE user_id = ? AND LOWER(email) = ? LIMIT 1",
+            &[SqlValue::from(user_id), SqlValue::from(email.as_str())],
+        )
+        .await?
+    {
+        db.execute(
+            "UPDATE contacts SET is_blocked = 1, last_contacted_at = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+            &[
+                SqlValue::from(now_unix),
+                SqlValue::from(now_unix),
+                SqlValue::from(row.text("id")?),
+                SqlValue::from(user_id),
+            ],
+        )
+        .await?;
+        return Ok(());
+    }
+    let id = generate_opaque_token("cnt")?;
+    let name = if full_name.trim().is_empty() {
+        email.clone()
+    } else {
+        full_name.trim().to_owned()
+    };
+    db.execute(
+        "INSERT INTO contacts
+            (id, user_id, full_name, email, is_blocked, last_contacted_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 1, ?, ?, ?)",
+        &[
+            SqlValue::from(id.as_str()),
+            SqlValue::from(user_id),
+            SqlValue::from(name),
+            SqlValue::from(email),
+            SqlValue::from(now_unix),
+            SqlValue::from(now_unix),
+            SqlValue::from(now_unix),
+        ],
+    )
+    .await?;
+    Ok(())
 }
 
 /// Deletes a contact owned by `user_id` (enforces ownership).

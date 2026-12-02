@@ -52,9 +52,9 @@ use crate::outbound::{
     send_message_from_alias, update_draft,
 };
 use crate::pim::{
-    CalendarEventInput, ContactInput, create_calendar_event, create_contact, delete_calendar_event,
-    delete_contact, list_calendar_events, list_contacts, render_icalendar, render_vcard,
-    update_contact,
+    CalendarEventInput, ContactInput, block_sender_for_user, create_calendar_event, create_contact,
+    delete_calendar_event, delete_contact, list_calendar_events, list_contacts, render_icalendar,
+    render_vcard, set_contact_blocked, update_contact,
 };
 use crate::prefs::{get_prefs, put_prefs};
 use crate::providers::{MailTransportResolver, verify_relay_signature, verify_svix_signature};
@@ -10645,6 +10645,84 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(Some(c)) => Json(c).into_response(),
                 Ok(None) => GolError::NotFound("contact not found".to_owned()).into_response(),
                 Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.put("/api/contacts/:id/block", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct BlockInput {
+                blocked: bool,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: BlockInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            match set_contact_blocked(
+                s.db.as_ref(),
+                &user.id,
+                &id,
+                input.blocked,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(true) => Json(serde_json::json!({ "blocked": input.blocked })).into_response(),
+                Ok(false) => GolError::NotFound("contact not found".to_owned()).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/messages/:id/block-sender", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
+                    .await
+                {
+                    Ok(scope) => scope,
+                    Err(error) => return error.into_response(),
+                };
+            let detail =
+                match get_message_detail_with_options(s.db.as_ref(), &scope, &id, false).await {
+                    Ok(Some(detail)) => detail,
+                    Ok(None) => {
+                        return GolError::NotFound("message not found".to_owned()).into_response();
+                    }
+                    Err(error) => return error.into_response(),
+                };
+            match block_sender_for_user(
+                s.db.as_ref(),
+                &user.id,
+                &detail.summary.sender_name,
+                &detail.summary.sender_address,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(()) => Json(serde_json::json!({ "blocked": true })).into_response(),
+                Err(error) => error.into_response(),
             }
         }
     })?;

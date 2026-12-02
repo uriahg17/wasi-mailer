@@ -3612,6 +3612,34 @@
         .catch((error) => toast(error.message || "Could not unsubscribe"));
       return;
     }
+    const blockSenderButton = e.target.closest("[data-block-sender-msg]");
+    if (blockSenderButton) {
+      e.preventDefault();
+      settingsJson(`/api/messages/${encodeURIComponent(blockSenderButton.dataset.blockSenderMsg)}/block-sender`, {
+        method: "POST",
+        body: "{}",
+      })
+        .then(() => {
+          toast("Sender blocked");
+          window.location.reload();
+        })
+        .catch((error) => toast(error.message || "Could not block sender"));
+      return;
+    }
+    const unblockContactButton = e.target.closest("[data-contact-unblock]");
+    if (unblockContactButton) {
+      e.preventDefault();
+      settingsJson(`/api/contacts/${encodeURIComponent(unblockContactButton.dataset.contactUnblock)}/block`, {
+        method: "PUT",
+        body: JSON.stringify({ blocked: false }),
+      })
+        .then(() => {
+          toast("Sender unblocked");
+          window.location.reload();
+        })
+        .catch((error) => toast(error.message || "Could not unblock sender"));
+      return;
+    }
 
     // User avatar popover
     const userBtn = e.target.closest("#user-menu-btn");

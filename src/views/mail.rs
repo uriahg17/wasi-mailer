@@ -477,6 +477,7 @@ pub fn render_message_page(
       <button type="button" class="ico-btn sm" data-msg-action="toggle-read" data-msg-id="{id}" data-is-read="{is_read}" title="Toggle read" aria-label="Toggle read">{read_ico}</button>
       <span class="toolbar-sep"></span>
       <a class="ico-btn sm" id="reader-reply" href="/compose?reply_to={id}" title="Reply" aria-label="Reply">{ICO_REPLY}</a>
+      <button type="button" class="ico-btn sm" data-block-sender-msg="{id}" title="Block sender" aria-label="Block sender">{ICO_SHIELD}</button>
       <button type="button" class="ico-btn sm" data-reader-nav="previous" data-message-id="{id}" data-view="{folder}" title="Previous message" aria-label="Previous message">{ICO_CHEV_L}</button>
       <button type="button" class="ico-btn sm" data-reader-nav="next" data-message-id="{id}" data-view="{folder}" title="Next message" aria-label="Next message">{ICO_CHEV_R}</button>
     </div>
