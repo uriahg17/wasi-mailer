@@ -1834,13 +1834,21 @@ body.ai-expanded .ai-foot-inner {
 .admin-account-identity .crm-row-sub { display: block; }
 .admin-create-user-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .domain-row { width: 100%; display: grid; grid-template-columns: minmax(180px,1fr) auto auto auto; align-items: center; gap: 12px; padding: 14px 4px; color: var(--text); background: transparent; border: 0; border-top: 1px solid var(--border); text-align: left; cursor: pointer; }
+#admin-domain-list[hidden], #admin-domain-list-header[hidden], #admin-domain-detail[hidden] { display: none; }
 .domain-row small, .domain-provider-card small { display: block; margin-top: 5px; color: var(--muted); overflow-wrap: anywhere; }
-.domain-provider-cards { display: grid; grid-template-columns: repeat(auto-fit,minmax(150px,1fr)); gap: 10px; }
+#admin-domain-detail, #domain-provider-form { width: 100%; min-width: 0; box-sizing: border-box; }
+.domain-provider-cards { display: grid; grid-template-columns: repeat(auto-fit,minmax(150px,1fr)); gap: 10px; min-width: 0; }
 .domain-provider-card { min-width: 0; padding: 12px; border: 1px solid var(--border); border-radius: 12px; background: var(--panel); overflow-wrap: anywhere; }
+.domain-provider-form { display: grid; grid-template-columns: repeat(auto-fit,minmax(180px,1fr)); gap: 10px; min-width: 0; border: 1px solid var(--border); border-radius: 12px; padding: 12px; }
+.domain-provider-form[hidden] { display: none; }
+.domain-provider-form legend { padding: 0 6px; font-weight: 650; }
+.domain-provider-form p { min-width: 0; margin: 0; overflow-wrap: anywhere; }
+.domain-provider-form label { display: grid; gap: 5px; color: var(--muted); font-size: 12px; }
+.status-pill.bad { background: rgb(239 68 68 / 16%); color: #f87171; }
 .domain-dialog { width: min(860px,calc(100vw - 32px)); max-height: min(88vh,900px); overflow: auto; border: 1px solid var(--border); border-radius: 16px; background: var(--panel); color: var(--text); }
 .domain-dialog::backdrop { background: rgb(4 7 14 / 72%); backdrop-filter: blur(4px); }
 .domain-step { min-height: 180px; padding: 14px 0; }
-.domain-dns-table { width: 100%; overflow-x: auto; }
+#domain-dns-table, .domain-dns-table { width: 100%; min-width: 0; max-width: 100%; overflow-x: auto; }
 .domain-dns { width: 100%; border-collapse: collapse; font-size: 12px; }
 .domain-dns th, .domain-dns td { padding: 10px 8px; border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; overflow-wrap: anywhere; }
 .domain-dns th { color: var(--muted); font-weight: 600; }
@@ -1848,8 +1856,10 @@ body.ai-expanded .ai-foot-inner {
 .domain-copy { padding: 6px; }
 @media (max-width: 700px) {
   .domain-row { grid-template-columns: 1fr 1fr; }
+  .domain-provider-cards { grid-template-columns: 1fr; }
   .domain-dns { min-width: 680px; }
   .domain-dialog { padding: 16px; }
+  .domain-provider-form { grid-template-columns: 1fr; }
 }
 .drive-mini-thumb {
   width: 28px;

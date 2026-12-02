@@ -1,7 +1,8 @@
 //! HTTP API and server-rendered HTML route registration for `mail-gol` Milestone A.
 
 use std::collections::{BTreeSet, HashMap};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -71,6 +72,22 @@ use crate::views::{
     render_drive_page, render_inbox_page, render_login_page, render_mailbox_detail_page,
     render_message_page, render_search_page, render_settings_page,
 };
+
+static DNS_STATUS_CACHE: OnceLock<Mutex<HashMap<String, (Instant, serde_json::Value)>>> =
+    OnceLock::new();
+
+fn dns_status_cache_key(state: &AppState, domain_id: &str) -> String {
+    format!("{:p}:{domain_id}", Arc::as_ptr(&state.db))
+}
+
+fn invalidate_dns_status(state: &AppState, domain_id: &str) -> Result<()> {
+    DNS_STATUS_CACHE
+        .get_or_init(|| Mutex::new(HashMap::new()))
+        .lock()
+        .map_err(|_| GolError::Internal("DNS cache lock poisoned".to_owned()))?
+        .remove(&dns_status_cache_key(state, domain_id));
+    Ok(())
+}
 
 const APP_CSS: &str = include_str!("../static/app.css");
 const APP_JS: &str = include_str!("../static/app.js");
@@ -163,6 +180,13 @@ struct DomainTestEmailInput {
 }
 
 #[derive(Debug, Deserialize)]
+struct MxConflictCheckInput {
+    receiving_provider: String,
+    #[serde(default)]
+    confirmed: bool,
+}
+
+#[derive(Debug, Deserialize)]
 struct DohResponse {
     #[serde(rename = "Status")]
     status: u16,
@@ -177,7 +201,7 @@ struct DohAnswer {
     data: String,
 }
 
-fn mask_provider_secrets(value: &serde_json::Value) -> serde_json::Value {
+fn mask_provider_secret(value: &serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::String(secret) => {
             let suffix: String = secret
@@ -200,6 +224,41 @@ fn mask_provider_secrets(value: &serde_json::Value) -> serde_json::Value {
                 .collect(),
         ),
         _ => serde_json::Value::Null,
+    }
+}
+
+fn is_provider_secret_key(key: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    key == "username"
+        || key == "password"
+        || key.contains("secret")
+        || key.ends_with("_token")
+        || key == "api_key"
+        || key.ends_with("_api_key")
+        || key == "access_key_id"
+}
+
+fn mask_provider_secrets(value: &serde_json::Value) -> serde_json::Value {
+    match value {
+        serde_json::Value::Object(values) => serde_json::Value::Object(
+            values
+                .iter()
+                .map(|(key, value)| {
+                    (
+                        key.clone(),
+                        if is_provider_secret_key(key) {
+                            mask_provider_secret(value)
+                        } else {
+                            mask_provider_secrets(value)
+                        },
+                    )
+                })
+                .collect(),
+        ),
+        serde_json::Value::Array(values) => {
+            serde_json::Value::Array(values.iter().map(mask_provider_secrets).collect())
+        }
+        _ => value.clone(),
     }
 }
 
@@ -533,6 +592,7 @@ async fn update_domain_provider_settings(
             ],
         )
         .await?;
+    invalidate_dns_status(state, domain_id)?;
     domain_provider_settings(state, domain_id).await
 }
 
@@ -623,6 +683,17 @@ fn mx_owner(values: &[String]) -> &'static str {
 }
 
 async fn domain_dns_status(state: &AppState, domain_id: &str) -> Result<serde_json::Value> {
+    let cache = DNS_STATUS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache_key = dns_status_cache_key(state, domain_id);
+    if let Some((saved_at, value)) = cache
+        .lock()
+        .map_err(|_| GolError::Internal("DNS cache lock poisoned".to_owned()))?
+        .get(&cache_key)
+        .cloned()
+        && saved_at.elapsed() < Duration::from_secs(5 * 60)
+    {
+        return Ok(value);
+    }
     let domain = state
         .db
         .query_one(
@@ -739,13 +810,18 @@ async fn domain_dns_status(state: &AppState, domain_id: &str) -> Result<serde_js
             })
         })
         .collect::<Vec<_>>();
-    Ok(serde_json::json!({
+    let result = serde_json::json!({
         "domain_id":domain_id,
         "domain":name,
         "source":"Cloudflare DNS-over-HTTPS",
         "mx_owner":mx_owner(&mx),
         "records":records,
-    }))
+    });
+    cache
+        .lock()
+        .map_err(|_| GolError::Internal("DNS cache lock poisoned".to_owned()))?
+        .insert(cache_key, (Instant::now(), result.clone()));
+    Ok(result)
 }
 
 #[derive(Debug, Deserialize)]
@@ -7007,15 +7083,32 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 "SELECT id, name, sending_provider, receiving_provider, dns_mode, status, created_at FROM domains ORDER BY name",
                 &[],
             ).await {
-                Ok(rows) => Json(serde_json::json!({ "domains": rows.into_iter().map(|row| serde_json::json!({
-                    "id":row.text("id").unwrap_or_default(),
-                    "name":row.text("name").unwrap_or_default(),
-                    "sending_provider":row.text("sending_provider").unwrap_or_default(),
-                    "receiving_provider":row.text("receiving_provider").unwrap_or_default(),
-                    "dns_mode":row.text("dns_mode").unwrap_or_default(),
-                    "status":row.text("status").unwrap_or_default(),
-                    "created_at":row.i64("created_at").unwrap_or_default(),
-                })).collect::<Vec<_>>() })).into_response(),
+                Ok(rows) => {
+                    let mut domains = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        let id = row.text("id").unwrap_or_default();
+                        let dns = domain_dns_status(&s, &id).await.ok();
+                        let passing = dns
+                            .as_ref()
+                            .and_then(|value| value.get("records"))
+                            .and_then(serde_json::Value::as_array)
+                            .map(|records| records.iter().filter(|record| record["status"] == "pass").count())
+                            .unwrap_or_default();
+                        let health_status = if passing == 5 { "ok" } else if passing == 0 { "bad" } else { "warn" };
+                        domains.push(serde_json::json!({
+                            "id":id,
+                            "name":row.text("name").unwrap_or_default(),
+                            "sending_provider":row.text("sending_provider").unwrap_or_default(),
+                            "receiving_provider":row.text("receiving_provider").unwrap_or_default(),
+                            "dns_mode":row.text("dns_mode").unwrap_or_default(),
+                            "status":row.text("status").unwrap_or_default(),
+                            "created_at":row.i64("created_at").unwrap_or_default(),
+                            "dns_health":format!("{passing}/5"),
+                            "dns_health_status":health_status
+                        }));
+                    }
+                    Json(serde_json::json!({ "domains": domains })).into_response()
+                }
                 Err(error) => error.into_response(),
             }
         }
@@ -7151,6 +7244,9 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             {
                 return error.into_response();
             }
+            if let Err(error) = invalidate_dns_status(&s, &id) {
+                return error.into_response();
+            }
             audit_request(
                 &s,
                 &req,
@@ -7217,6 +7313,9 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             {
                 return error.into_response();
             }
+            if let Err(error) = invalidate_dns_status(&s, &id) {
+                return error.into_response();
+            }
             audit_request(
                 &s,
                 &req,
@@ -7245,6 +7344,63 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(status) => Json(status).into_response(),
                 Err(error) => error.into_response(),
             }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/domains/:id/providers/confirm-mx", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: MxConflictCheckInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            if !matches!(
+                input.receiving_provider.as_str(),
+                "none" | "cloudflare" | "resend" | "ses" | "smtp"
+            ) {
+                return GolError::BadRequest("unsupported receiving provider".to_owned())
+                    .into_response();
+            }
+            if input.receiving_provider == "none" {
+                match s
+                    .db
+                    .query_one(
+                        "SELECT id FROM domains WHERE id = ?",
+                        &[gol::db::SqlValue::from(id.as_str())],
+                    )
+                    .await
+                {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        return GolError::NotFound("domain not found".to_owned()).into_response();
+                    }
+                    Err(error) => return error.into_response(),
+                }
+                return Json(serde_json::json!({"confirmed":input.confirmed,"mx_owner":"none"}))
+                    .into_response();
+            }
+            let dns = match domain_dns_status(&s, &id).await {
+                Ok(dns) => dns,
+                Err(error) => return error.into_response(),
+            };
+            let owner = dns["mx_owner"].as_str().unwrap_or("unknown");
+            if input.receiving_provider != "none"
+                && owner != input.receiving_provider
+                && owner != "none"
+                && !input.confirmed
+            {
+                return GolError::Conflict(format!("MX_CONFLICT: current MX owner is {owner}"))
+                    .into_response();
+            }
+            Json(serde_json::json!({"confirmed":input.confirmed,"mx_owner":owner})).into_response()
         }
     })?;
 

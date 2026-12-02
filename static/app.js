@@ -770,20 +770,53 @@
     const app = document.getElementById("admin-domains-app");
     if (!app) return;
     const list = document.getElementById("admin-domain-list");
+    const listHeader = document.getElementById("admin-domain-list-header");
     const detail = document.getElementById("admin-domain-detail");
     const wizard = document.getElementById("admin-domain-wizard");
     const providers = ["none", "memory", "cloudflare", "resend", "ses", "smtp"];
     let current = null;
     let currentDns = null;
+    const credentialForms = (saved = {}) => `
+      <fieldset class="domain-provider-form" data-credential-provider="cloudflare" data-saved="${!!saved.cloudflare}"><legend>Cloudflare</legend><p>${saved.cloudflare ? "Saved credentials · " + esc(JSON.stringify(saved.cloudflare)) : "Credentials are validated on save."}</p><label>Account ID<input class="input" name="cf_account_id" autocomplete="off"></label><label>API token<input class="input" name="cf_api_token" type="password" autocomplete="new-password"></label></fieldset>
+      <fieldset class="domain-provider-form" data-credential-provider="resend" data-saved="${!!saved.resend}"><legend>Resend</legend><p>${saved.resend ? "Saved credentials · " + esc(JSON.stringify(saved.resend)) : "Webhook secret is used to verify inbound events."}</p><label>API key<input class="input" name="resend_api_key" type="password" autocomplete="new-password"></label><label>Webhook secret<input class="input" name="resend_webhook_secret" type="password" autocomplete="new-password"></label></fieldset>
+      <fieldset class="domain-provider-form" data-credential-provider="ses" data-saved="${!!saved.ses}"><legend>Amazon SES</legend><p>${saved.ses ? "Saved credentials · " + esc(JSON.stringify(saved.ses)) : "Credentials are checked with STS before saving."}</p><label>Region<input class="input" name="ses_region" placeholder="us-east-1"></label><label>Access key ID<input class="input" name="ses_access_key_id" autocomplete="off"></label><label>Secret access key<input class="input" name="ses_secret_access_key" type="password" autocomplete="new-password"></label><label>Inbound S3 bucket<input class="input" name="ses_s3_bucket"></label><label>SNS topic ARN<input class="input" name="ses_sns_topic"></label></fieldset>
+      <fieldset class="domain-provider-form" data-credential-provider="smtp" data-saved="${!!saved.smtp}"><legend>SMTP</legend><p>${saved.smtp ? "Saved credentials · " + esc(JSON.stringify(saved.smtp)) : "Native deployments connect directly to this host."}</p><label>Host<input class="input" name="smtp_host"></label><label>Port<input class="input" name="smtp_port" type="number" min="1" max="65535"></label><label>Security<select class="input" name="smtp_tls">${saved.smtp ? '<option value="" selected>Keep saved setting</option>' : ''}<option value="starttls">STARTTLS</option><option value="tls">TLS</option><option value="none">None</option></select></label><label>Username<input class="input" name="smtp_username"></label><label>Password<input class="input" name="smtp_password" type="password" autocomplete="new-password"></label></fieldset>`;
+    const toggleCredentialForms = (root, selected) => root.querySelectorAll("[data-credential-provider]").forEach((panel) => {
+      const active = selected.includes(panel.dataset.credentialProvider);
+      panel.hidden = !active;
+      const requiredFields = { cloudflare: ["cf_account_id", "cf_api_token"], resend: ["resend_api_key", "resend_webhook_secret"], ses: ["ses_region", "ses_access_key_id", "ses_secret_access_key", "ses_s3_bucket", "ses_sns_topic"], smtp: ["smtp_host", "smtp_port"] }[panel.dataset.credentialProvider] || [];
+      panel.querySelectorAll("input").forEach((input) => { input.required = active && panel.dataset.saved !== "true" && requiredFields.includes(input.name); });
+    });
+    const collectCredentials = (form, selected) => {
+      const values = Object.fromEntries(new FormData(form));
+      const credentials = {};
+      [...new Set(selected.filter((provider) => !["none", "memory"].includes(provider)))].forEach((provider) => {
+        const saved = form.querySelector('[data-credential-provider="' + provider + '"]')?.dataset.saved === "true";
+        const include = (name) => !saved || String(values[name] || "").trim() ? values[name] : undefined;
+        if (provider === "cloudflare") credentials.cloudflare = { account_id: include("cf_account_id") || "", api_token: include("cf_api_token") || "" };
+        if (provider === "resend") credentials.resend = { api_key: include("resend_api_key") || "", webhook_secret: include("resend_webhook_secret") || "" };
+        if (provider === "ses") credentials.ses = { region: include("ses_region") || "", access_key_id: include("ses_access_key_id") || "", secret_access_key: include("ses_secret_access_key") || "", inbound_s3_bucket: include("ses_s3_bucket") || "", sns_topic: include("ses_sns_topic") || "" };
+        if (provider === "smtp") {
+          const port = include("smtp_port");
+          credentials.smtp = { host: include("smtp_host") || "", port: port ? Number(port) : undefined, tls: include("smtp_tls") || "", username: include("smtp_username") || undefined, password: include("smtp_password") || undefined };
+        }
+      });
+      return credentials;
+    };
+    const renderInboundHook = (container, provider) => {
+      const path = provider === "resend" ? "/api/inbound/resend" : provider === "ses" ? "/api/inbound/ses" : null;
+      container.innerHTML = path ? '<p>Configure the inbound provider webhook at this URL: <code>' + esc(location.origin + path) + '</code> <button class="pill-btn domain-hook-copy" type="button">' + ICO.clip + ' Copy</button></p>' : "";
+      container.querySelector(".domain-hook-copy")?.addEventListener("click", () => navigator.clipboard?.writeText(location.origin + path).then(() => toast("Webhook URL copied")));
+    };
     const api = async (url, method = "GET", body) => fetch(url, {
       method,
       headers: body ? { "Content-Type": "application/json" } : {},
       body: body ? JSON.stringify(body) : undefined,
     });
     const renderDns = (target, data) => {
-      target.innerHTML = '<p class="domain-source">Live values · ' + esc(data.source) + '</p><table class="domain-dns"><thead><tr><th>Type</th><th>Name</th><th>Expected</th><th>Live</th><th>Status</th><th></th></tr></thead><tbody>' +
-        data.records.map((row) => '<tr><td>' + esc(row.kind) + '</td><td>' + esc(row.name) + '</td><td>' + esc(row.expected) + '</td><td>' + esc(row.live) + '</td><td><span class="status-pill ' + (row.status === "pass" ? "ok" : "warn") + '">' + esc(row.status) + '</span></td><td><button class="pill-btn domain-copy" type="button" data-copy="' + esc(row.expected) + '" aria-label="Copy expected DNS value">' + ICO.clip + '</button></td></tr>').join("") +
-        '</tbody></table>';
+      target.innerHTML = '<p class="domain-source">Live values · ' + esc(data.source) + '</p><div class="domain-dns-table"><table class="domain-dns"><thead><tr><th>Type</th><th>Name</th><th>Expected</th><th>Live</th><th>Status</th><th></th></tr></thead><tbody>' +
+        data.records.map((row) => '<tr><td>' + esc(row.kind) + '</td><td>' + esc(row.name) + '</td><td>' + esc(row.expected) + '</td><td>' + esc(row.live) + '</td><td><span class="status-pill ' + (row.status === "pass" ? "ok" : row.status === "missing" ? "warn" : "bad") + '">' + esc(row.status) + '</span></td><td><button class="pill-btn domain-copy" type="button" data-copy="' + esc(row.expected) + '" aria-label="Copy expected DNS value">' + ICO.clip + '</button></td></tr>').join("") +
+        '</tbody></table></div>';
       target.querySelectorAll("[data-copy]").forEach((button) => button.onclick = () => navigator.clipboard?.writeText(button.dataset.copy).then(() => toast("DNS value copied")));
     };
     const loadDns = async (id, target) => {
@@ -794,11 +827,44 @@
       renderDns(target, data);
       return data;
     };
+    const withMxConfirmation = async (id, receivingProvider, proceed) => {
+      const checkUrl = "/api/admin/domains/" + encodeURIComponent(id) + "/providers/confirm-mx";
+      const check = await api(checkUrl, "POST", { receiving_provider: receivingProvider, confirmed: false });
+      if (check.ok) return (await proceed()) !== false;
+      const error = await check.json().catch(() => ({}));
+      const message = String(error.message || error.error || "");
+      if (check.status !== 409 || !message.includes("MX_CONFLICT:")) {
+        toast(error.message || error.error || "Could not verify MX ownership");
+        return false;
+      }
+      await loadDns(id, document.createElement("div"));
+      const dialog = document.getElementById("admin-mx-conflict-dialog");
+      document.getElementById("admin-mx-conflict-copy").textContent =
+        "Current MX owner: " + (currentDns?.mx_owner || "unknown") + ". Switching to " +
+        receivingProvider + " will not edit DNS. Review the required records before continuing.";
+      const form = dialog.querySelector("form");
+      const accepted = await new Promise((resolve) => {
+        const finish = (value) => {
+          form.onsubmit = null;
+          dialog.removeEventListener("cancel", cancel);
+          if (dialog.open) dialog.close();
+          resolve(value);
+        };
+        const cancel = (event) => { event.preventDefault(); finish(false); };
+        form.onsubmit = (event) => { event.preventDefault(); finish(event.submitter?.value === "confirm"); };
+        dialog.addEventListener("cancel", cancel, { once: true });
+        dialog.showModal();
+      });
+      if (!accepted) return false;
+      const confirmed = await api(checkUrl, "POST", { receiving_provider: receivingProvider, confirmed: true });
+      if (!confirmed.ok) { toast("MX confirmation failed"); return false; }
+      return (await proceed()) !== false;
+    };
     const refresh = async () => {
       const response = await api("/api/admin/domains");
       if (!response.ok) { list.innerHTML = '<p class="settings-empty">Could not load domains.</p>'; return; }
       const data = await response.json();
-      list.innerHTML = data.domains.map((domain) => '<button class="domain-row" type="button" data-domain-open="' + esc(domain.id) + '"><span><strong>' + esc(domain.name) + '</strong><small>' + esc(domain.status) + ' · ' + esc(domain.dns_mode) + '</small></span><span class="status-pill">' + esc(domain.sending_provider) + ' send</span><span class="status-pill">' + esc(domain.receiving_provider) + ' receive</span><span class="status-pill warn">DNS · check</span></button>').join("") || '<p class="settings-empty">No domains yet. Add one to configure mail delivery.</p>';
+      list.innerHTML = data.domains.map((domain) => '<button class="domain-row" type="button" data-domain-open="' + esc(domain.id) + '"><span><strong>' + esc(domain.name) + '</strong><small>' + esc(domain.status) + ' · ' + esc(domain.dns_mode) + '</small></span><span class="status-pill">' + esc(domain.sending_provider) + ' send</span><span class="status-pill">' + esc(domain.receiving_provider) + ' receive</span><span class="status-pill ' + esc(domain.dns_health_status === "ok" ? "ok" : domain.dns_health_status === "warn" ? "warn" : "bad") + '">' + esc(domain.dns_health || "0/5") + ' passing</span></button>').join("") || '<p class="settings-empty">No domains yet. Add one to configure mail delivery.</p>';
       list.querySelectorAll("[data-domain-open]").forEach((button) => button.onclick = () => openDomain(button.dataset.domainOpen));
     };
     const openDomain = async (id) => {
@@ -806,34 +872,29 @@
       if (!response.ok) return;
       const data = await response.json();
       current = data.domain;
+      listHeader.hidden = true;
       list.hidden = true;
       detail.hidden = false;
       detail.innerHTML = '<button class="pill-btn" type="button" data-domain-back>← Domains</button><header><h2>' + esc(current.name) + '</h2><p>Provider switching never edits DNS records.</p></header><div class="domain-provider-cards">' +
         providers.map((provider) => '<article class="domain-provider-card"><strong>' + esc(provider[0].toUpperCase() + provider.slice(1)) + '</strong><small>' + (data.providers.credentials[provider] ? 'Credentials saved · ' + esc(JSON.stringify(data.providers.credentials[provider])) : 'Not configured') + '</small></article>').join("") +
-        '</div><form id="domain-provider-form" class="settings-stack"><div class="settings-inline"><label>Sending<select class="input" name="sending_provider">' + providers.map((provider) => '<option value="' + provider + '"' + (current.sending_provider === provider ? ' selected' : '') + '>' + provider + '</option>').join("") + '</select></label><label>Receiving<select class="input" name="receiving_provider">' + providers.filter((provider) => provider !== "memory").map((provider) => '<option value="' + provider + '"' + (current.receiving_provider === provider ? ' selected' : '') + '>' + provider + '</option>').join("") + '</select></label></div><div class="settings-inline"><input class="input" name="account_id" placeholder="Account ID / SMTP host"><input class="input" name="api_key" placeholder="API key / access key"><input class="input" name="api_token" type="password" placeholder="API token / secret"><input class="input" name="extra" placeholder="Region / webhook secret"></div><div class="settings-actions"><button class="pill-btn primary" type="submit">Save providers</button></div></form><form id="domain-test-form" class="settings-inline"><input class="input" name="to" type="email" placeholder="Send test email to" required><button class="pill-btn" type="submit">Send test email</button></form><section class="card settings-section"><header><h3>DNS records</h3><p>MX, SPF, provider DKIM, DMARC and return-path.</p></header><div id="domain-dns-table"></div></section>';
-      detail.querySelector("[data-domain-back]").onclick = () => { detail.hidden = true; list.hidden = false; };
+        '</div><form id="domain-provider-form" class="settings-stack"><div class="settings-inline"><label>Sending<select class="input" name="sending_provider">' + providers.map((provider) => '<option value="' + provider + '"' + (current.sending_provider === provider ? ' selected' : '') + '>' + provider + '</option>').join("") + '</select></label><label>Receiving<select class="input" name="receiving_provider">' + providers.filter((provider) => provider !== "memory").map((provider) => '<option value="' + provider + '"' + (current.receiving_provider === provider ? ' selected' : '') + '>' + provider + '</option>').join("") + '</select></label></div><div data-domain-credential-forms>' + credentialForms(data.providers.credentials) + '</div><div data-domain-webhook></div><div class="settings-actions"><button class="pill-btn primary" type="submit">Save providers</button></div></form><form id="domain-test-form" class="settings-inline"><input class="input" name="to" type="email" placeholder="Send test email to" required><button class="pill-btn" type="submit">Send test email</button></form><section class="card settings-section"><header><h3>DNS records</h3><p>MX, SPF, provider DKIM, DMARC and return-path.</p></header><div id="domain-dns-table"></div></section>';
+      detail.querySelector("[data-domain-back]").onclick = () => { detail.hidden = true; list.hidden = false; listHeader.hidden = false; };
       const dnsTarget = document.getElementById("domain-dns-table");
       await loadDns(id, dnsTarget);
       const providerForm = document.getElementById("domain-provider-form");
+      const credentialRoot = detail.querySelector("[data-domain-credential-forms]");
+      const updateProviderFields = () => {
+        const selected = [providerForm.elements.sending_provider.value, providerForm.elements.receiving_provider.value];
+        toggleCredentialForms(credentialRoot, selected);
+        renderInboundHook(detail.querySelector("[data-domain-webhook]"), providerForm.elements.receiving_provider.value);
+      };
+      providerForm.elements.sending_provider.addEventListener("change", updateProviderFields);
+      providerForm.elements.receiving_provider.addEventListener("change", updateProviderFields);
+      updateProviderFields();
       providerForm.onsubmit = async (event) => {
         event.preventDefault();
         const input = Object.fromEntries(new FormData(providerForm));
-        const send = input.sending_provider;
-        const receive = input.receiving_provider;
-        if (receive !== current.receiving_provider && receive !== "none" && currentDns?.mx_owner !== receive) {
-          const dialog = document.getElementById("admin-mx-conflict-dialog");
-          document.getElementById("admin-mx-conflict-copy").textContent = "Current MX owner: " + (currentDns?.mx_owner || "unknown") + ". Switching to " + receive + " will not edit DNS. Review the required records before continuing.";
-          dialog.showModal();
-          const form = dialog.querySelector("form");
-          form.onsubmit = async (confirmEvent) => {
-            confirmEvent.preventDefault();
-            const accepted = confirmEvent.submitter?.value === "confirm";
-            dialog.close();
-            if (accepted) await saveProviders(input, id, providerForm, refresh, openDomain);
-          };
-          return;
-        }
-        await saveProviders(input, id, providerForm, refresh, openDomain);
+        await saveProviders(input, id, providerForm, refresh, openDomain, input.receiving_provider !== current.receiving_provider);
       };
       document.getElementById("domain-test-form").onsubmit = async (event) => {
         event.preventDefault();
@@ -842,21 +903,26 @@
         toast(result.ok ? "Test email sent" : "Test email failed");
       };
     };
-    const saveProviders = async (input, id, form, refreshList, reopen) => {
-      const credentials = {};
-      [input.sending_provider, input.receiving_provider].filter((p) => !["none", "memory"].includes(p)).forEach((provider) => {
-        if (provider === "cloudflare") credentials[provider] = { account_id: input.account_id, api_token: input.api_token };
-        if (provider === "resend") credentials[provider] = { api_key: input.api_key, webhook_secret: input.extra };
-        if (provider === "ses") credentials[provider] = { access_key_id: input.api_key, secret_access_key: input.api_token, region: input.extra || "us-east-1" };
-        if (provider === "smtp") credentials[provider] = { host: input.account_id, port: 587, tls: "starttls", username: input.api_key, password: input.api_token };
-      });
-      const response = await api("/api/admin/domains/" + encodeURIComponent(id) + "/providers", "PUT", {
-        sending_provider: input.sending_provider, receiving_provider: input.receiving_provider, credentials,
-      });
-      if (response.ok) { toast("Providers saved"); await refreshList(); await reopen(id); }
-      else { const error = await response.json().catch(() => ({})); toast(error.error || "Could not save providers"); }
+    const saveProviders = async (input, id, form, refreshList, reopen, requireMxConfirmation = true) => {
+      const credentials = collectCredentials(form, [input.sending_provider, input.receiving_provider]);
+      const save = async () => {
+        const response = await api("/api/admin/domains/" + encodeURIComponent(id) + "/providers", "PUT", {
+          sending_provider: input.sending_provider, receiving_provider: input.receiving_provider, credentials,
+        });
+        if (response.ok) { toast("Providers saved"); await refreshList(); await reopen(id); return true; }
+        else { const error = await response.json().catch(() => ({})); toast(error.message || error.error || "Could not save providers"); return false; }
+      };
+      if (requireMxConfirmation) return withMxConfirmation(id, input.receiving_provider, save);
+      else await save();
     };
     const form = wizard.querySelector("form");
+    const wizardCredentialRoot = wizard.querySelector("[data-wizard-credential-forms]");
+    wizardCredentialRoot.innerHTML = credentialForms();
+    form.elements.sending_provider.addEventListener("change", () => toggleCredentialForms(wizardCredentialRoot, [form.elements.sending_provider.value, form.elements.receiving_provider.value]));
+    form.elements.receiving_provider.addEventListener("change", () => {
+      toggleCredentialForms(wizardCredentialRoot, [form.elements.sending_provider.value, form.elements.receiving_provider.value]);
+      renderInboundHook(wizard.querySelector("[data-inbound-webhook]"), form.elements.receiving_provider.value);
+    });
     let step = 1;
     const setStep = (next) => {
       step = Math.max(1, Math.min(6, next));
@@ -864,24 +930,30 @@
       document.getElementById("admin-domain-step-label").textContent = "Step " + step + " of 6 · " + ["Domain", "Receiving provider", "Sending provider", "Credentials", "DNS records", "Verify"][step - 1];
       wizard.querySelector("[data-domain-prev]").disabled = step === 1;
       wizard.querySelector("[data-domain-next]").textContent = step === 6 ? "Done" : "Continue";
+      if (step === 2) renderInboundHook(wizard.querySelector("[data-inbound-webhook]"), form.elements.receiving_provider.value);
+      if (step === 4) toggleCredentialForms(wizard.querySelector("[data-wizard-credential-forms]"), [form.elements.sending_provider.value, form.elements.receiving_provider.value]);
     };
     wizard.querySelector("[data-domain-prev]").onclick = () => setStep(step - 1);
     wizard.querySelector("[data-domain-next]").onclick = async () => {
       if (step === 6) { wizard.close(); await refresh(); return; }
       if (step === 4) {
+        if (!form.reportValidity()) return;
         const input = Object.fromEntries(new FormData(form));
-        const created = await api("/api/admin/domains", "POST", { name: input.name, dns_mode: input.dns_mode });
-        if (!created.ok) { toast("Could not create domain"); return; }
-        const domain = await created.json();
-        const credentials = {};
-        if (input.sending_provider === "cloudflare") credentials.cloudflare = { account_id: input.account_id, api_token: input.api_token };
-        if (input.sending_provider === "resend") credentials.resend = { api_key: input.api_key, webhook_secret: input.extra };
-        if (input.sending_provider === "ses") credentials.ses = { access_key_id: input.api_key, secret_access_key: input.api_token, region: input.extra || "us-east-1" };
-        if (input.sending_provider === "smtp") credentials.smtp = { host: input.account_id, port: 587, tls: "starttls", username: input.api_key, password: input.api_token };
-        const saved = await api("/api/admin/domains/" + encodeURIComponent(domain.id) + "/providers", "PUT", { sending_provider: input.sending_provider, receiving_provider: input.receiving_provider, credentials });
-        if (!saved.ok) { toast("Domain created; provider credentials still need setup"); return; }
-        wizard.dataset.domainId = domain.id;
-        await loadDns(domain.id, wizard.querySelector("[data-wizard-dns]"));
+        if (!wizard.dataset.domainId) {
+          const created = await api("/api/admin/domains", "POST", { name: input.name, dns_mode: input.dns_mode });
+          if (!created.ok) { toast("Could not create domain"); return; }
+          const domain = await created.json();
+          wizard.dataset.domainId = domain.id;
+        }
+        const credentials = collectCredentials(form, [input.sending_provider, input.receiving_provider]);
+        const domainId = wizard.dataset.domainId;
+        const saved = await withMxConfirmation(domainId, input.receiving_provider, async () => {
+          const saved = await api("/api/admin/domains/" + encodeURIComponent(domainId) + "/providers", "PUT", { sending_provider: input.sending_provider, receiving_provider: input.receiving_provider, credentials });
+          if (!saved.ok) { toast("Domain created; provider credentials still need setup"); return false; }
+          await loadDns(domainId, wizard.querySelector("[data-wizard-dns]"));
+          return true;
+        });
+        if (!saved) return;
       }
       if (step === 5 && wizard.dataset.domainId) {
         await loadDns(wizard.dataset.domainId, wizard.querySelector("[data-wizard-dns]"));
