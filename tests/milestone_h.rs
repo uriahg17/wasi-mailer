@@ -1,0 +1,227 @@
+//! Milestone H tests: 3-dialect migration parity, Drive vault, backup export/restore, MBOX import.
+
+#![allow(missing_docs)]
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use gol::auth::DEFAULT_SESSION_COOKIE;
+use gol::db::run_migrations;
+use gol::db::sqlite::SqliteDatabase;
+use gol::mail::MemoryMailTransport;
+use gol::rate_limit::MemoryRateLimiter;
+use gol::realtime::MemoryEventBus;
+use gol::storage::MemoryObjectStore;
+use gol::testing::TestApp;
+use http::{Method, StatusCode};
+use mail_gol::access::UserRole;
+use mail_gol::backup::{BackupDocument, restore_backup};
+use mail_gol::repo::User;
+use mail_gol::routes::{AppState, Clock, build_router};
+use mail_gol::schema::MIGRATIONS;
+use mail_gol::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL, DEMO_PASSWORD, seed_demo_data};
+use serde_json::Value;
+
+struct FixedClock(i64);
+impl Clock for FixedClock {
+    fn now_unix(&self) -> i64 {
+        self.0
+    }
+}
+
+async fn setup_app() -> TestApp {
+    let db = Arc::new(
+        SqliteDatabase::in_memory()
+            .ok()
+            .unwrap_or_else(|| unreachable!()),
+    );
+    let store = Arc::new(MemoryObjectStore::new());
+    let _ = run_migrations(db.as_ref(), MIGRATIONS).await;
+    let _ = seed_demo_data(db.as_ref(), store.as_ref()).await;
+
+    let state = Arc::new(AppState {
+        db,
+        store,
+        mail_transport: Arc::new(MemoryMailTransport::new()),
+        rate_limiter: Arc::new(MemoryRateLimiter::new()),
+        events: Arc::new(MemoryEventBus::default()),
+        clock: Arc::new(FixedClock(1_764_730_000)),
+        secure_cookies: false,
+        allowed_origins: vec!["http://localhost:8787".to_owned()],
+    });
+    let router = build_router(state).ok().unwrap_or_default();
+    TestApp::new(router)
+}
+
+async fn login(app: &TestApp, email: &str) -> String {
+    let resp = app
+        .post_json(
+            "/api/auth/login",
+            &serde_json::json!({ "email": email, "password": DEMO_PASSWORD }),
+            &[],
+        )
+        .await;
+    TestApp::extract_cookie(&resp, DEFAULT_SESSION_COOKIE).unwrap_or_default()
+}
+
+#[test]
+fn all_migrations_ship_sqlite_postgres_and_mysql_dialects() {
+    assert_eq!(MIGRATIONS.len(), 8);
+    for m in MIGRATIONS {
+        assert!(
+            !m.sqlite_sql.trim().is_empty(),
+            "missing sqlite_sql on {}",
+            m.version
+        );
+        assert!(
+            m.postgres_sql.is_some_and(|s| !s.trim().is_empty()),
+            "missing postgres_sql on {}",
+            m.version
+        );
+        assert!(
+            m.mysql_sql.is_some_and(|s| !s.trim().is_empty()),
+            "missing mysql_sql on {}",
+            m.version
+        );
+    }
+}
+
+#[tokio::test]
+async fn drive_file_vault_crud_and_user_isolation() {
+    let app = setup_app().await;
+    let alice = login(&app, DEMO_ALICE_EMAIL).await;
+    let bob = login(&app, DEMO_BOB_EMAIL).await;
+    let origin = "http://localhost:8787";
+
+    let uploaded = app
+        .request(
+            Method::POST,
+            "/api/drive/files",
+            &[
+                ("cookie", &alice),
+                ("origin", origin),
+                ("x-filename", "roadmap.txt"),
+                ("content-type", "text/plain"),
+            ],
+            Bytes::from_static(b"mail-gol milestone H drive payload"),
+        )
+        .await;
+    assert_eq!(uploaded.status(), StatusCode::CREATED);
+    let meta: Value = serde_json::from_slice(uploaded.body()).unwrap_or_default();
+    let file_id = meta["id"].as_str().unwrap_or("").to_owned();
+
+    // Alice downloads her file
+    let dl = app
+        .get(
+            &format!("/api/drive/files/{file_id}"),
+            &[("cookie", &alice)],
+        )
+        .await;
+    assert_eq!(dl.status(), StatusCode::OK);
+    assert_eq!(dl.body().as_ref(), b"mail-gol milestone H drive payload");
+
+    // Bob cannot download or delete Alice's file
+    let bob_dl = app
+        .get(&format!("/api/drive/files/{file_id}"), &[("cookie", &bob)])
+        .await;
+    assert_eq!(bob_dl.status(), StatusCode::NOT_FOUND);
+
+    let bob_del = app
+        .delete(
+            &format!("/api/drive/files/{file_id}"),
+            &[("cookie", &bob), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(bob_del.status(), StatusCode::NOT_FOUND);
+
+    // Alice deletes her file
+    let alice_del = app
+        .delete(
+            &format!("/api/drive/files/{file_id}"),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(alice_del.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn admin_backup_export_restore_and_mbox_import() {
+    let app = setup_app().await;
+    let alice = login(&app, DEMO_ALICE_EMAIL).await;
+    let bob = login(&app, DEMO_BOB_EMAIL).await;
+    let origin = "http://localhost:8787";
+
+    // Non-admin Bob cannot export backup
+    let bob_exp = app
+        .get("/api/admin/backup/export", &[("cookie", &bob)])
+        .await;
+    assert_eq!(bob_exp.status(), StatusCode::FORBIDDEN);
+
+    // Admin Alice exports backup
+    let exp = app
+        .get("/api/admin/backup/export", &[("cookie", &alice)])
+        .await;
+    assert_eq!(exp.status(), StatusCode::OK);
+    let doc: BackupDocument = serde_json::from_slice(exp.body())
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+    assert!(!doc.users.is_empty());
+    assert!(!doc.messages.is_empty());
+
+    // Restore into a completely fresh SQLite DB and verify round-trip
+    let fresh_db = SqliteDatabase::in_memory()
+        .ok()
+        .unwrap_or_else(|| unreachable!());
+    let _ = run_migrations(&fresh_db, MIGRATIONS).await;
+    let admin_actor = User {
+        id: "usr_alice".to_owned(),
+        email: DEMO_ALICE_EMAIL.to_owned(),
+        display_name: "Alice Chen".to_owned(),
+        role: UserRole::Admin,
+        disabled: false,
+    };
+    let restored = restore_backup(&fresh_db, &admin_actor, &doc)
+        .await
+        .ok()
+        .unwrap_or(0);
+    assert!(restored >= doc.users.len() + doc.messages.len());
+
+    // MBOX import: Bob (read_only on mb_team) -> 403
+    let mbox = concat!(
+        "From sender1@archive.test Mon Jan 01 00:00:00 2025\r\n",
+        "From: Archive One <sender1@archive.test>\r\n",
+        "To: alice@example.test\r\n",
+        "Subject: Imported One\r\n",
+        "\r\n",
+        "First imported body\r\n",
+        "From sender2@archive.test Mon Jan 02 00:00:00 2025\r\n",
+        "From: Archive Two <sender2@archive.test>\r\n",
+        "To: alice@example.test\r\n",
+        "Subject: Imported Two\r\n",
+        "\r\n",
+        "Second imported body\r\n",
+    );
+
+    let bob_imp = app
+        .request(
+            Method::POST,
+            "/api/mailboxes/mb_team/import/mbox",
+            &[("cookie", &bob), ("origin", origin)],
+            Bytes::from_static(mbox.as_bytes()),
+        )
+        .await;
+    assert_eq!(bob_imp.status(), StatusCode::FORBIDDEN);
+
+    // Alice imports 2 messages into mb_alice
+    let alice_imp = app
+        .request(
+            Method::POST,
+            "/api/mailboxes/mb_alice/import/mbox",
+            &[("cookie", &alice), ("origin", origin)],
+            Bytes::from_static(mbox.as_bytes()),
+        )
+        .await;
+    assert_eq!(alice_imp.status(), StatusCode::OK);
+    let imp_json: Value = serde_json::from_slice(alice_imp.body()).unwrap_or_default();
+    assert_eq!(imp_json["imported"], 2);
+}

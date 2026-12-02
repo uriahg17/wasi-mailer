@@ -24,6 +24,8 @@ use crate::admin::{
     create_user_with_mailbox, delete_forwarding_rule, get_domain_branding, grant_mailbox_access,
     list_forwarding_rules, list_users, revoke_mailbox_access, upsert_domain_branding,
 };
+use crate::backup::{BackupDocument, export_backup, import_mbox, restore_backup};
+use crate::drive::{delete_drive_file, download_drive_file, list_drive_files, upload_drive_file};
 use crate::jmap::{JmapRequest, build_jmap_session, execute_jmap};
 use crate::mfa::{
     RegisterPasskeyInput, enroll_totp, issue_passkey_challenge, list_passkeys, register_passkey,
@@ -1449,6 +1451,188 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             match list_passkeys(s.db.as_ref(), &user.id).await {
                 Ok(creds) => Json(serde_json::json!({ "credentials": creds })).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // GET /api/drive/files
+    let s = Arc::clone(&state);
+    let router = router.get("/api/drive/files", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            match list_drive_files(s.db.as_ref(), &user.id).await {
+                Ok(files) => Json(serde_json::json!({ "files": files })).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // POST /api/drive/files (raw body; filename via X-Filename header)
+    let s = Arc::clone(&state);
+    let router = router.post("/api/drive/files", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let filename = req
+                .headers()
+                .get("x-filename")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("upload.bin")
+                .to_owned();
+            let content_type = req
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .to_owned();
+            let body = req.body().clone();
+            match upload_drive_file(
+                s.db.as_ref(),
+                s.store.as_ref(),
+                &user.id,
+                &filename,
+                &content_type,
+                body,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(meta) => {
+                    let mut resp = Json(meta).into_response();
+                    *resp.status_mut() = StatusCode::CREATED;
+                    resp
+                }
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // GET /api/drive/files/:id
+    let s = Arc::clone(&state);
+    let router = router.get("/api/drive/files/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(v) => v.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            match download_drive_file(s.db.as_ref(), s.store.as_ref(), &user.id, &id).await {
+                Ok(Some((meta, bytes))) => Binary {
+                    content_type: meta.content_type,
+                    body: bytes,
+                    content_disposition: Some(format!(
+                        "attachment; filename=\"{}\"",
+                        meta.filename
+                    )),
+                }
+                .into_response(),
+                Ok(None) => GolError::NotFound("drive file not found".to_owned()).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // DELETE /api/drive/files/:id
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/drive/files/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(v) => v.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            match delete_drive_file(s.db.as_ref(), s.store.as_ref(), &user.id, &id).await {
+                Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),
+                Ok(false) => GolError::NotFound("drive file not found".to_owned()).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // GET /api/admin/backup/export
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/backup/export", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            match export_backup(s.db.as_ref(), &user, s.clock.now_unix()).await {
+                Ok(doc) => Json(doc).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // POST /api/admin/backup/restore
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/backup/restore", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let doc: BackupDocument = match req.json() {
+                Ok(d) => d,
+                Err(e) => return e.into_response(),
+            };
+            match restore_backup(s.db.as_ref(), &user, &doc).await {
+                Ok(count) => Json(serde_json::json!({ "restored_rows": count })).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // POST /api/mailboxes/:id/import/mbox
+    let s = Arc::clone(&state);
+    let router = router.post("/api/mailboxes/:id/import/mbox", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let mailbox_id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(e) => return e.into_response(),
+            };
+            let full_scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess)
+                    .await
+                {
+                    Ok(sc) => sc,
+                    Err(e) => return e.into_response(),
+                };
+            let text = String::from_utf8_lossy(req.body()).into_owned();
+            match import_mbox(
+                s.db.as_ref(),
+                s.store.as_ref(),
+                &full_scope,
+                &mailbox_id,
+                &text,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(imported) => Json(serde_json::json!({ "imported": imported })).into_response(),
                 Err(e) => e.into_response(),
             }
         }

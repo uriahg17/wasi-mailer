@@ -1,0 +1,571 @@
+//! Admin JSON backup export/restore and MBOX archive importer.
+
+use bytes::Bytes;
+use gol::authz::require;
+use gol::db::{Database, SqlValue};
+use gol::error::{GolError, Result};
+use gol::queue::MemoryQueue;
+use gol::storage::ObjectStore;
+use serde::{Deserialize, Serialize};
+
+use crate::access::MailboxScope;
+use crate::admin::AdminOnlyPolicy;
+use crate::inbound::{InboundJob, ingest_raw_email, process_inbound_job};
+use crate::repo::User;
+
+/// Full-state JSON backup envelope (foreign-key ordered).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupDocument {
+    /// Backup schema format version.
+    pub format_version: u32,
+    /// Export timestamp (Unix seconds).
+    pub exported_at: i64,
+    /// Domains table rows.
+    pub domains: Vec<BackupDomain>,
+    /// Users table rows.
+    pub users: Vec<BackupUser>,
+    /// Mailboxes table rows.
+    pub mailboxes: Vec<BackupMailbox>,
+    /// Mailbox membership ACL rows.
+    pub mailbox_members: Vec<BackupMailboxMember>,
+    /// Folders table rows.
+    pub folders: Vec<BackupFolder>,
+    /// Messages table rows.
+    pub messages: Vec<BackupMessage>,
+    /// Domain branding rows.
+    pub domain_branding: Vec<BackupBranding>,
+    /// Contacts rows.
+    pub contacts: Vec<BackupContact>,
+}
+
+/// Serialized domain row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupDomain {
+    /// Domain ID.
+    pub id: String,
+    /// Domain DNS name.
+    pub name: String,
+    /// Creation timestamp.
+    pub created_at: i64,
+}
+
+/// Serialized user row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupUser {
+    /// User ID.
+    pub id: String,
+    /// Email address.
+    pub email: String,
+    /// Display name.
+    pub display_name: String,
+    /// Password hash or `!passkey-only`.
+    pub password_hash: String,
+    /// Role.
+    pub role: String,
+    /// Disabled flag.
+    pub disabled: bool,
+    /// Creation timestamp.
+    pub created_at: i64,
+}
+
+/// Serialized mailbox row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupMailbox {
+    /// Mailbox ID.
+    pub id: String,
+    /// Domain ID.
+    pub domain_id: String,
+    /// Email address.
+    pub address: String,
+    /// Display name.
+    pub display_name: String,
+    /// Shared flag.
+    pub is_shared: bool,
+    /// Creation timestamp.
+    pub created_at: i64,
+}
+
+/// Serialized mailbox membership row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupMailboxMember {
+    /// Mailbox ID.
+    pub mailbox_id: String,
+    /// User ID.
+    pub user_id: String,
+    /// Permission level.
+    pub permission: String,
+    /// Creation timestamp.
+    pub created_at: i64,
+}
+
+/// Serialized folder row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupFolder {
+    /// Folder ID.
+    pub id: String,
+    /// Mailbox ID.
+    pub mailbox_id: String,
+    /// Folder slug.
+    pub slug: String,
+    /// Folder display name.
+    pub name: String,
+    /// Optional system role.
+    pub system_role: Option<String>,
+    /// Sort order.
+    pub sort_order: i64,
+}
+
+/// Serialized message row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupMessage {
+    /// Message ID.
+    pub id: String,
+    /// Mailbox ID.
+    pub mailbox_id: String,
+    /// Folder ID.
+    pub folder_id: String,
+    /// Thread ID.
+    pub thread_id: String,
+    /// Optional RFC 5322 Message-ID.
+    pub rfc_message_id: Option<String>,
+    /// Sender display name.
+    pub sender_name: String,
+    /// Sender address.
+    pub sender_address: String,
+    /// Recipient addresses.
+    pub recipient_addresses: String,
+    /// Subject.
+    pub subject: String,
+    /// Snippet.
+    pub snippet: String,
+    /// Plain text body.
+    pub body_text: String,
+    /// Optional HTML body.
+    pub body_html: Option<String>,
+    /// Read flag.
+    pub is_read: bool,
+    /// Starred flag.
+    pub is_starred: bool,
+    /// Received timestamp.
+    pub received_at: i64,
+}
+
+/// Serialized domain branding row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupBranding {
+    /// Domain ID.
+    pub domain_id: String,
+    /// App title.
+    pub app_name: String,
+    /// Optional logo URL.
+    pub logo_url: Option<String>,
+    /// Accent color.
+    pub accent_color: String,
+    /// Last updated timestamp.
+    pub updated_at: i64,
+}
+
+/// Serialized contact row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupContact {
+    /// Contact ID.
+    pub id: String,
+    /// Owner user ID.
+    pub user_id: String,
+    /// Full name.
+    pub full_name: String,
+    /// Optional email.
+    pub email: Option<String>,
+    /// Creation timestamp.
+    pub created_at: i64,
+    /// Update timestamp.
+    pub updated_at: i64,
+}
+
+/// Exports a full JSON backup document (admin only).
+pub async fn export_backup(
+    db: &dyn Database,
+    actor: &User,
+    now_unix: i64,
+) -> Result<BackupDocument> {
+    require(&AdminOnlyPolicy, actor, &(), &())?;
+
+    let mut domains = Vec::new();
+    for r in db
+        .query("SELECT id, name, created_at FROM domains ORDER BY id", &[])
+        .await?
+    {
+        domains.push(BackupDomain {
+            id: r.text("id")?,
+            name: r.text("name")?,
+            created_at: r.i64("created_at")?,
+        });
+    }
+
+    let mut users = Vec::new();
+    for r in db
+        .query(
+            "SELECT id, email, display_name, password_hash, role, disabled, created_at FROM users ORDER BY id",
+            &[],
+        )
+        .await?
+    {
+        users.push(BackupUser {
+            id: r.text("id")?,
+            email: r.text("email")?,
+            display_name: r.text("display_name")?,
+            password_hash: r.text("password_hash")?,
+            role: r.text("role")?,
+            disabled: r.bool("disabled")?,
+            created_at: r.i64("created_at")?,
+        });
+    }
+
+    let mut mailboxes = Vec::new();
+    for r in db
+        .query(
+            "SELECT id, domain_id, address, display_name, is_shared, created_at FROM mailboxes ORDER BY id",
+            &[],
+        )
+        .await?
+    {
+        mailboxes.push(BackupMailbox {
+            id: r.text("id")?,
+            domain_id: r.text("domain_id")?,
+            address: r.text("address")?,
+            display_name: r.text("display_name")?,
+            is_shared: r.bool("is_shared")?,
+            created_at: r.i64("created_at")?,
+        });
+    }
+
+    let mut mailbox_members = Vec::new();
+    for r in db
+        .query(
+            "SELECT mailbox_id, user_id, permission, created_at FROM mailbox_members ORDER BY mailbox_id, user_id",
+            &[],
+        )
+        .await?
+    {
+        mailbox_members.push(BackupMailboxMember {
+            mailbox_id: r.text("mailbox_id")?,
+            user_id: r.text("user_id")?,
+            permission: r.text("permission")?,
+            created_at: r.i64("created_at")?,
+        });
+    }
+
+    let mut folders = Vec::new();
+    for r in db
+        .query(
+            "SELECT id, mailbox_id, slug, name, system_role, sort_order FROM folders ORDER BY id",
+            &[],
+        )
+        .await?
+    {
+        folders.push(BackupFolder {
+            id: r.text("id")?,
+            mailbox_id: r.text("mailbox_id")?,
+            slug: r.text("slug")?,
+            name: r.text("name")?,
+            system_role: r.opt_text("system_role")?,
+            sort_order: r.i64("sort_order")?,
+        });
+    }
+
+    let mut messages = Vec::new();
+    for r in db
+        .query(
+            "SELECT id, mailbox_id, folder_id, thread_id, rfc_message_id, sender_name, sender_address,
+                    recipient_addresses, subject, snippet, body_text, body_html, is_read, is_starred, received_at
+             FROM messages ORDER BY received_at ASC, id ASC",
+            &[],
+        )
+        .await?
+    {
+        messages.push(BackupMessage {
+            id: r.text("id")?,
+            mailbox_id: r.text("mailbox_id")?,
+            folder_id: r.text("folder_id")?,
+            thread_id: r.text("thread_id")?,
+            rfc_message_id: r.opt_text("rfc_message_id")?,
+            sender_name: r.text("sender_name")?,
+            sender_address: r.text("sender_address")?,
+            recipient_addresses: r.text("recipient_addresses")?,
+            subject: r.text("subject")?,
+            snippet: r.text("snippet")?,
+            body_text: r.text("body_text")?,
+            body_html: r.opt_text("body_html")?,
+            is_read: r.bool("is_read")?,
+            is_starred: r.bool("is_starred")?,
+            received_at: r.i64("received_at")?,
+        });
+    }
+
+    let mut domain_branding = Vec::new();
+    for r in db
+        .query(
+            "SELECT domain_id, app_name, logo_url, accent_color, updated_at FROM domain_branding",
+            &[],
+        )
+        .await?
+    {
+        domain_branding.push(BackupBranding {
+            domain_id: r.text("domain_id")?,
+            app_name: r.text("app_name")?,
+            logo_url: r.opt_text("logo_url")?,
+            accent_color: r.text("accent_color")?,
+            updated_at: r.i64("updated_at")?,
+        });
+    }
+
+    let mut contacts = Vec::new();
+    for r in db
+        .query(
+            "SELECT id, user_id, full_name, email, created_at, updated_at FROM contacts ORDER BY id",
+            &[],
+        )
+        .await?
+    {
+        contacts.push(BackupContact {
+            id: r.text("id")?,
+            user_id: r.text("user_id")?,
+            full_name: r.text("full_name")?,
+            email: r.opt_text("email")?,
+            created_at: r.i64("created_at")?,
+            updated_at: r.i64("updated_at")?,
+        });
+    }
+
+    Ok(BackupDocument {
+        format_version: 1,
+        exported_at: now_unix,
+        domains,
+        users,
+        mailboxes,
+        mailbox_members,
+        folders,
+        messages,
+        domain_branding,
+        contacts,
+    })
+}
+
+/// Restores a [`BackupDocument`] idempotently in foreign-key dependency order (admin only).
+pub async fn restore_backup(
+    db: &dyn Database,
+    actor: &User,
+    doc: &BackupDocument,
+) -> Result<usize> {
+    require(&AdminOnlyPolicy, actor, &(), &())?;
+    let mut restored = 0usize;
+
+    for d in &doc.domains {
+        db.execute(
+            "INSERT OR IGNORE INTO domains (id, name, created_at) VALUES (?, ?, ?)",
+            &[
+                SqlValue::from(d.id.as_str()),
+                SqlValue::from(d.name.as_str()),
+                SqlValue::from(d.created_at),
+            ],
+        )
+        .await?;
+        restored += 1;
+    }
+
+    for u in &doc.users {
+        db.execute(
+            "INSERT OR IGNORE INTO users (id, email, display_name, password_hash, role, disabled, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
+            &[
+                SqlValue::from(u.id.as_str()),
+                SqlValue::from(u.email.as_str()),
+                SqlValue::from(u.display_name.as_str()),
+                SqlValue::from(u.password_hash.as_str()),
+                SqlValue::from(u.role.as_str()),
+                SqlValue::from(u.disabled),
+                SqlValue::from(u.created_at),
+            ],
+        )
+        .await?;
+        restored += 1;
+    }
+
+    for m in &doc.mailboxes {
+        db.execute(
+            "INSERT OR IGNORE INTO mailboxes (id, domain_id, address, display_name, is_shared, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+            &[
+                SqlValue::from(m.id.as_str()),
+                SqlValue::from(m.domain_id.as_str()),
+                SqlValue::from(m.address.as_str()),
+                SqlValue::from(m.display_name.as_str()),
+                SqlValue::from(m.is_shared),
+                SqlValue::from(m.created_at),
+            ],
+        )
+        .await?;
+        restored += 1;
+    }
+
+    for mm in &doc.mailbox_members {
+        db.execute(
+            "INSERT OR IGNORE INTO mailbox_members (mailbox_id, user_id, permission, created_at)
+             VALUES (?, ?, ?, ?)",
+            &[
+                SqlValue::from(mm.mailbox_id.as_str()),
+                SqlValue::from(mm.user_id.as_str()),
+                SqlValue::from(mm.permission.as_str()),
+                SqlValue::from(mm.created_at),
+            ],
+        )
+        .await?;
+        restored += 1;
+    }
+
+    for f in &doc.folders {
+        db.execute(
+            "INSERT OR IGNORE INTO folders (id, mailbox_id, slug, name, system_role, sort_order)
+             VALUES (?, ?, ?, ?, ?, ?)",
+            &[
+                SqlValue::from(f.id.as_str()),
+                SqlValue::from(f.mailbox_id.as_str()),
+                SqlValue::from(f.slug.as_str()),
+                SqlValue::from(f.name.as_str()),
+                SqlValue::from(f.system_role.clone()),
+                SqlValue::from(f.sort_order),
+            ],
+        )
+        .await?;
+        restored += 1;
+    }
+
+    for msg in &doc.messages {
+        db.execute(
+            "INSERT OR IGNORE INTO messages
+                (id, mailbox_id, folder_id, thread_id, rfc_message_id, sender_name, sender_address,
+                 recipient_addresses, subject, snippet, body_text, body_html, is_read, is_starred, received_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            &[
+                SqlValue::from(msg.id.as_str()),
+                SqlValue::from(msg.mailbox_id.as_str()),
+                SqlValue::from(msg.folder_id.as_str()),
+                SqlValue::from(msg.thread_id.as_str()),
+                SqlValue::from(msg.rfc_message_id.clone()),
+                SqlValue::from(msg.sender_name.as_str()),
+                SqlValue::from(msg.sender_address.as_str()),
+                SqlValue::from(msg.recipient_addresses.as_str()),
+                SqlValue::from(msg.subject.as_str()),
+                SqlValue::from(msg.snippet.as_str()),
+                SqlValue::from(msg.body_text.as_str()),
+                SqlValue::from(msg.body_html.clone()),
+                SqlValue::from(msg.is_read),
+                SqlValue::from(msg.is_starred),
+                SqlValue::from(msg.received_at),
+            ],
+        )
+        .await?;
+        restored += 1;
+    }
+
+    for b in &doc.domain_branding {
+        db.execute(
+            "INSERT OR IGNORE INTO domain_branding (domain_id, app_name, logo_url, accent_color, updated_at)
+             VALUES (?, ?, ?, ?, ?)",
+            &[
+                SqlValue::from(b.domain_id.as_str()),
+                SqlValue::from(b.app_name.as_str()),
+                SqlValue::from(b.logo_url.clone()),
+                SqlValue::from(b.accent_color.as_str()),
+                SqlValue::from(b.updated_at),
+            ],
+        )
+        .await?;
+        restored += 1;
+    }
+
+    for c in &doc.contacts {
+        db.execute(
+            "INSERT OR IGNORE INTO contacts (id, user_id, full_name, email, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+            &[
+                SqlValue::from(c.id.as_str()),
+                SqlValue::from(c.user_id.as_str()),
+                SqlValue::from(c.full_name.as_str()),
+                SqlValue::from(c.email.clone()),
+                SqlValue::from(c.created_at),
+                SqlValue::from(c.updated_at),
+            ],
+        )
+        .await?;
+        restored += 1;
+    }
+
+    Ok(restored)
+}
+
+/// Splits an MBOX archive into individual RFC 5322 messages.
+#[must_use]
+pub fn split_mbox(raw: &str) -> Vec<String> {
+    let mut messages = Vec::new();
+    let mut current = String::new();
+    for line in raw.lines() {
+        if line.starts_with("From ") && !current.trim().is_empty() {
+            messages.push(std::mem::take(&mut current));
+            continue;
+        }
+        if line.starts_with("From ") && current.is_empty() {
+            continue;
+        }
+        current.push_str(line);
+        current.push_str("\r\n");
+    }
+    if !current.trim().is_empty() {
+        messages.push(current);
+    }
+    messages
+}
+
+/// Imports an MBOX archive into `mailbox_id` (requires `FullAccess` scope).
+pub async fn import_mbox(
+    db: &dyn Database,
+    store: &dyn ObjectStore,
+    full_scope: &MailboxScope,
+    mailbox_id: &str,
+    mbox_text: &str,
+    now_unix: i64,
+) -> Result<usize> {
+    if !full_scope.contains(mailbox_id) {
+        return Err(GolError::Forbidden(
+            "full_access permission required to import mbox".to_owned(),
+        ));
+    }
+    let Some(mb) = db
+        .query_one(
+            "SELECT address FROM mailboxes WHERE id = ?",
+            &[SqlValue::from(mailbox_id)],
+        )
+        .await?
+    else {
+        return Err(GolError::NotFound("mailbox not found".to_owned()));
+    };
+    let address = mb.text("address")?;
+    let queue = MemoryQueue::new();
+    let mut imported = 0usize;
+
+    for (idx, raw_msg) in split_mbox(mbox_text).into_iter().enumerate() {
+        let job: InboundJob = ingest_raw_email(
+            store,
+            &queue,
+            "mbox-import@local",
+            &address,
+            Bytes::from(raw_msg),
+            now_unix + i64::try_from(idx).unwrap_or(0),
+        )
+        .await?;
+        let _ = process_inbound_job(db, store, &job).await?;
+        imported += 1;
+    }
+
+    Ok(imported)
+}

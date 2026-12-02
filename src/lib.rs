@@ -2,6 +2,8 @@
 
 pub mod access;
 pub mod admin;
+pub mod backup;
+pub mod drive;
 pub mod inbound;
 pub mod jmap;
 pub mod mfa;
