@@ -2258,31 +2258,350 @@
     syncBulkToolbar();
     updateMailBadges();
     initFantasticalCalendar();
-    initCrmContacts();
-    initDrive();
-    initAdmin();
+  initCrmContacts();
+  initDrive();
+  initAdmin();
   initSettings();
-  const composeMailbox = document.getElementById("mailbox_id");
-  const composeBody = document.getElementById("body_text");
-  let insertedSignature = "";
-  async function insertMailboxSignature() {
-    if (!composeMailbox?.value || !composeBody) return;
-    let current = composeBody.value;
-    if (insertedSignature && current.endsWith(insertedSignature)) {
-      current = current.slice(0, -insertedSignature.length).trimEnd();
-      insertedSignature = "";
-    }
-    const data = await settingsJson(`/api/settings/mailboxes/${encodeURIComponent(composeMailbox.value)}`).catch(() => null);
-    if (!data?.signature) return;
-    const signatureText = new DOMParser().parseFromString(data.signature, "text/html").body.textContent?.trim();
-    if (!signatureText || current.includes(signatureText)) return;
-    insertedSignature = `\n\n--\n${signatureText}`;
-    composeBody.value = current.trimEnd() + insertedSignature;
+  initComposer();
   }
-  if (composeMailbox && composeBody) {
-    insertMailboxSignature();
-    composeMailbox.addEventListener("change", insertMailboxSignature);
-  }
+
+  function initComposer() {
+    if (window.mailGolComposerAutosave) window.clearInterval(window.mailGolComposerAutosave);
+    if (window.mailGolComposerSaveTimeout) window.clearTimeout(window.mailGolComposerSaveTimeout);
+    const form = document.getElementById("compose-form");
+    const editor = document.getElementById("body_editor");
+    if (!form || !editor) return;
+    document.body.classList.add("composer-enabled");
+    const mailbox = document.getElementById("mailbox_id");
+    const bodyText = document.getElementById("body_text");
+    const bodyHtml = document.getElementById("body_html");
+    const to = document.getElementById("to");
+    const toEntry = document.getElementById("to-entry");
+    const chips = document.getElementById("to-chips");
+    const status = document.getElementById("compose-status");
+    const draftId = document.getElementById("draft_id");
+    const sendAt = document.getElementById("send_at");
+    let autosaveId = draftId?.value || "";
+    let recipients = (to?.value || "").split(",").map((address) => address.trim()).filter(Boolean);
+    const contacts = [];
+    const inlineFiles = [];
+    const cleanHtml = (html) => {
+      const documentHtml = new DOMParser().parseFromString(html, "text/html");
+      documentHtml.querySelectorAll("script,style,iframe,object,embed,form").forEach((node) => node.remove());
+      documentHtml.body.querySelectorAll("*").forEach((node) => {
+        [...node.attributes].forEach((attribute) => {
+          if (attribute.name.toLowerCase().startsWith("on") || attribute.name === "style") node.removeAttribute(attribute.name);
+          if (["href", "src"].includes(attribute.name.toLowerCase()) && !/^(https?:|mailto:|cid:)/i.test(attribute.value)) node.removeAttribute(attribute.name);
+        });
+      });
+      return documentHtml.body.innerHTML;
+    };
+    const renderRecipients = () => {
+      chips.replaceChildren();
+      recipients.forEach((address, index) => {
+        const chip = document.createElement("span");
+        chip.className = "compose-chip";
+        chip.append(document.createTextNode(address));
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.setAttribute("aria-label", `Remove ${address}`);
+        remove.textContent = "×";
+        remove.addEventListener("click", () => {
+          recipients.splice(index, 1);
+          to.value = recipients.join(", ");
+          renderRecipients();
+        });
+        chip.append(remove);
+        chips.append(chip);
+      });
+      to.value = recipients.join(", ");
+    };
+    const addRecipient = (raw) => {
+      const value = raw.trim().replace(/,$/, "");
+      if (!value) return;
+      const contact = contacts.find((item) => item.name === value || item.email === value);
+      const match = value.match(/<([^>]+)>/);
+      const address = contact?.email || match?.[1] || value;
+      if (!recipients.some((item) => item.toLowerCase() === address.toLowerCase())) recipients.push(address);
+      renderRecipients();
+      toEntry.value = "";
+    };
+    recipients.forEach((item) => {
+      const contact = contacts.find((entry) => entry.name === item);
+      if (contact) return;
+    });
+    renderRecipients();
+    toEntry?.addEventListener("keydown", (event) => {
+      if (event.key === "Enter" || event.key === ",") {
+        event.preventDefault();
+        addRecipient(toEntry.value);
+      } else if (event.key === "Backspace" && !toEntry.value && recipients.length) {
+        recipients.pop();
+        renderRecipients();
+      }
+    });
+    toEntry?.addEventListener("blur", () => {
+      if (toEntry.value.trim()) addRecipient(toEntry.value);
+    });
+    fetch("/api/contacts", { credentials: "same-origin" }).then((response) => response.json()).then((data) => {
+      const list = document.getElementById("contact-suggestions");
+      (data.contacts || []).forEach((contact) => {
+        const email = contact.email || contact.primary_email || contact.address;
+        const name = contact.display_name || contact.name || email;
+        if (!email) return;
+        contacts.push({ email, name });
+        const option = document.createElement("option");
+        option.value = email;
+        option.label = name;
+        list.append(option);
+      });
+    }).catch(() => {});
+    document.querySelectorAll("[data-recipient-toggle]").forEach((button) => {
+      button.addEventListener("click", () => {
+        const row = document.getElementById(`${button.dataset.recipientToggle}-row`);
+        row.hidden = !row.hidden;
+        if (!row.hidden) row.querySelector("input")?.focus();
+      });
+    });
+    document.querySelectorAll("[data-editor-command]").forEach((button) => {
+      button.addEventListener("click", () => {
+        editor.focus();
+        const command = button.dataset.editorCommand;
+        const value = button.dataset.editorValue || (command === "formatBlock" ? "blockquote" : "");
+        if (command === "createLink") {
+          const url = window.prompt("Link URL");
+          if (url && /^https?:\/\//i.test(url)) document.execCommand(command, false, url);
+        } else {
+          document.execCommand(command, false, value);
+        }
+      });
+    });
+    editor.addEventListener("paste", (event) => {
+      const imageFiles = [...(event.clipboardData?.items || [])]
+        .filter((item) => item.kind === "file" && item.type.startsWith("image/"))
+        .map((item) => item.getAsFile())
+        .filter(Boolean);
+      if (imageFiles.length) {
+        event.preventDefault();
+        imageFiles.forEach((file) => {
+          const cid = `inline-${crypto.randomUUID()}`;
+          inlineFiles.push({ file, cid });
+          document.execCommand("insertHTML", false, `<img src="cid:${cid}" alt="${file.name.replace(/[&\"<>]/g, "")}">`);
+        });
+        updateAttachmentList();
+        return;
+      }
+      event.preventDefault();
+      const html = event.clipboardData?.getData("text/html");
+      const text = event.clipboardData?.getData("text/plain") || "";
+      document.execCommand("insertHTML", false, html ? cleanHtml(html) : text.replace(/[&<>]/g, (char) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[char]).replace(/\\n/g, "<br>"));
+    });
+    const dropzone = document.getElementById("compose-dropzone");
+    const attachmentInput = document.getElementById("compose-attachments");
+    const updateAttachmentList = () => {
+      document.getElementById("compose-attachment-list").textContent = [
+        ...Array.from(attachmentInput?.files || []).map((file) => file.name),
+        ...inlineFiles.map((entry) => entry.file.name),
+      ].join(" · ");
+    };
+    attachmentInput?.addEventListener("change", updateAttachmentList);
+    dropzone?.addEventListener("dragover", (event) => event.preventDefault());
+    dropzone?.addEventListener("drop", (event) => {
+      event.preventDefault();
+      if (attachmentInput && event.dataTransfer?.files) {
+        attachmentInput.files = event.dataTransfer.files;
+        updateAttachmentList();
+      }
+    });
+    let insertedSignature = "";
+    const insertSignature = async () => {
+      if (!mailbox?.value) return;
+      const mailboxId = mailbox.selectedOptions[0]?.dataset.mailboxId || mailbox.value;
+      const data = await settingsJson(`/api/settings/mailboxes/${encodeURIComponent(mailboxId)}`).catch(() => null);
+      const signature = data?.signature ? cleanHtml(data.signature) : "";
+      if (!signature || editor.innerHTML.includes(signature)) return;
+      if (insertedSignature && editor.innerHTML.endsWith(insertedSignature)) editor.innerHTML = editor.innerHTML.slice(0, -insertedSignature.length);
+      insertedSignature = `<br><br>--<br>${signature}`;
+      editor.insertAdjacentHTML("beforeend", insertedSignature);
+    };
+    insertSignature();
+    mailbox?.addEventListener("change", insertSignature);
+    const templatePopover = document.getElementById("template-popover");
+    const templateButton = document.getElementById("compose-template-toggle");
+    const templateList = document.getElementById("template-list");
+    let activeTemplateId = "";
+    const loadTemplates = async () => {
+      const data = await settingsJson("/api/email-templates").catch(() => ({ templates: [] }));
+      templateList.replaceChildren();
+      (data.templates || []).forEach((template) => {
+        const row = document.createElement("div");
+        row.className = "compose-template-row";
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "text-btn compose-template-item";
+        button.textContent = template.name;
+        button.addEventListener("click", () => {
+          const contact = contacts.find((item) => String(item.email || "").toLowerCase() === recipients[0]?.toLowerCase());
+          const firstName = contact?.name.split(/\s+/)[0] || recipients[0]?.split("@")[0] || "there";
+          activeTemplateId = template.id;
+          document.getElementById("template-name").value = template.name;
+          document.getElementById("subject").value = template.subject.replaceAll("{{first_name}}", firstName);
+          const bodyHtml = template.body_html || template.body_text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br>");
+          editor.innerHTML = cleanHtml(bodyHtml.replaceAll("{{first_name}}", firstName));
+        });
+        const remove = document.createElement("button");
+        remove.type = "button";
+        remove.className = "ico-btn sm";
+        remove.textContent = "×";
+        remove.setAttribute("aria-label", `Delete ${template.name}`);
+        remove.addEventListener("click", async () => {
+          await settingsJson(`/api/email-templates/${encodeURIComponent(template.id)}`, { method: "DELETE" });
+          if (activeTemplateId === template.id) activeTemplateId = "";
+          await loadTemplates();
+        });
+        row.append(button, remove);
+        templateList.append(row);
+      });
+      if (!data.templates?.length) templateList.textContent = "No templates yet";
+    };
+    templateButton?.addEventListener("click", () => {
+      templatePopover.hidden = !templatePopover.hidden;
+      if (!templatePopover.hidden) loadTemplates();
+    });
+    document.getElementById("template-save")?.addEventListener("click", async () => {
+      const name = document.getElementById("template-name").value.trim();
+      if (!name) return;
+      await settingsJson(activeTemplateId ? `/api/email-templates/${encodeURIComponent(activeTemplateId)}` : "/api/email-templates", {
+        method: activeTemplateId ? "PUT" : "POST",
+        body: JSON.stringify({
+          name,
+          subject: document.getElementById("subject").value,
+          body_html: cleanHtml(editor.innerHTML),
+          body_text: editor.innerText,
+        }),
+      });
+      activeTemplateId = "";
+      document.getElementById("template-name").value = "";
+      await loadTemplates();
+    });
+    const laterPopover = document.getElementById("send-later-popover");
+    document.getElementById("compose-send-later")?.addEventListener("click", () => {
+      laterPopover.hidden = !laterPopover.hidden;
+    });
+    const setScheduledTime = (timestamp) => {
+      sendAt.value = String(timestamp);
+      document.getElementById("compose-send").querySelector("span").textContent = "Schedule";
+      laterPopover.hidden = true;
+    };
+    document.querySelectorAll("[data-send-delay]").forEach((button) => {
+      button.addEventListener("click", () => {
+        if (button.dataset.sendDelay === "tomorrow") {
+          const morning = new Date();
+          morning.setDate(morning.getDate() + 1);
+          morning.setHours(9, 0, 0, 0);
+          setScheduledTime(Math.floor(morning.getTime() / 1000));
+        } else {
+          setScheduledTime(Math.floor(Date.now() / 1000) + Number(button.dataset.sendDelay));
+        }
+      });
+    });
+    document.getElementById("send-later-confirm")?.addEventListener("click", () => {
+      const value = document.getElementById("send-later-custom").value;
+      const timestamp = Math.floor(new Date(value).getTime() / 1000);
+      if (Number.isFinite(timestamp) && timestamp > Math.floor(Date.now() / 1000)) setScheduledTime(timestamp);
+    });
+    document.querySelectorAll("[data-popover-close]").forEach((button) => {
+      button.addEventListener("click", () => {
+        document.getElementById(button.dataset.popoverClose).hidden = true;
+      });
+    });
+    const draftPayload = () => ({
+      mailbox_id: mailbox.value.startsWith("alias:") ? document.querySelector(`#mailbox_id option[value="${CSS.escape(mailbox.value)}"]`)?.dataset.mailboxId : mailbox.value,
+      to: recipients,
+      cc: document.getElementById("cc").value.split(",").map((item) => item.trim()).filter(Boolean),
+      bcc: document.getElementById("bcc").value.split(",").map((item) => item.trim()).filter(Boolean),
+      subject: document.getElementById("subject").value,
+      body_text: editor.innerText,
+      body_html: cleanHtml(editor.innerHTML),
+    });
+    const saveDraft = async () => {
+      if (!mailbox?.value || (!editor.innerText.trim() && !document.getElementById("subject").value && !recipients.length)) return;
+      const payload = draftPayload();
+      const response = await settingsJson(autosaveId ? `/api/drafts/${encodeURIComponent(autosaveId)}` : "/api/drafts", {
+        method: autosaveId ? "PUT" : "POST",
+        body: JSON.stringify(payload),
+      }).catch(() => null);
+      if (response?.id) {
+        autosaveId = response.id;
+        if (draftId) draftId.value = autosaveId;
+        status.textContent = "Draft saved";
+      }
+    };
+    window.mailGolComposerAutosave = window.setInterval(saveDraft, 3000);
+    form.addEventListener("input", () => {
+      window.clearTimeout(window.mailGolComposerSaveTimeout);
+      window.mailGolComposerSaveTimeout = window.setTimeout(saveDraft, 3000);
+    });
+    const encodeFile = async (file, contentId = null) => {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      let binary = "";
+      for (let offset = 0; offset < bytes.length; offset += 0x8000) {
+        binary += String.fromCharCode(...bytes.subarray(offset, offset + 0x8000));
+      }
+      return {
+        filename: file.name,
+        content_type: file.type || "application/octet-stream",
+        content_id: contentId,
+        data_base64: btoa(binary),
+      };
+    };
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const aliasOption = mailbox.selectedOptions[0];
+      const payload = {
+        ...draftPayload(),
+        mailbox_id: aliasOption.value,
+        draft_id: autosaveId || null,
+        body_html: cleanHtml(editor.innerHTML),
+        send_at: sendAt.value ? Number(sendAt.value) : null,
+        attachments: await Promise.all([
+          ...Array.from(attachmentInput?.files || []).map((file) => encodeFile(file)),
+          ...inlineFiles.map((entry) => encodeFile(entry.file, entry.cid)),
+        ]),
+      };
+      status.textContent = "Sending…";
+      try {
+        const result = await settingsJson("/api/messages/send", { method: "POST", body: JSON.stringify(payload) });
+        if (window.mailGolComposerAutosave) window.clearInterval(window.mailGolComposerAutosave);
+        if (window.mailGolComposerSaveTimeout) window.clearTimeout(window.mailGolComposerSaveTimeout);
+        if (result.undo_until) {
+          const undo = document.createElement("button");
+          undo.type = "button";
+          undo.className = "pill-btn";
+          undo.textContent = "↶ Undo";
+          undo.addEventListener("click", async () => {
+            await settingsJson(`/api/outbound/${encodeURIComponent(result.id)}/undo`, { method: "POST", body: "{}" });
+            status.classList.remove("is-undo-toast");
+            status.textContent = "Send cancelled · saved to Drafts";
+            undo.remove();
+          });
+          status.textContent = "Message queued";
+          status.classList.add("is-undo-toast");
+          status.append(" ", undo);
+        } else {
+          status.textContent = result.scheduled ? "Scheduled for later" : "Message sent";
+          window.setTimeout(() => { window.location.href = result.scheduled ? "/scheduled" : "/inbox?folder=sent"; }, 1200);
+        }
+      } catch (error) {
+        status.textContent = error.message || "Could not send message";
+      }
+    });
+    form.addEventListener("keydown", (event) => {
+      if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
+        event.preventDefault();
+        form.requestSubmit();
+      }
+    });
   }
 
   const decodeWebAuthn = (value) => {

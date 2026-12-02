@@ -873,6 +873,7 @@ async fn send_auto_reply(
         },
         body_text: config.text("body_text")?,
         body_html: None,
+        attachments: Vec::new(),
         in_reply_to: None,
         references: None,
         draft_id: None,

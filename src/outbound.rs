@@ -1,5 +1,7 @@
 //! Outbound drafts, `mail-builder` MIME assembly, send permissions, and persistence.
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use gol::auth::password::generate_opaque_token;
 use gol::db::{Database, SqlValue};
@@ -66,6 +68,9 @@ pub struct SendInput {
     /// Optional HTML body.
     #[serde(default)]
     pub body_html: Option<String>,
+    /// User-selected binary attachments, including inline CID images.
+    #[serde(default)]
+    pub attachments: Vec<SendAttachment>,
     /// Optional `In-Reply-To` Message-ID for threading replies.
     #[serde(default)]
     pub in_reply_to: Option<String>,
@@ -75,6 +80,20 @@ pub struct SendInput {
     /// Optional existing draft ID to remove once sent.
     #[serde(default)]
     pub draft_id: Option<String>,
+}
+
+/// Binary attachment included in a composed message.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SendAttachment {
+    /// Display filename.
+    pub filename: String,
+    /// MIME content type.
+    pub content_type: String,
+    /// Optional content ID for inline MIME parts.
+    #[serde(default)]
+    pub content_id: Option<String>,
+    /// Standard-base64 encoded attachment bytes.
+    pub data_base64: String,
 }
 
 impl Validate for SendInput {
@@ -103,6 +122,45 @@ impl Validate for SendInput {
         }
         if self.subject.trim().is_empty() {
             errors.add("subject", "subject is required");
+        }
+        if self.attachments.len() > 20 {
+            errors.add("attachments", "no more than 20 attachments are allowed");
+        }
+        let mut total_attachment_bytes = 0_usize;
+        for attachment in &self.attachments {
+            if attachment.filename.trim().is_empty()
+                || attachment.filename.contains(['\r', '\n'])
+                || !attachment
+                    .content_type
+                    .split_once('/')
+                    .is_some_and(|(kind, subtype)| {
+                        !kind.is_empty()
+                            && !subtype.is_empty()
+                            && kind.chars().chain(subtype.chars()).all(|character| {
+                                character.is_ascii_alphanumeric() || ".+-".contains(character)
+                            })
+                    })
+            {
+                errors.add("attachments", "invalid attachment metadata");
+            }
+            if attachment.content_id.as_deref().is_some_and(|content_id| {
+                content_id.is_empty()
+                    || content_id.contains(['\r', '\n', '<', '>'])
+                    || !content_id.chars().all(|character| {
+                        character.is_ascii_alphanumeric() || ".@_-".contains(character)
+                    })
+            }) {
+                errors.add("attachments", "invalid inline content ID");
+            }
+            match STANDARD.decode(&attachment.data_base64) {
+                Ok(bytes) => {
+                    total_attachment_bytes = total_attachment_bytes.saturating_add(bytes.len())
+                }
+                Err(_) => errors.add("attachments", "attachment data must be valid base64"),
+            }
+        }
+        if total_attachment_bytes > 20 * 1024 * 1024 {
+            errors.add("attachments", "attachments exceed the 20 MiB limit");
         }
         finish_validation(errors)
     }
@@ -221,6 +279,20 @@ pub fn build_outbound_mime(
         && !html.trim().is_empty()
     {
         builder = builder.html_body(html.clone());
+    }
+    for attachment in &input.attachments {
+        let data = STANDARD
+            .decode(&attachment.data_base64)
+            .map_err(|_| GolError::BadRequest("invalid attachment data".to_owned()))?;
+        builder = if let Some(content_id) = attachment.content_id.as_deref() {
+            builder.inline(attachment.content_type.as_str(), content_id, data)
+        } else {
+            builder.attachment(
+                attachment.content_type.as_str(),
+                attachment.filename.as_str(),
+                data,
+            )
+        };
     }
 
     if let Some(ref irt) = input.in_reply_to
@@ -555,6 +627,36 @@ async fn send_message_inner(
         ],
     )
     .await?;
+    for attachment in &input.attachments {
+        let bytes = STANDARD
+            .decode(&attachment.data_base64)
+            .map_err(|_| GolError::BadRequest("invalid attachment data".to_owned()))?;
+        let attachment_id = generate_opaque_token("att")?;
+        let storage_key = format!("attachments/{}/{msg_id}/{attachment_id}", input.mailbox_id);
+        store
+            .put(
+                &storage_key,
+                Bytes::from(bytes.clone()),
+                Some(attachment.content_type.as_str()),
+            )
+            .await?;
+        db.execute(
+            "INSERT INTO attachments
+             (id, message_id, mailbox_id, filename, content_type, size_bytes, storage_key, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            &[
+                SqlValue::from(attachment_id.as_str()),
+                SqlValue::from(msg_id.as_str()),
+                SqlValue::from(input.mailbox_id.as_str()),
+                SqlValue::from(attachment.filename.as_str()),
+                SqlValue::from(attachment.content_type.as_str()),
+                SqlValue::from(i64::try_from(bytes.len()).unwrap_or(i64::MAX)),
+                SqlValue::from(storage_key.as_str()),
+                SqlValue::from(now_unix),
+            ],
+        )
+        .await?;
+    }
     db.execute(
         "INSERT INTO outbound_jobs
             (message_id, provider, status, attempts, last_error, provider_message_id,
@@ -681,6 +783,19 @@ pub async fn process_outbound_job(
                     SqlValue::from(now_unix),
                     SqlValue::from(message_id),
                 ],
+            )
+            .await?;
+            db.execute(
+                "UPDATE messages
+                 SET folder_id = (
+                     SELECT sent.id FROM folders sent
+                     WHERE sent.mailbox_id = messages.mailbox_id AND sent.slug = 'sent'
+                 )
+                 WHERE id = ? AND folder_id IN (
+                     SELECT scheduled.id FROM folders scheduled
+                     WHERE scheduled.mailbox_id = messages.mailbox_id AND scheduled.slug = 'scheduled'
+                 )",
+                &[SqlValue::from(message_id)],
             )
             .await?;
             Ok("sent".to_owned())

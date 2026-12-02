@@ -276,6 +276,19 @@ pub async fn run_scheduled_backup(
 
 const ADDITIONAL_BACKUP_TABLES: &[(&str, &[&str])] = &[
     (
+        "email_templates",
+        &[
+            "id",
+            "user_id",
+            "name",
+            "subject",
+            "body_html",
+            "body_text",
+            "created_at",
+            "updated_at",
+        ],
+    ),
+    (
         "invites",
         &[
             "id",

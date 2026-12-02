@@ -69,11 +69,15 @@ async fn login(app: &TestApp, email: &str) -> String {
 }
 
 #[test]
+#[expect(
+    clippy::expect_used,
+    reason = "migration definitions are required for schema assertions"
+)]
 fn all_migrations_ship_sqlite_postgres_and_mysql_dialects() {
-    assert_eq!(MIGRATIONS.len(), 23);
+    assert_eq!(MIGRATIONS.len(), 24);
     assert_eq!(
         MIGRATIONS.last().map(|migration| migration.version),
-        Some("0023")
+        Some("0024")
     );
     for m in MIGRATIONS {
         assert!(
@@ -114,6 +118,19 @@ fn all_migrations_ship_sqlite_postgres_and_mysql_dialects() {
                     .is_some_and(|sql| sql.contains(table))
             );
         }
+    }
+    let templates_migration = MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == "0024")
+        .expect("email templates migration");
+    for sql in [
+        templates_migration.sqlite_sql,
+        templates_migration.postgres_sql.expect("postgres"),
+        templates_migration.mysql_sql.expect("mysql"),
+    ] {
+        assert!(sql.contains("email_templates"));
+        assert!(sql.contains("body_html"));
+        assert!(sql.contains("body_text"));
     }
 }
 

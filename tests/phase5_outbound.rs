@@ -66,7 +66,10 @@ async fn send_queues_jobs_and_successful_worker_updates_sent_chips() {
     assert_eq!(job.text("status").expect("status"), "queued");
     assert_eq!(job.i64("attempts").expect("attempts"), 0);
 
-    let now = 1_764_690_000;
+    let now = sent["undo_until"]
+        .as_i64()
+        .unwrap_or(1_764_690_000)
+        .saturating_add(1);
     assert_eq!(
         process_outbound_job(
             harness.db.as_ref(),
@@ -137,8 +140,12 @@ async fn retry_backoff_dead_letters_then_retry_endpoint_requeues_scoped_message(
     let sent: serde_json::Value = serde_json::from_slice(accepted.body()).unwrap_or_default();
     let id = sent["id"].as_str().unwrap_or_default();
     let base = 1_764_690_000_i64;
+    let dispatch_at = sent["undo_until"]
+        .as_i64()
+        .unwrap_or(base)
+        .saturating_add(1);
     let backoff = [60_i64, 300, 1_800, 7_200, 21_600];
-    let mut due = base;
+    let mut due = dispatch_at;
     for attempt in 1_u32..=6 {
         assert_eq!(
             process_outbound_job(

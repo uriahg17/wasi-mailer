@@ -153,6 +153,24 @@ pub struct AppState {
 }
 
 #[derive(Debug, Deserialize)]
+struct EmailTemplateInput {
+    name: String,
+    #[serde(default)]
+    subject: String,
+    #[serde(default)]
+    body_html: String,
+    #[serde(default)]
+    body_text: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ComposeSendRequest {
+    #[serde(flatten)]
+    input: SendInput,
+    send_at: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
 struct LoginPayload {
     email: String,
     password: String,
@@ -7201,6 +7219,180 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
+    // Email templates are scoped to the signed-in user.
+    let s = Arc::clone(&state);
+    let router = router.get("/api/email-templates", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            match s
+                .db
+                .query(
+                    "SELECT id, name, subject, body_html, body_text, created_at, updated_at
+                     FROM email_templates WHERE user_id = ? ORDER BY name",
+                    &[gol::db::SqlValue::from(user.id.as_str())],
+                )
+                .await
+            {
+                Ok(rows) => {
+                    let mut templates = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        let template: Result<serde_json::Value> = (|| {
+                            Ok(serde_json::json!({
+                                "id": row.text("id")?,
+                                "name": row.text("name")?,
+                                "subject": row.text("subject")?,
+                                "body_html": row.text("body_html")?,
+                                "body_text": row.text("body_text")?,
+                                "created_at": row.i64("created_at")?,
+                                "updated_at": row.i64("updated_at")?,
+                            }))
+                        })();
+                        let template = match template {
+                            Ok(template) => template,
+                            Err(error) => return error.into_response(),
+                        };
+                        templates.push(template);
+                    }
+                    Json(serde_json::json!({ "templates": templates })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/email-templates", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let input: EmailTemplateInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            let name = input.name.trim();
+            if name.is_empty() {
+                return GolError::BadRequest("template name is required".to_owned())
+                    .into_response();
+            }
+            let id = match password::generate_opaque_token("tmpl") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            let now = s.clock.now_unix();
+            let body_html = sanitize_email_html(&input.body_html, false);
+            match s
+                .db
+                .execute(
+                    "INSERT INTO email_templates
+                     (id, user_id, name, subject, body_html, body_text, created_at, updated_at)
+                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    &[
+                        gol::db::SqlValue::from(id.as_str()),
+                        gol::db::SqlValue::from(user.id.as_str()),
+                        gol::db::SqlValue::from(name),
+                        gol::db::SqlValue::from(input.subject.as_str()),
+                        gol::db::SqlValue::from(body_html.as_str()),
+                        gol::db::SqlValue::from(input.body_text.as_str()),
+                        gol::db::SqlValue::from(now),
+                        gol::db::SqlValue::from(now),
+                    ],
+                )
+                .await
+            {
+                Ok(_) => {
+                    let mut response =
+                        Json(serde_json::json!({"id":id,"name":name})).into_response();
+                    *response.status_mut() = StatusCode::CREATED;
+                    response
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.put("/api/email-templates/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: EmailTemplateInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            let name = input.name.trim();
+            if name.is_empty() {
+                return GolError::BadRequest("template name is required".to_owned())
+                    .into_response();
+            }
+            let body_html = sanitize_email_html(&input.body_html, false);
+            match s
+                .db
+                .execute(
+                    "UPDATE email_templates SET name = ?, subject = ?, body_html = ?,
+                     body_text = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                    &[
+                        gol::db::SqlValue::from(name),
+                        gol::db::SqlValue::from(input.subject.as_str()),
+                        gol::db::SqlValue::from(body_html.as_str()),
+                        gol::db::SqlValue::from(input.body_text.as_str()),
+                        gol::db::SqlValue::from(s.clock.now_unix()),
+                        gol::db::SqlValue::from(id.as_str()),
+                        gol::db::SqlValue::from(user.id.as_str()),
+                    ],
+                )
+                .await
+            {
+                Ok(1) => Json(serde_json::json!({"updated":true})).into_response(),
+                Ok(_) => GolError::NotFound("template not found".to_owned()).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/email-templates/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match s
+                .db
+                .execute(
+                    "DELETE FROM email_templates WHERE id = ? AND user_id = ?",
+                    &[
+                        gol::db::SqlValue::from(id.as_str()),
+                        gol::db::SqlValue::from(user.id.as_str()),
+                    ],
+                )
+                .await
+            {
+                Ok(1) => Json(serde_json::json!({"deleted":true})).into_response(),
+                Ok(_) => GolError::NotFound("template not found".to_owned()).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
     // POST /api/drafts
     let s = Arc::clone(&state);
     let router = router.post("/api/drafts", move |req| {
@@ -7210,10 +7402,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(u) => u,
                 Err(e) => return e.into_response(),
             };
-            let input: DraftInput = match req.json() {
+            let mut input: DraftInput = match req.json() {
                 Ok(p) => p,
                 Err(e) => return e.into_response(),
             };
+            input.body_html = input
+                .body_html
+                .map(|html| sanitize_email_html(&html, false));
             let send_scope = match resolve_mailbox_scope(
                 s.db.as_ref(),
                 &user.id,
@@ -7248,10 +7443,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(id) => id.to_owned(),
                 Err(e) => return e.into_response(),
             };
-            let input: DraftInput = match req.json() {
+            let mut input: DraftInput = match req.json() {
                 Ok(p) => p,
                 Err(e) => return e.into_response(),
             };
+            input.body_html = input
+                .body_html
+                .map(|html| sanitize_email_html(&html, false));
             let send_scope = match resolve_mailbox_scope(
                 s.db.as_ref(),
                 &user.id,
@@ -7324,10 +7522,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             {
                 return e.into_response();
             }
-            let input: SendInput = match req.json() {
+            let request: ComposeSendRequest = match req.json() {
                 Ok(p) => p,
                 Err(e) => return e.into_response(),
             };
+            let mut input = request.input;
+            input.body_html = input
+                .body_html
+                .map(|html| sanitize_email_html(&html, false));
             let send_scope = match resolve_mailbox_scope(
                 s.db.as_ref(),
                 &user.id,
@@ -7339,18 +7541,82 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(e) => return e.into_response(),
             };
             let now = s.clock.now_unix();
-            match send_message(
-                s.db.as_ref(),
-                s.store.as_ref(),
-                s.transport_resolver.as_ref(),
-                &send_scope,
-                &input,
-                now,
-            )
-            .await
-            {
+            let alias_id = input
+                .mailbox_id
+                .strip_prefix("alias:")
+                .map(ToOwned::to_owned);
+            if let Some(alias_id) = alias_id.as_deref() {
+                let alias_mailbox = match s.db.query_one(
+                    "SELECT mailbox_id FROM mailbox_aliases WHERE id = ?",
+                    &[gol::db::SqlValue::from(alias_id)],
+                ).await {
+                    Ok(Some(row)) => match row.text("mailbox_id") {
+                        Ok(mailbox_id) if send_scope.contains(&mailbox_id) => mailbox_id,
+                        _ => return GolError::NotFound("mailbox alias not found".to_owned()).into_response(),
+                    },
+                    Ok(None) => return GolError::NotFound("mailbox alias not found".to_owned()).into_response(),
+                    Err(error) => return error.into_response(),
+                };
+                input.mailbox_id = alias_mailbox;
+            }
+            let send_result = if let Some(alias_id) = alias_id.as_deref() {
+                send_message_from_alias(
+                    s.db.as_ref(),
+                    s.store.as_ref(),
+                    s.transport_resolver.as_ref(),
+                    &send_scope,
+                    &input,
+                    alias_id,
+                    now,
+                )
+                .await
+            } else {
+                send_message(
+                    s.db.as_ref(),
+                    s.store.as_ref(),
+                    s.transport_resolver.as_ref(),
+                    &send_scope,
+                    &input,
+                    now,
+                )
+                .await
+            };
+            match send_result {
                 Ok(res) => {
-                    if let Err(error) = enqueue_outbound_message(&s, &res.id).await {
+                    let scheduled_at = request.send_at.filter(|at| *at > now);
+                    let undo_until = if scheduled_at.is_none() {
+                        let undo_seconds = get_prefs(s.db.as_ref(), &user.id)
+                            .await
+                            .map(|prefs| prefs.undo_send_seconds)
+                            .unwrap_or_default();
+                        (undo_seconds > 0)
+                            .then(|| now.saturating_add(i64::from(undo_seconds)))
+                    } else {
+                        None
+                    };
+                    if let Some(dispatch_at) = scheduled_at.or(undo_until) {
+                        if let Err(error) = s.db.execute(
+                            "UPDATE outbound_jobs SET next_attempt_at = ?, updated_at = ? WHERE message_id = ? AND status = 'queued'",
+                            &[
+                                gol::db::SqlValue::from(dispatch_at),
+                                gol::db::SqlValue::from(now),
+                                gol::db::SqlValue::from(res.id.as_str()),
+                            ],
+                        ).await {
+                            return error.into_response();
+                        }
+                        if scheduled_at.is_some()
+                            && let Err(error) = s.db.execute(
+                                "UPDATE messages SET folder_id = (
+                                     SELECT scheduled.id FROM folders scheduled
+                                     WHERE scheduled.mailbox_id = messages.mailbox_id AND scheduled.slug = 'scheduled'
+                                 ) WHERE id = ?",
+                                &[gol::db::SqlValue::from(res.id.as_str())],
+                            ).await
+                        {
+                            return error.into_response();
+                        }
+                    } else if let Err(error) = enqueue_outbound_message(&s, &res.id).await {
                         return error.into_response();
                     }
                     let _ = s
@@ -7366,11 +7632,97 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                             timestamp: now,
                         })
                         .await;
-                    let mut resp = Json(res).into_response();
+                    let mut resp = Json(serde_json::json!({
+                        "id": res.id,
+                        "thread_id": res.thread_id,
+                        "raw_storage_key": res.raw_storage_key,
+                        "status": res.status,
+                        "scheduled": scheduled_at.is_some(),
+                        "undo_until": undo_until,
+                    })).into_response();
                     *resp.status_mut() = StatusCode::ACCEPTED;
                     resp
                 }
                 Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // POST /api/outbound/:id/undo cancels only jobs still in their undo window.
+    let s = Arc::clone(&state);
+    let router = router.post("/api/outbound/:id/undo", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let scope = match resolve_mailbox_scope(
+                s.db.as_ref(),
+                &user.id,
+                MailboxPermission::SendOnBehalf,
+            )
+            .await
+            {
+                Ok(scope) => scope,
+                Err(error) => return error.into_response(),
+            };
+            let row = match s.db.query_one(
+                "SELECT m.mailbox_id, j.status, j.next_attempt_at
+                 FROM messages m JOIN outbound_jobs j ON j.message_id = m.id WHERE m.id = ?",
+                &[gol::db::SqlValue::from(id.as_str())],
+            ).await {
+                Ok(Some(row)) => row,
+                Ok(None) => return GolError::NotFound("outbound job not found".to_owned()).into_response(),
+                Err(error) => return error.into_response(),
+            };
+            let mailbox_id = match row.text("mailbox_id") {
+                Ok(mailbox_id) => mailbox_id,
+                Err(error) => return error.into_response(),
+            };
+            let status = match row.text("status") {
+                Ok(status) => status,
+                Err(error) => return error.into_response(),
+            };
+            let undo_until = match row.opt_i64("next_attempt_at") {
+                Ok(Some(until)) => until,
+                Ok(None) => return GolError::BadRequest("message is no longer undoable".to_owned()).into_response(),
+                Err(error) => return error.into_response(),
+            };
+            let now = s.clock.now_unix();
+            if !scope.contains(&mailbox_id) {
+                return GolError::NotFound("outbound job not found".to_owned()).into_response();
+            }
+            if status != "queued" || undo_until <= now {
+                return GolError::BadRequest("message is no longer undoable".to_owned()).into_response();
+            }
+            match s.db.execute(
+                "UPDATE outbound_jobs SET status = 'cancelled', next_attempt_at = NULL, updated_at = ?
+                 WHERE message_id = ? AND status = 'queued' AND next_attempt_at > ?",
+                &[
+                    gol::db::SqlValue::from(now),
+                    gol::db::SqlValue::from(id.as_str()),
+                    gol::db::SqlValue::from(now),
+                ],
+            ).await {
+                Ok(1) => {
+                    if let Err(error) = s.db.execute(
+                        "UPDATE messages SET folder_id = (
+                             SELECT drafts.id FROM folders drafts
+                             WHERE drafts.mailbox_id = messages.mailbox_id AND drafts.slug = 'drafts'
+                         ) WHERE id = ?",
+                        &[gol::db::SqlValue::from(id.as_str())],
+                    ).await {
+                        return error.into_response();
+                    }
+                    Json(serde_json::json!({"cancelled":true,"id":id})).into_response()
+                }
+                Ok(_) => GolError::BadRequest("message is no longer undoable".to_owned()).into_response(),
+                Err(error) => error.into_response(),
             }
         }
     })?;
@@ -7679,6 +8031,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 subject: String,
                 body_text: String,
                 #[serde(default)]
+                body_html: Option<String>,
+                #[serde(default)]
+                draft_id: Option<String>,
+                #[serde(default)]
                 in_reply_to: Option<String>,
             }
             let Ok(user) = authenticate(&s, &req).await else {
@@ -7743,10 +8099,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 bcc: split_csv(&form.bcc),
                 subject: form.subject.clone(),
                 body_text: form.body_text.clone(),
-                body_html: None,
+                body_html: form
+                    .body_html
+                    .clone()
+                    .map(|html| sanitize_email_html(&html, false)),
+                attachments: Vec::new(),
                 in_reply_to: form.in_reply_to.clone().filter(|s| !s.trim().is_empty()),
                 references: None,
-                draft_id: None,
+                draft_id: form.draft_id.clone(),
             };
             let send_result = if let Some(alias_id) = alias_id.as_deref() {
                 send_message_from_alias(
@@ -7802,6 +8162,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         bcc: form.bcc,
                         subject: form.subject,
                         body_text: form.body_text,
+                        body_html: form.body_html.unwrap_or_default(),
+                        draft_id: form.draft_id,
                         in_reply_to: form.in_reply_to,
                     };
                     let ctx = ShellContext {

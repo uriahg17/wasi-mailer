@@ -137,13 +137,15 @@ async fn draft_crud_and_send_with_threading_mime_and_bcc_privacy() {
     assert_eq!(sent_json["thread_id"], "thr_1");
     let raw_key = sent_json["raw_storage_key"].as_str().unwrap_or("");
     assert!(raw_key.starts_with("outbound/mb_alice/"));
+    let now = 1_764_672_000;
+    let dispatch_at = sent_json["undo_until"].as_i64().unwrap_or(now) + 1;
     assert_eq!(
         process_outbound_job(
             state.db.as_ref(),
             state.store.as_ref(),
             state.transport_resolver.as_ref(),
             sent_json["id"].as_str().unwrap_or_default(),
-            1_764_672_000,
+            dispatch_at,
         )
         .await
         .unwrap_or_default(),

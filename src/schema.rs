@@ -1838,4 +1838,55 @@ CREATE TABLE auth_step_ups (id VARCHAR(64) PRIMARY KEY NOT NULL, user_id VARCHAR
 ",
         ),
     },
+    Migration {
+        version: "0024",
+        name: "email_templates",
+        sqlite_sql: r"
+CREATE TABLE email_templates (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body_html TEXT NOT NULL DEFAULT '',
+    body_text TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE(user_id, name)
+);
+CREATE INDEX idx_email_templates_user ON email_templates(user_id, updated_at DESC);
+",
+        postgres_sql: Some(
+            r"
+CREATE TABLE IF NOT EXISTS email_templates (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name TEXT NOT NULL,
+    subject TEXT NOT NULL,
+    body_html TEXT NOT NULL DEFAULT '',
+    body_text TEXT NOT NULL DEFAULT '',
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    UNIQUE(user_id, name)
+);
+CREATE INDEX IF NOT EXISTS idx_email_templates_user ON email_templates(user_id, updated_at DESC);
+",
+        ),
+        mysql_sql: Some(
+            r"
+CREATE TABLE email_templates (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    user_id VARCHAR(64) NOT NULL,
+    name VARCHAR(255) NOT NULL,
+    subject TEXT NOT NULL,
+    body_html LONGTEXT NOT NULL,
+    body_text LONGTEXT NOT NULL,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    UNIQUE KEY uq_email_template_name (user_id, name),
+    INDEX idx_email_templates_user (user_id, updated_at),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+",
+        ),
+    },
 ];
