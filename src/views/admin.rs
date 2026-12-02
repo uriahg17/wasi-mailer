@@ -212,15 +212,17 @@ pub fn render_admin_section_page(
         ),
         "backups" => (
             "Backups",
-            r#"<div class="card">
-  <h2>Database Backup Export</h2>
-  <p style="margin:0 0 12px;color:var(--muted)">Export a complete JSON snapshot of users, mailboxes, messages, contacts, calendar events, and drive metadata.</p>
-  <a class="pill-btn primary" href="/api/admin/backup/export" download>Download JSON Backup</a>
-</div>
-<div class="card">
-  <h2>Restore &amp; MBOX Import</h2>
-  <p style="margin:0;color:var(--muted)">Restore backups via <code>POST /api/admin/backup/restore</code> or import MBOX archives via <code>POST /api/mailboxes/:id/import/mbox</code>.</p>
-</div>"#
+            r#"<section class="card settings-section"><header><h2>Scheduled backups</h2><p>Daily backups are stored as <code>backups/&lt;id&gt;.json</code> in the configured object store.</p></header>
+  <form id="admin-backup-settings-form" class="settings-stack">
+    <label><input type="checkbox" name="enabled"> Enable daily backups</label>
+    <div class="settings-form-row"><label for="backup-retention-days">Retention in days</label><input class="input" id="backup-retention-days" name="retention_days" type="number" min="1" max="3650" value="30"></div>
+    <div class="settings-actions"><span id="admin-backup-settings-status" role="status"></span><button class="pill-btn primary" type="submit">Save settings</button><button class="pill-btn" id="admin-backup-create" type="button">Create now</button></div>
+  </form>
+</section>
+<section class="card settings-section"><header><h2>Backup history</h2><p>Download or remove stored snapshots.</p></header><div id="admin-backup-list" class="settings-list"><p class="settings-empty">Loading backups…</p></div></section>
+<section class="card settings-section"><header><h2>Restore a backup</h2><p>Upload a JSON backup, review the per-table dry-run preview, then explicitly confirm restore.</p></header>
+  <div class="settings-stack"><input id="admin-backup-file" type="file" accept="application/json,.json"><button class="pill-btn" id="admin-backup-preview" type="button">Preview restore</button><div id="admin-backup-preview-result" class="settings-list" aria-live="polite">Choose a backup file to preview.</div><button class="pill-btn primary" id="admin-backup-confirm" type="button" disabled>Confirm restore</button></div>
+</section>"#
                 .to_owned(),
         ),
         "branding" => (
@@ -291,16 +293,24 @@ pub fn render_admin_section_page(
         ),
         "api-keys" => (
             "API Keys",
-            r#"<div class="card">
-  <h2>API Keys &amp; JMAP Access</h2>
-  <p style="margin:0 0 12px;color:var(--muted)">Authenticate external JMAP clients (<code>/.well-known/jmap</code>, <code>POST /api/jmap</code>) and automation scripts with scoped tokens.</p>
-  <div class="drive-list" style="display:flex">
-    <div class="drive-list-row" style="grid-template-columns:minmax(0,1fr) 120px">
-      <div><div class="crm-row-name">Local Development Session Token</div><div class="crm-row-sub">Scope: mailbox:read, mailbox:send, jmap:core</div></div>
-      <span class="status-pill ok" style="justify-self:end">Active</span>
-    </div>
-  </div>
-</div>"#
+            r#"<section class="card settings-section"><header><h2>Create admin API key</h2><p>Keys use Bearer authentication and are restricted to the scopes selected below. The token is shown once.</p></header>
+  <form id="admin-api-key-form" class="settings-stack">
+    <div class="settings-form-row"><label for="admin-key-name">Name</label><input class="input" id="admin-key-name" name="name" required maxlength="120" placeholder="Deployment automation"></div>
+    <fieldset class="settings-stack"><legend>Scopes</legend>
+      <label><input type="checkbox" name="scope" value="accounts"> Accounts</label>
+      <label><input type="checkbox" name="scope" value="domains"> Domains</label>
+      <label><input type="checkbox" name="scope" value="mailboxes"> Mailboxes</label>
+      <label><input type="checkbox" name="scope" value="messages"> Messages</label>
+      <label><input type="checkbox" name="scope" value="send"> Send</label>
+      <label><input type="checkbox" name="scope" value="storage"> Storage / backups</label>
+      <label><input type="checkbox" name="scope" value="jmap"> JMAP</label>
+    </fieldset>
+    <div class="settings-form-row"><label for="admin-key-expiry">Expires in days (optional)</label><input class="input" id="admin-key-expiry" name="expires_in_days" type="number" min="1" max="3650" placeholder="Never"></div>
+    <button class="pill-btn primary" type="submit">Create API key</button>
+  </form>
+</section>
+<section class="card settings-section"><header><h2>Admin keys</h2><p>Last-used timestamps update at most once per minute.</p></header><div id="admin-api-key-list" class="settings-list"><p class="settings-empty">Loading API keys…</p></div></section>
+<dialog id="admin-api-key-dialog" class="card" style="width:min(520px,calc(100vw - 32px));border:1px solid var(--border);border-radius:16px;background:var(--panel);color:var(--text)"><form method="dialog"><h2>API key created</h2><p>Copy this token now. It cannot be displayed again.</p><code id="admin-api-key-token"></code><div class="settings-actions"><button class="pill-btn" id="admin-api-key-copy" type="button">Copy token</button><button class="pill-btn primary" type="submit">Done</button></div></form></dialog>"#
                 .to_owned(),
         ),
         "agent" => (

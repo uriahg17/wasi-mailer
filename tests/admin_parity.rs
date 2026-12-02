@@ -372,6 +372,218 @@ async fn webhook_admin_crud_ping_retry_and_audit_are_admin_only() {
     clippy::expect_used,
     reason = "test fixture failures need contextual diagnostics"
 )]
+async fn admin_api_keys_enforce_scopes_update_last_used_and_revoke() {
+    let (app, db, _) = setup().await;
+    let admin = login(&app, DEMO_ALICE_EMAIL).await;
+    let member = login(&app, DEMO_BOB_EMAIL).await;
+    let origin = "http://localhost:8787";
+    let input = serde_json::json!({
+        "name":"Read accounts",
+        "scopes":["accounts"]
+    });
+    assert_eq!(
+        app.post_json(
+            "/api/admin/api-keys",
+            &input,
+            &[("cookie", &member), ("origin", origin)]
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let created = app
+        .post_json(
+            "/api/admin/api-keys",
+            &input,
+            &[("cookie", &admin), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: serde_json::Value =
+        serde_json::from_slice(created.body()).expect("admin API key response");
+    let id = created["id"].as_str().expect("admin key ID");
+    let token = created["token"]
+        .as_str()
+        .expect("admin key token")
+        .to_owned();
+    assert!(token.starts_with("ak_"));
+    let bearer = format!("Bearer {token}");
+    assert_eq!(
+        app.get("/api/admin/users", &[("authorization", &bearer)])
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.get("/api/admin/mailboxes", &[("authorization", &bearer)])
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let last_used = db
+        .query_one(
+            "SELECT last_used_at FROM admin_api_keys WHERE id = ?",
+            &[gol::db::SqlValue::from(id)],
+        )
+        .await
+        .expect("admin API key last-used query")
+        .expect("admin API key last-used row")
+        .opt_i64("last_used_at")
+        .expect("last-used timestamp");
+    assert_eq!(last_used, Some(1_764_700_000));
+    let listed = app.get("/api/admin/api-keys", &[("cookie", &admin)]).await;
+    let listed: serde_json::Value =
+        serde_json::from_slice(listed.body()).expect("admin API key list");
+    assert_eq!(listed["keys"][0]["id"], id);
+    assert!(listed["keys"][0].get("token").is_none());
+    let revoked = app
+        .delete(
+            &format!("/api/admin/api-keys/{id}"),
+            &[("cookie", &admin), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(revoked.status(), StatusCode::OK);
+    assert_eq!(
+        app.get("/api/admin/users", &[("authorization", &bearer)])
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let audit_count = db
+        .query_one(
+            "SELECT COUNT(*) AS count FROM audit_logs WHERE action IN ('admin.api_key.create', 'admin.api_key.revoke')",
+            &[],
+        )
+        .await
+        .expect("API key audit query")
+        .expect("API key audit row")
+        .i64("count")
+        .expect("API key audit count");
+    assert_eq!(audit_count, 2);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "test fixture failures need contextual diagnostics"
+)]
+async fn backup_settings_lifecycle_dry_run_restore_and_schedule() {
+    let (app, db, store) = setup().await;
+    let admin = login(&app, DEMO_ALICE_EMAIL).await;
+    let member = login(&app, DEMO_BOB_EMAIL).await;
+    let origin = "http://localhost:8787";
+    assert_eq!(
+        app.get("/api/admin/backups/settings", &[("cookie", &member)])
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let settings = app
+        .get("/api/admin/backups/settings", &[("cookie", &admin)])
+        .await;
+    let settings: serde_json::Value =
+        serde_json::from_slice(settings.body()).expect("default backup settings");
+    assert_eq!(settings["enabled"], false);
+    assert_eq!(settings["daily"], true);
+    let saved = app
+        .put_json(
+            "/api/admin/backups/settings",
+            &serde_json::json!({ "enabled":true, "daily":true, "retention_days":2 }),
+            &[("cookie", &admin), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let created = app
+        .request(
+            http::Method::POST,
+            "/api/admin/backups",
+            &[("cookie", &admin), ("origin", origin)],
+            Bytes::new(),
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: mail_gol::backup::BackupJob =
+        serde_json::from_slice(created.body()).expect("created backup job");
+    assert!(created.storage_key.starts_with("backups/"));
+    let object = store
+        .get(&created.storage_key)
+        .await
+        .expect("backup object lookup")
+        .expect("backup object");
+    let document: mail_gol::backup::BackupDocument =
+        serde_json::from_slice(&object.bytes).expect("backup document");
+    let preview = app
+        .post_json(
+            "/api/admin/backups/restore/dry-run",
+            &document,
+            &[("cookie", &admin), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(preview.status(), StatusCode::OK);
+    let preview: serde_json::Value =
+        serde_json::from_slice(preview.body()).expect("backup dry run");
+    assert!(preview["tables"]["users"].as_u64().unwrap_or(0) >= 2);
+    assert!(preview["total_rows"].as_u64().unwrap_or(0) > 0);
+    let rejected = app
+        .post_json(
+            "/api/admin/backups/restore",
+            &serde_json::json!({ "document":document, "confirm":false }),
+            &[("cookie", &admin), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let document: mail_gol::backup::BackupDocument =
+        serde_json::from_slice(&object.bytes).expect("backup document reload");
+    let restored = app
+        .post_json(
+            "/api/admin/backups/restore",
+            &serde_json::json!({ "document":document, "confirm":true }),
+            &[("cookie", &admin), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(restored.status(), StatusCode::OK);
+    let downloaded = app
+        .get(
+            &format!("/api/admin/backups/{}/download", created.id),
+            &[("cookie", &admin)],
+        )
+        .await;
+    assert_eq!(downloaded.status(), StatusCode::OK);
+    assert_eq!(downloaded.body(), object.bytes.as_ref());
+    let second =
+        mail_gol::backup::run_scheduled_backup(db.as_ref(), store.as_ref(), 1_764_700_000 + 86_400)
+            .await
+            .expect("scheduled backup result");
+    assert!(second.is_some());
+    let same_day =
+        mail_gol::backup::run_scheduled_backup(db.as_ref(), store.as_ref(), 1_764_700_000 + 86_401)
+            .await
+            .expect("duplicate scheduled run");
+    assert!(same_day.is_none());
+    let listed = app.get("/api/admin/backups", &[("cookie", &admin)]).await;
+    let listed: serde_json::Value = serde_json::from_slice(listed.body()).expect("backup list");
+    assert_eq!(listed["backups"].as_array().map(Vec::len), Some(2));
+    let deleted = app
+        .delete(
+            &format!("/api/admin/backups/{}", created.id),
+            &[("cookie", &admin), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(deleted.status(), StatusCode::OK);
+    assert!(
+        store
+            .get(&created.storage_key)
+            .await
+            .expect("backup deletion lookup")
+            .is_none()
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "test fixture failures need contextual diagnostics"
+)]
 async fn account_admin_lifecycle_is_scoped_audited_and_seeds_timezone() {
     let (app, db, _) = setup().await;
     let alice = login(&app, DEMO_ALICE_EMAIL).await;

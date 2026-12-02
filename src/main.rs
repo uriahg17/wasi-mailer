@@ -62,6 +62,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     });
+    let backup_state = Arc::clone(&state);
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(std::time::Duration::from_secs(86_400));
+        loop {
+            timer.tick().await;
+            let _ = mail_gol::backup::run_scheduled_backup(
+                backup_state.db.as_ref(),
+                backup_state.store.as_ref(),
+                backup_state.clock.now_unix(),
+            )
+            .await;
+        }
+    });
     let router = Arc::new(build_router(state)?);
     eprintln!(
         "mail-gol listening on http://{addr} (demo login: alice@example.test / demo-password-123)"

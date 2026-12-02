@@ -971,6 +971,161 @@
       };
       refreshWebhooks();
     }
+    const adminApiKeyForm = document.getElementById("admin-api-key-form");
+    const adminApiKeyList = document.getElementById("admin-api-key-list");
+    if (adminApiKeyList) {
+      const refreshAdminKeys = async () => {
+        const response = await fetch("/api/admin/api-keys");
+        if (!response.ok) {
+          adminApiKeyList.innerHTML = '<p class="settings-empty">Could not load API keys.</p>';
+          return;
+        }
+        const data = await response.json();
+        adminApiKeyList.innerHTML = (data.keys || []).map((key) =>
+          '<div class="settings-list-row"><span><strong>' + esc(key.name) + ' · <code>' + esc(key.key_prefix) +
+          '</code></strong><small>' + esc((key.scopes || []).join(", ")) + ' · Created ' +
+          esc(new Date(key.created_at * 1000).toLocaleString()) + ' · Last used ' +
+          (key.last_used_at ? esc(new Date(key.last_used_at * 1000).toLocaleString()) : "Never") +
+          (key.expires_at ? ' · Expires ' + esc(new Date(key.expires_at * 1000).toLocaleString()) : "") + '</small></span>' +
+          (key.revoked_at ? '<span class="status-pill">Revoked</span>' :
+          '<button class="pill-btn" type="button" data-admin-key-revoke="' + esc(key.id) + '">Revoke</button>') + '</div>'
+        ).join("") || '<p class="settings-empty">No admin API keys.</p>';
+        adminApiKeyList.querySelectorAll("[data-admin-key-revoke]").forEach((button) => {
+          button.onclick = async () => {
+            if (!confirm("Revoke this admin API key?")) return;
+            const result = await fetch("/api/admin/api-keys/" + encodeURIComponent(button.dataset.adminKeyRevoke), { method: "DELETE" });
+            if (result.ok) refreshAdminKeys();
+          };
+        });
+      };
+      if (adminApiKeyForm) adminApiKeyForm.onsubmit = async (event) => {
+        event.preventDefault();
+        const input = Object.fromEntries(new FormData(adminApiKeyForm));
+        input.scopes = Array.from(adminApiKeyForm.querySelectorAll('[name="scope"]:checked')).map((scope) => scope.value);
+        const days = Number(input.expires_in_days);
+        if (days > 0) input.expires_in_days = days;
+        else delete input.expires_in_days;
+        const response = await fetch("/api/admin/api-keys", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+        });
+        if (!response.ok) { toast("Could not create API key"); return; }
+        const created = await response.json();
+        document.getElementById("admin-api-key-token").textContent = created.token;
+        document.getElementById("admin-api-key-dialog").showModal();
+        adminApiKeyForm.reset();
+        refreshAdminKeys();
+      };
+      const copyToken = document.getElementById("admin-api-key-copy");
+      if (copyToken) copyToken.onclick = async () => {
+        await navigator.clipboard.writeText(document.getElementById("admin-api-key-token").textContent || "");
+        toast("API key copied");
+      };
+      refreshAdminKeys();
+    }
+    const backupSettingsForm = document.getElementById("admin-backup-settings-form");
+    const backupList = document.getElementById("admin-backup-list");
+    if (backupList) {
+      let restoreDocument = null;
+      const refreshBackups = async () => {
+        const response = await fetch("/api/admin/backups");
+        if (!response.ok) {
+          backupList.innerHTML = '<p class="settings-empty">Could not load backups.</p>';
+          return;
+        }
+        const data = await response.json();
+        backupList.innerHTML = (data.backups || []).map((backup) =>
+          '<div class="settings-list-row"><span><strong>' + esc(backup.status) + ' · ' +
+          esc(new Date(backup.created_at * 1000).toLocaleString()) + '</strong><small>' +
+          esc(backup.size_bytes ?? "—") + ' bytes · SHA-256 ' + esc((backup.checksum || "").slice(0, 16)) +
+          (backup.error ? ' · ' + esc(backup.error) : "") + '</small></span><span class="settings-actions">' +
+          (backup.status === "completed" ? '<a class="pill-btn" href="/api/admin/backups/' + encodeURIComponent(backup.id) + '/download">Download</a>' : "") +
+          '<button class="pill-btn" type="button" data-backup-delete="' + esc(backup.id) + '">Delete</button></span></div>'
+        ).join("") || '<p class="settings-empty">No backups stored.</p>';
+        backupList.querySelectorAll("[data-backup-delete]").forEach((button) => {
+          button.onclick = async () => {
+            if (!confirm("Delete this backup and its stored file?")) return;
+            const result = await fetch("/api/admin/backups/" + encodeURIComponent(button.dataset.backupDelete), { method: "DELETE" });
+            if (result.ok) refreshBackups();
+          };
+        });
+      };
+      fetch("/api/admin/backups/settings")
+        .then((response) => response.ok ? response.json() : null)
+        .then((settings) => {
+          if (!settings || !backupSettingsForm) return;
+          backupSettingsForm.elements.enabled.checked = !!settings.enabled;
+          backupSettingsForm.elements.retention_days.value = settings.retention_days || 30;
+        })
+        .catch(() => {});
+      if (backupSettingsForm) backupSettingsForm.onsubmit = async (event) => {
+        event.preventDefault();
+        const response = await fetch("/api/admin/backups/settings", {
+          method: "PUT", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            enabled: backupSettingsForm.elements.enabled.checked,
+            daily: true,
+            retention_days: Number(backupSettingsForm.elements.retention_days.value) || 30,
+          }),
+        });
+        const status = document.getElementById("admin-backup-settings-status");
+        status.textContent = response.ok ? "Settings saved" : "Could not save settings";
+      };
+      const createBackup = document.getElementById("admin-backup-create");
+      if (createBackup) createBackup.onclick = async () => {
+        createBackup.disabled = true;
+        const response = await fetch("/api/admin/backups", { method: "POST" });
+        createBackup.disabled = false;
+        if (response.ok) refreshBackups();
+        else toast("Backup creation failed");
+      };
+      const previewButton = document.getElementById("admin-backup-preview");
+      const confirmButton = document.getElementById("admin-backup-confirm");
+      const previewResult = document.getElementById("admin-backup-preview-result");
+      const backupFile = document.getElementById("admin-backup-file");
+      if (backupFile) backupFile.onchange = () => {
+        restoreDocument = null;
+        confirmButton.disabled = true;
+        previewResult.textContent = "Choose Preview restore to inspect this backup.";
+      };
+      if (previewButton) previewButton.onclick = async () => {
+        const file = backupFile.files && backupFile.files[0];
+        if (!file) { previewResult.textContent = "Choose a JSON backup file first."; return; }
+        try {
+          restoreDocument = JSON.parse(await file.text());
+        } catch (_) {
+          restoreDocument = null;
+          previewResult.textContent = "The selected file is not valid JSON.";
+          return;
+        }
+        const response = await fetch("/api/admin/backups/restore/dry-run", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(restoreDocument),
+        });
+        const result = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          restoreDocument = null;
+          previewResult.textContent = result.error || "Backup preview failed.";
+          confirmButton.disabled = true;
+          return;
+        }
+        previewResult.innerHTML = '<strong>' + esc(result.total_rows) + ' rows to restore</strong><div>' +
+          Object.entries(result.tables || {}).map(([table, count]) => '<div class="settings-list-row"><span>' +
+            esc(table) + '</span><strong>' + esc(count) + '</strong></div>').join("") + '</div>';
+        confirmButton.disabled = false;
+      };
+      if (confirmButton) confirmButton.onclick = async () => {
+        if (!restoreDocument || !confirm("Restore these backup rows? Existing rows are preserved when IDs already exist.")) return;
+        confirmButton.disabled = true;
+        const response = await fetch("/api/admin/backups/restore", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ document: restoreDocument, confirm: true }),
+        });
+        const result = await response.json().catch(() => ({}));
+        previewResult.textContent = response.ok ? "Restore complete · " + result.restored_rows + " rows processed." : (result.error || "Restore failed.");
+        restoreDocument = null;
+        refreshBackups();
+      };
+      refreshBackups();
+    }
     const createUserForm = document.getElementById("admin-create-user-form");
     if (createUserForm) {
       createUserForm.onsubmit = async (e) => {

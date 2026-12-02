@@ -1,6 +1,9 @@
 //! Admin JSON backup export/restore and MBOX archive importer.
 
+use std::collections::BTreeMap;
+
 use bytes::Bytes;
+use gol::auth::password::generate_opaque_token;
 use gol::authz::require;
 use gol::db::SqlDialect;
 use gol::db::{Database, SqlValue};
@@ -8,6 +11,7 @@ use gol::error::{GolError, Result};
 use gol::queue::MemoryQueue;
 use gol::storage::ObjectStore;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::access::MailboxScope;
 use crate::admin::AdminOnlyPolicy;
@@ -60,6 +64,214 @@ pub struct BackupTableRows {
     pub columns: Vec<String>,
     /// Rows encoded in the same column order.
     pub rows: Vec<Vec<serde_json::Value>>,
+}
+
+/// Configurable scheduled backup policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupSettings {
+    /// Whether scheduled backups are enabled.
+    pub enabled: bool,
+    /// Whether the schedule runs once per day.
+    pub daily: bool,
+    /// Number of days to retain completed backups.
+    pub retention_days: u32,
+}
+
+impl Default for BackupSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            daily: true,
+            retention_days: 30,
+        }
+    }
+}
+
+/// A completed backup stored in the configured object store.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupJob {
+    /// Backup job ID.
+    pub id: String,
+    /// Object-store key, when the job completed.
+    pub storage_key: String,
+    /// SHA-256 checksum of the JSON document.
+    pub checksum: String,
+    /// Serialized document size.
+    pub size_bytes: i64,
+    /// Creation timestamp.
+    pub created_at: i64,
+    /// Completion timestamp.
+    pub completed_at: i64,
+}
+
+/// Loads the persisted backup policy, falling back to defaults.
+pub async fn load_backup_settings(db: &dyn Database) -> Result<BackupSettings> {
+    let sql = if db.dialect() == SqlDialect::Mysql {
+        "SELECT `value` AS setting_value FROM app_settings WHERE `key` = 'backup'"
+    } else {
+        "SELECT value AS setting_value FROM app_settings WHERE key = 'backup'"
+    };
+    let Some(row) = db.query_one(sql, &[]).await? else {
+        return Ok(BackupSettings::default());
+    };
+    Ok(serde_json::from_str(&row.text("setting_value")?)
+        .unwrap_or_else(|_| BackupSettings::default()))
+}
+
+/// Saves the backup policy in `app_settings`.
+pub async fn save_backup_settings(
+    db: &dyn Database,
+    settings: &BackupSettings,
+    now: i64,
+) -> Result<()> {
+    let value = serde_json::to_string(settings)
+        .map_err(|error| GolError::Internal(format!("serialize backup settings: {error}")))?;
+    let sql = if db.dialect() == SqlDialect::Mysql {
+        "INSERT INTO app_settings (`key`, `value`, updated_at) VALUES ('backup', ?, ?) ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), updated_at = VALUES(updated_at)"
+    } else {
+        "INSERT INTO app_settings (key, value, updated_at) VALUES ('backup', ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
+    };
+    db.execute(sql, &[SqlValue::from(value.as_str()), SqlValue::from(now)])
+        .await?;
+    Ok(())
+}
+
+/// Returns per-table row counts after validating the backup's table allowlist and shape.
+pub fn preview_backup(doc: &BackupDocument) -> Result<BTreeMap<String, usize>> {
+    if doc.format_version != 1 {
+        return Err(GolError::BadRequest(
+            "unsupported backup format version".to_owned(),
+        ));
+    }
+    let mut counts = BTreeMap::from([
+        ("domains".to_owned(), doc.domains.len()),
+        ("users".to_owned(), doc.users.len()),
+        ("mailboxes".to_owned(), doc.mailboxes.len()),
+        ("mailbox_members".to_owned(), doc.mailbox_members.len()),
+        ("folders".to_owned(), doc.folders.len()),
+        ("messages".to_owned(), doc.messages.len()),
+        ("contacts".to_owned(), doc.contacts.len()),
+        ("app_settings".to_owned(), doc.app_settings.len()),
+        ("audit_logs".to_owned(), doc.audit_logs.len()),
+        ("user_preferences".to_owned(), doc.user_preferences.len()),
+    ]);
+    for table in &doc.additional_tables {
+        let Some((_, columns)) = ADDITIONAL_BACKUP_TABLES
+            .iter()
+            .find(|(name, _)| *name == table.table)
+        else {
+            return Err(GolError::BadRequest(format!(
+                "backup contains an unsupported table: {}",
+                table.table
+            )));
+        };
+        if table.columns
+            != columns
+                .iter()
+                .map(|column| (*column).to_owned())
+                .collect::<Vec<_>>()
+            || table
+                .rows
+                .iter()
+                .any(|row| row.len() != table.columns.len())
+        {
+            return Err(GolError::BadRequest(format!(
+                "backup table shape is invalid: {}",
+                table.table
+            )));
+        }
+        counts.insert(table.table.clone(), table.rows.len());
+    }
+    Ok(counts)
+}
+
+/// Creates and stores one complete JSON backup, recording its checksum and size.
+pub async fn create_backup_job(
+    db: &dyn Database,
+    store: &dyn ObjectStore,
+    actor_id: Option<&str>,
+    now: i64,
+) -> Result<BackupJob> {
+    let doc = export_backup_contents(db, now).await?;
+    let bytes = serde_json::to_vec(&doc)
+        .map_err(|error| GolError::Internal(format!("serialize backup: {error}")))?;
+    let id = generate_opaque_token("bkp")?;
+    let storage_key = format!("backups/{id}.json");
+    let checksum = hex::encode(Sha256::digest(&bytes));
+    let size_bytes = i64::try_from(bytes.len())
+        .map_err(|_| GolError::Internal("backup size is too large".to_owned()))?;
+    store
+        .put(&storage_key, Bytes::from(bytes), Some("application/json"))
+        .await?;
+    if let Err(error) = db
+        .execute(
+            "INSERT INTO backup_jobs (id, actor_user_id, status, storage_key, checksum, size_bytes, created_at, completed_at) VALUES (?, ?, 'completed', ?, ?, ?, ?, ?)",
+            &[
+                SqlValue::from(id.as_str()),
+                SqlValue::from(actor_id),
+                SqlValue::from(storage_key.as_str()),
+                SqlValue::from(checksum.as_str()),
+                SqlValue::from(size_bytes),
+                SqlValue::from(now),
+                SqlValue::from(now),
+            ],
+        )
+        .await
+    {
+        let _ = store.delete(&storage_key).await;
+        return Err(error);
+    }
+    Ok(BackupJob {
+        id,
+        storage_key,
+        checksum,
+        size_bytes,
+        created_at: now,
+        completed_at: now,
+    })
+}
+
+/// Runs the daily backup when enabled and applies the configured retention period.
+pub async fn run_scheduled_backup(
+    db: &dyn Database,
+    store: &dyn ObjectStore,
+    now: i64,
+) -> Result<Option<BackupJob>> {
+    let settings = load_backup_settings(db).await?;
+    if !settings.enabled || !settings.daily {
+        return Ok(None);
+    }
+    let last = db
+        .query_one(
+            "SELECT MAX(completed_at) AS completed_at FROM backup_jobs WHERE status = 'completed'",
+            &[],
+        )
+        .await?;
+    if last
+        .and_then(|row| row.opt_i64("completed_at").ok().flatten())
+        .is_some_and(|completed| completed > now.saturating_sub(86_400))
+    {
+        return Ok(None);
+    }
+    let backup = create_backup_job(db, store, None, now).await?;
+    let cutoff = now.saturating_sub(i64::from(settings.retention_days).saturating_mul(86_400));
+    let expired = db
+        .query(
+            "SELECT id, storage_key FROM backup_jobs WHERE created_at < ?",
+            &[SqlValue::from(cutoff)],
+        )
+        .await?;
+    for row in &expired {
+        if let Some(key) = row.opt_text("storage_key")? {
+            store.delete(&key).await?;
+        }
+    }
+    db.execute(
+        "DELETE FROM backup_jobs WHERE created_at < ?",
+        &[SqlValue::from(cutoff)],
+    )
+    .await?;
+    Ok(Some(backup))
 }
 
 const ADDITIONAL_BACKUP_TABLES: &[(&str, &[&str])] = &[
@@ -487,7 +699,10 @@ pub async fn export_backup(
     now_unix: i64,
 ) -> Result<BackupDocument> {
     require(&AdminOnlyPolicy, actor, &(), &())?;
+    export_backup_contents(db, now_unix).await
+}
 
+async fn export_backup_contents(db: &dyn Database, now_unix: i64) -> Result<BackupDocument> {
     let mut domains = Vec::new();
     for r in db
         .query("SELECT id, name, created_at FROM domains ORDER BY id", &[])

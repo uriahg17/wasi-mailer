@@ -501,6 +501,9 @@ fn qr_svg(data: &str) -> Result<String> {
 async fn authenticate(state: &AppState, req: &Request) -> Result<User> {
     if let Some(token) = req.bearer_token() {
         if req.path().starts_with("/api/") || req.path() == "/.well-known/jmap" {
+            if let Some(user) = authenticate_admin_api_key(state, req, token).await? {
+                return Ok(user);
+            }
             return authenticate_api_key(state, req, token, None, None).await;
         }
         return Err(GolError::Unauthorized(
@@ -569,6 +572,91 @@ async fn authenticate_admin(state: &AppState, req: &Request) -> Result<User> {
         return Err(GolError::Forbidden("admin role required".to_owned()));
     }
     Ok(user)
+}
+
+async fn authenticate_admin_api_key(
+    state: &AppState,
+    req: &Request,
+    token: &str,
+) -> Result<Option<User>> {
+    let token_hash = password::hash_token_sha256(token);
+    let Some(row) = state
+        .db
+        .query_one(
+            "SELECT id, scopes_json FROM admin_api_keys
+             WHERE key_hash = ? AND revoked_at IS NULL
+               AND (expires_at IS NULL OR expires_at > ?)",
+            &[
+                gol::db::SqlValue::from(token_hash.as_str()),
+                gol::db::SqlValue::from(state.clock.now_unix()),
+            ],
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
+    let scope = required_admin_api_scope(req)
+        .ok_or_else(|| GolError::Forbidden("admin API key cannot access this route".to_owned()))?;
+    let scopes: Vec<String> = serde_json::from_str(&row.text("scopes_json")?).unwrap_or_default();
+    if !scopes.iter().any(|granted| granted == scope) {
+        return Err(GolError::Forbidden("admin API key scope denied".to_owned()));
+    }
+    let now = state.clock.now_unix();
+    state
+        .db
+        .execute(
+            "UPDATE admin_api_keys SET last_used_at = ?
+             WHERE id = ? AND (last_used_at IS NULL OR last_used_at <= ?)",
+            &[
+                gol::db::SqlValue::from(now),
+                gol::db::SqlValue::from(row.text("id")?),
+                gol::db::SqlValue::from(now.saturating_sub(60)),
+            ],
+        )
+        .await?;
+    let Some(admin) = state
+        .db
+        .query_one(
+            "SELECT id FROM users WHERE role = 'admin' AND disabled = FALSE AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 1",
+            &[],
+        )
+        .await?
+    else {
+        return Err(GolError::Unauthorized(
+            "no active administrator is available".to_owned(),
+        ));
+    };
+    find_user_by_id(state.db.as_ref(), &admin.text("id")?)
+        .await?
+        .map(Some)
+        .ok_or_else(|| GolError::Unauthorized("admin API key owner not found".to_owned()))
+}
+
+fn required_admin_api_scope(req: &Request) -> Option<&'static str> {
+    let path = req.path();
+    if path == "/api/jmap" || path == "/.well-known/jmap" {
+        Some("jmap")
+    } else if path.starts_with("/api/messages/send") || path.starts_with("/api/drafts") {
+        Some("send")
+    } else if path.starts_with("/api/messages")
+        || path.starts_with("/api/folders")
+        || path.starts_with("/api/search")
+        || path.starts_with("/api/attachments")
+    {
+        Some("messages")
+    } else if path.starts_with("/api/admin/users") || path.starts_with("/api/admin/accounts") {
+        Some("accounts")
+    } else if path.starts_with("/api/admin/domains") || path.starts_with("/api/admin/routing") {
+        Some("domains")
+    } else if path.starts_with("/api/admin/mailboxes") {
+        Some("mailboxes")
+    } else if path.starts_with("/api/admin/backup") || path.starts_with("/api/admin/backups") {
+        Some("storage")
+    } else if path.starts_with("/api/drive") {
+        Some("storage")
+    } else {
+        None
+    }
 }
 
 async fn authenticate_api_key(
@@ -6977,6 +7065,275 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/backups/settings", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            match crate::backup::load_backup_settings(s.db.as_ref()).await {
+                Ok(settings) => Json(settings).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.put("/api/admin/backups/settings", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let mut settings: crate::backup::BackupSettings = match req.json() {
+                Ok(settings) => settings,
+                Err(error) => return error.into_response(),
+            };
+            settings.retention_days = settings.retention_days.clamp(1, 3_650);
+            settings.daily = true;
+            match crate::backup::save_backup_settings(
+                s.db.as_ref(),
+                &settings,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(()) => {
+                    audit_request(&s, &req, Some(&actor.id), "backup.settings.update", None, serde_json::json!({ "enabled": settings.enabled, "retention_days": settings.retention_days })).await;
+                    Json(settings).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/backups", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            match s.db.query(
+                "SELECT id, status, checksum, size_bytes, error, created_at, completed_at FROM backup_jobs ORDER BY created_at DESC LIMIT 100",
+                &[],
+            ).await {
+                Ok(rows) => Json(serde_json::json!({ "backups": rows.into_iter().map(|row| serde_json::json!({
+                    "id": row.text("id").unwrap_or_default(),
+                    "status": row.text("status").unwrap_or_default(),
+                    "checksum": row.opt_text("checksum").ok().flatten(),
+                    "size_bytes": row.opt_i64("size_bytes").ok().flatten(),
+                    "error": row.opt_text("error").ok().flatten(),
+                    "created_at": row.i64("created_at").unwrap_or(0),
+                    "completed_at": row.opt_i64("completed_at").ok().flatten(),
+                })).collect::<Vec<_>>() })).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/backups", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            match crate::backup::create_backup_job(
+                s.db.as_ref(),
+                s.store.as_ref(),
+                Some(&actor.id),
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(job) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&actor.id),
+                        "backup.create",
+                        Some(("backup", &job.id)),
+                        serde_json::json!({ "size_bytes": job.size_bytes }),
+                    )
+                    .await;
+                    let mut response = Json(job).into_response();
+                    *response.status_mut() = StatusCode::CREATED;
+                    response
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/backups/:id/download", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let row = match s
+                .db
+                .query_one(
+                    "SELECT storage_key FROM backup_jobs WHERE id = ?",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                )
+                .await
+            {
+                Ok(Some(row)) => row,
+                Ok(None) => {
+                    return GolError::NotFound("backup not found".to_owned()).into_response();
+                }
+                Err(error) => return error.into_response(),
+            };
+            let key = match row.opt_text("storage_key") {
+                Ok(Some(key)) => key,
+                Ok(None) => {
+                    return GolError::NotFound("backup file not found".to_owned()).into_response();
+                }
+                Err(error) => return error.into_response(),
+            };
+            match s.store.get(&key).await {
+                Ok(Some(object)) => Binary {
+                    content_type: "application/json".to_owned(),
+                    body: object.bytes,
+                    content_disposition: Some(format!("attachment; filename=\"backup-{id}.json\"")),
+                }
+                .into_response(),
+                Ok(None) => GolError::NotFound("backup file not found".to_owned()).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/admin/backups/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let row = match s
+                .db
+                .query_one(
+                    "SELECT storage_key FROM backup_jobs WHERE id = ?",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                )
+                .await
+            {
+                Ok(Some(row)) => row,
+                Ok(None) => {
+                    return GolError::NotFound("backup not found".to_owned()).into_response();
+                }
+                Err(error) => return error.into_response(),
+            };
+            if let Ok(Some(key)) = row.opt_text("storage_key") {
+                if let Err(error) = s.store.delete(&key).await {
+                    return error.into_response();
+                }
+            }
+            match s
+                .db
+                .execute(
+                    "DELETE FROM backup_jobs WHERE id = ?",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                )
+                .await
+            {
+                Ok(_) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&actor.id),
+                        "backup.delete",
+                        Some(("backup", &id)),
+                        serde_json::json!({}),
+                    )
+                    .await;
+                    Json(serde_json::json!({ "deleted": true })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/backups/restore/dry-run", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            let doc: BackupDocument = match req.json() {
+                Ok(doc) => doc,
+                Err(error) => return error.into_response(),
+            };
+            match crate::backup::preview_backup(&doc) {
+                Ok(tables) => {
+                    let total_rows = tables.values().sum::<usize>();
+                    Json(serde_json::json!({
+                        "format_version": doc.format_version,
+                        "exported_at": doc.exported_at,
+                        "tables": tables,
+                        "total_rows": total_rows
+                    }))
+                    .into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/backups/restore", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Deserialize)]
+            struct RestoreInput {
+                document: BackupDocument,
+                confirm: bool,
+            }
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let input: RestoreInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            if !input.confirm {
+                return settings_validation_response(
+                    "confirm",
+                    "restore requires explicit confirmation",
+                );
+            }
+            if let Err(error) = crate::backup::preview_backup(&input.document) {
+                return error.into_response();
+            }
+            match restore_backup(s.db.as_ref(), &actor, &input.document).await {
+                Ok(restored_rows) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&actor.id),
+                        "backup.restore",
+                        None,
+                        serde_json::json!({ "restored_rows": restored_rows }),
+                    )
+                    .await;
+                    Json(serde_json::json!({ "restored_rows": restored_rows })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
     // POST /api/mailboxes/:id/import/mbox
     let s = Arc::clone(&state);
     let router = router.post("/api/mailboxes/:id/import/mbox", move |req| {
@@ -7492,6 +7849,131 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .unwrap_or(true),
             };
             Html(render_drive_page(&ctx, &files)).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/api-keys", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            match s.db.query(
+                "SELECT id, name, key_prefix, scopes_json, created_at, last_used_at, expires_at, revoked_at FROM admin_api_keys ORDER BY created_at DESC",
+                &[],
+            ).await {
+                Ok(rows) => Json(serde_json::json!({ "keys": rows.into_iter().map(|row| serde_json::json!({
+                    "id": row.text("id").unwrap_or_default(),
+                    "name": row.text("name").unwrap_or_default(),
+                    "key_prefix": row.text("key_prefix").unwrap_or_default(),
+                    "scopes": serde_json::from_str::<Vec<String>>(&row.text("scopes_json").unwrap_or_default()).unwrap_or_default(),
+                    "created_at": row.i64("created_at").unwrap_or(0),
+                    "last_used_at": row.opt_i64("last_used_at").ok().flatten(),
+                    "expires_at": row.opt_i64("expires_at").ok().flatten(),
+                    "revoked_at": row.opt_i64("revoked_at").ok().flatten(),
+                })).collect::<Vec<_>>() })).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/api-keys", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let input: serde_json::Value = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            let name = input["name"].as_str().unwrap_or_default().trim();
+            let mut scopes = input["scopes"].as_array().cloned().unwrap_or_default()
+                .into_iter().filter_map(|scope| scope.as_str().map(str::to_owned)).collect::<Vec<_>>();
+            scopes.sort();
+            scopes.dedup();
+            let allowed = ["accounts", "domains", "mailboxes", "messages", "send", "storage", "jmap"];
+            if name.is_empty() || scopes.is_empty()
+                || scopes.iter().any(|scope| !allowed.contains(&scope.as_str()))
+            {
+                return settings_validation_response("api_key", "requires a name and supported scopes");
+            }
+            let id = match password::generate_opaque_token("akid") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            let token = match password::generate_opaque_token("ak") {
+                Ok(token) => token,
+                Err(error) => return error.into_response(),
+            };
+            let key_hash = password::hash_token_sha256(&token);
+            let key_prefix = token.chars().take(14).collect::<String>();
+            let scopes_json = serde_json::to_string(&scopes).unwrap_or_else(|_| "[]".to_owned());
+            let expires_at = input["expires_at"].as_i64().or_else(|| {
+                input["expires_in_days"].as_u64()
+                    .filter(|days| *days > 0 && *days <= 3650)
+                    .map(|days| s.clock.now_unix().saturating_add(i64::try_from(days).unwrap_or(0).saturating_mul(86_400)))
+            });
+            let now = s.clock.now_unix();
+            match s.db.execute(
+                "INSERT INTO admin_api_keys (id, name, key_hash, key_prefix, scopes_json, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                &[
+                    gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(name),
+                    gol::db::SqlValue::from(key_hash.as_str()), gol::db::SqlValue::from(key_prefix.as_str()),
+                    gol::db::SqlValue::from(scopes_json.as_str()), gol::db::SqlValue::from(now),
+                    gol::db::SqlValue::from(expires_at),
+                ],
+            ).await {
+                Ok(_) => {
+                    audit_request(&s, &req, Some(&actor.id), "admin.api_key.create", Some(("admin_api_key", &id)), serde_json::json!({ "scopes": scopes })).await;
+                    let mut response = Json(serde_json::json!({ "id": id, "token": token, "key_prefix": key_prefix })).into_response();
+                    *response.status_mut() = StatusCode::CREATED;
+                    response
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/admin/api-keys/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match s
+                .db
+                .execute(
+                    "UPDATE admin_api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+                    &[
+                        gol::db::SqlValue::from(s.clock.now_unix()),
+                        gol::db::SqlValue::from(id.as_str()),
+                    ],
+                )
+                .await
+            {
+                Ok(0) => GolError::NotFound("admin API key not found".to_owned()).into_response(),
+                Ok(_) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&actor.id),
+                        "admin.api_key.revoke",
+                        Some(("admin_api_key", &id)),
+                        serde_json::json!({}),
+                    )
+                    .await;
+                    Json(serde_json::json!({ "revoked": true })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
         }
     })?;
 
