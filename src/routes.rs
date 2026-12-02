@@ -756,7 +756,7 @@ async fn apply_message_action(
                     "UPDATE messages SET is_read = 1 WHERE id = ? AND mailbox_id = ?",
                     &[
                         gol::db::SqlValue::from(message_id),
-                        gol::db::SqlValue::from(mailbox_id),
+                        gol::db::SqlValue::from(mailbox_id.as_str()),
                     ],
                 )
                 .await?;
@@ -880,10 +880,20 @@ async fn apply_message_action(
                         gol::db::SqlValue::from(target_id),
                         gol::db::SqlValue::from(is_trash.then_some(state.clock.now_unix())),
                         gol::db::SqlValue::from(message_id),
-                        gol::db::SqlValue::from(mailbox_id),
+                        gol::db::SqlValue::from(mailbox_id.as_str()),
                     ],
                 )
                 .await?;
+            if matches!(action, "spam" | "not_spam") {
+                crate::spam::train_message(
+                    state.db.as_ref(),
+                    message_id,
+                    &mailbox_id,
+                    if action == "spam" { "spam" } else { "ham" },
+                    state.clock.now_unix(),
+                )
+                .await?;
+            }
         }
         _ => return Err(validation_error("action", "is not supported")),
     }
@@ -2718,6 +2728,54 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 }
             }
             Json(serde_json::json!({ "ok": true })).into_response()
+        }
+    })?;
+
+    // GET /api/messages/:id/spam-details
+    let s = Arc::clone(&state);
+    let router = router.get("/api/messages/:id/spam-details", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
+                    .await
+                {
+                    Ok(scope) => scope,
+                    Err(error) => return error.into_response(),
+                };
+            for mailbox_id in scope.mailbox_ids() {
+                let row = match s
+                    .db
+                    .query_one(
+                        "SELECT auth_results FROM messages WHERE id = ? AND mailbox_id = ?",
+                        &[
+                            gol::db::SqlValue::from(id.as_str()),
+                            gol::db::SqlValue::from(mailbox_id.as_str()),
+                        ],
+                    )
+                    .await
+                {
+                    Ok(row) => row,
+                    Err(error) => return error.into_response(),
+                };
+                if let Some(row) = row {
+                    let parsed = row
+                        .text("auth_results")
+                        .ok()
+                        .and_then(|value| serde_json::from_str::<serde_json::Value>(&value).ok())
+                        .unwrap_or(serde_json::Value::Null);
+                    return Json(serde_json::json!({ "spam": parsed["spam"] })).into_response();
+                }
+            }
+            GolError::NotFound("message not found".to_owned()).into_response()
         }
     })?;
 
@@ -7385,6 +7443,197 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .unwrap_or(true),
             };
             Html(render_drive_page(&ctx, &files)).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/spam-filter", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let settings = match crate::spam::load_settings(s.db.as_ref()).await {
+                Ok(settings) => settings,
+                Err(error) => return error.into_response(),
+            };
+            let rules = match s.db.query(
+                "SELECT id, field, pattern, enabled FROM spam_rules WHERE field IN ('allow_sender', 'block_sender') ORDER BY priority DESC, created_at ASC",
+                &[],
+            ).await {
+                Ok(rules) => rules,
+                Err(error) => return error.into_response(),
+            };
+            let training = match s.db.query(
+                "SELECT label, COUNT(*) AS count FROM spam_training GROUP BY label",
+                &[],
+            ).await {
+                Ok(training) => training,
+                Err(error) => return error.into_response(),
+            };
+            let lists = rules.iter().map(|row| serde_json::json!({
+                "id": row.text("id").unwrap_or_default(),
+                "kind": row.text("field").unwrap_or_default(),
+                "pattern": row.text("pattern").unwrap_or_default(),
+                "enabled": row.bool("enabled").unwrap_or(false),
+            })).collect::<Vec<_>>();
+            let stats = training.iter().map(|row| serde_json::json!({
+                "label": row.text("label").unwrap_or_default(),
+                "count": row.i64("count").unwrap_or(0),
+            })).collect::<Vec<_>>();
+            audit_request(
+                &s,
+                &req,
+                Some(&actor.id),
+                "admin.spam.view",
+                None,
+                serde_json::json!({}),
+            ).await;
+            Json(serde_json::json!({ "settings": settings, "lists": lists, "training": stats })).into_response()
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.put("/api/admin/spam-filter", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let settings: crate::spam::SpamSettings = match req.json() {
+                Ok(settings) => settings,
+                Err(error) => return error.into_response(),
+            };
+            if !settings.threshold.is_finite()
+                || !(0.0..=100.0).contains(&settings.threshold)
+                || settings.reject_threshold.is_some_and(|threshold| {
+                    !threshold.is_finite() || threshold <= settings.threshold || threshold > 1000.0
+                })
+            {
+                return settings_validation_response("threshold", "is outside the supported range");
+            }
+            match crate::spam::save_settings(s.db.as_ref(), &settings, s.clock.now_unix()).await {
+                Ok(()) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&actor.id),
+                        "admin.spam.settings.update",
+                        None,
+                        serde_json::json!({ "threshold": settings.threshold }),
+                    )
+                    .await;
+                    Json(serde_json::json!({ "settings": settings })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/spam-filter/lists", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let input: serde_json::Value = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            let kind = input["kind"].as_str().unwrap_or_default();
+            let pattern = input["pattern"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
+            if !matches!(kind, "allow_sender" | "block_sender")
+                || !gol::validation::is_valid_email(&pattern)
+            {
+                return settings_validation_response("pattern", "must be a valid sender email address");
+            }
+            let id = match password::generate_opaque_token("spr") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            match s.db.execute(
+                "INSERT INTO spam_rules (id, field, pattern, action, priority, enabled, created_at) VALUES (?, ?, ?, 'mark', 100, TRUE, ?)",
+                &[
+                    gol::db::SqlValue::from(id.as_str()),
+                    gol::db::SqlValue::from(kind),
+                    gol::db::SqlValue::from(pattern.as_str()),
+                    gol::db::SqlValue::from(s.clock.now_unix()),
+                ],
+            ).await {
+                Ok(_) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&actor.id),
+                        "admin.spam.list.create",
+                        Some(("spam_rule", &id)),
+                        serde_json::json!({ "kind": kind }),
+                    ).await;
+                    let mut response = Json(serde_json::json!({ "id": id, "kind": kind, "pattern": pattern })).into_response();
+                    *response.status_mut() = StatusCode::CREATED;
+                    response
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/admin/spam-filter/lists/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match s.db.execute(
+                "DELETE FROM spam_rules WHERE id = ? AND field IN ('allow_sender', 'block_sender')",
+                &[gol::db::SqlValue::from(id.as_str())],
+            ).await {
+                Ok(0) => GolError::NotFound("spam list entry not found".to_owned()).into_response(),
+                Ok(_) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&actor.id),
+                        "admin.spam.list.delete",
+                        Some(("spam_rule", &id)),
+                        serde_json::json!({}),
+                    ).await;
+                    Json(serde_json::json!({ "deleted": true })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+    let s = Arc::clone(&state);
+    let router = router.post("/api/admin/spam-filter/reset", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            match s.db.execute("DELETE FROM spam_training", &[]).await {
+                Ok(deleted) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&actor.id),
+                        "admin.spam.training.reset",
+                        None,
+                        serde_json::json!({ "deleted": deleted }),
+                    )
+                    .await;
+                    Json(serde_json::json!({ "deleted": deleted })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
         }
     })?;
 

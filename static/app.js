@@ -808,6 +808,69 @@
         }
       };
     }
+    const spamForm = document.getElementById("admin-spam-settings-form");
+    const spamLists = document.getElementById("admin-spam-lists");
+    if (spamForm && spamLists) {
+      const refreshSpam = async () => {
+        const response = await fetch("/api/admin/spam-filter");
+        if (!response.ok) return;
+        const data = await response.json();
+        spamForm.elements.threshold.value = data.settings.threshold;
+        spamForm.elements.reject_threshold.value = data.settings.reject_threshold ?? "";
+        Object.entries(data.settings.analyzers || {}).forEach(([name, enabled]) => {
+          const checkbox = spamForm.elements["analyzer_" + name];
+          if (checkbox) checkbox.checked = enabled;
+        });
+        spamLists.innerHTML = data.lists.map((entry) =>
+          '<div class="settings-list-row"><span>' + esc(entry.kind === "allow_sender" ? "Allow" : "Block") +
+          '<small>' + esc(entry.pattern) + '</small></span><button class="pill-btn" type="button" data-delete-spam-list="' +
+          esc(entry.id) + '">Remove</button></div>'
+        ).join("") || '<p class="settings-empty">No sender list entries.</p>';
+        spamLists.querySelectorAll("[data-delete-spam-list]").forEach((button) => {
+          button.onclick = async () => {
+            const result = await fetch("/api/admin/spam-filter/lists/" + encodeURIComponent(button.dataset.deleteSpamList), { method: "DELETE" });
+            if (result.ok) refreshSpam();
+          };
+        });
+        const trained = (data.training || []).reduce((sum, entry) => sum + Number(entry.count || 0), 0);
+        const trainingLabel = document.getElementById("admin-spam-training");
+        if (trainingLabel) trainingLabel.textContent = trained + " trained messages · feedback updates the Bayesian corpus.";
+      };
+      spamForm.onsubmit = async (event) => {
+        event.preventDefault();
+        const analyzers = {};
+        spamForm.querySelectorAll('input[type="checkbox"][name^="analyzer_"]').forEach((checkbox) => {
+          analyzers[checkbox.name.slice("analyzer_".length)] = checkbox.checked;
+        });
+        const input = {
+          threshold: Number(spamForm.elements.threshold.value),
+          reject_threshold: spamForm.elements.reject_threshold.value ? Number(spamForm.elements.reject_threshold.value) : null,
+          analyzers,
+        };
+        const response = await fetch("/api/admin/spam-filter", {
+          method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+        });
+        document.getElementById("admin-spam-status").textContent = response.ok ? "Policy saved." : "Could not save policy.";
+        if (response.ok) refreshSpam();
+      };
+      const listForm = document.getElementById("admin-spam-list-form");
+      if (listForm) listForm.onsubmit = async (event) => {
+        event.preventDefault();
+        const input = Object.fromEntries(new FormData(listForm));
+        const response = await fetch("/api/admin/spam-filter/lists", {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
+        });
+        if (response.ok) { listForm.reset(); refreshSpam(); }
+        else toast("Could not add sender");
+      };
+      const reset = document.getElementById("admin-spam-reset");
+      if (reset) reset.onclick = async () => {
+        if (!confirm("Reset all Bayesian training feedback?")) return;
+        const response = await fetch("/api/admin/spam-filter/reset", { method: "POST" });
+        if (response.ok) refreshSpam();
+      };
+      refreshSpam();
+    }
     const createUserForm = document.getElementById("admin-create-user-form");
     if (createUserForm) {
       createUserForm.onsubmit = async (e) => {
@@ -2590,6 +2653,28 @@
         toast(nextRead ? "Marked as read" : "Marked as unread");
         pjaxNavigate(window.location.pathname + window.location.search, false);
       }
+      return;
+    }
+
+    const spamWhy = e.target.closest("[data-spam-why]");
+    if (spamWhy) {
+      const dialog = document.getElementById("spam-why-dialog");
+      const content = document.getElementById("spam-why-signals");
+      if (!dialog || !content) return;
+      content.textContent = "Loading explanation…";
+      dialog.showModal();
+      const response = await fetch("/api/messages/" + encodeURIComponent(spamWhy.dataset.msgId) + "/spam-details");
+      if (!response.ok) {
+        content.textContent = "Spam explanation is unavailable.";
+        return;
+      }
+      const data = await response.json();
+      const spam = data.spam || {};
+      content.innerHTML = '<p>Score <strong>' + esc(spam.score ?? "—") + '</strong> · threshold ' +
+        esc(spam.threshold ?? "—") + '</p>' +
+        ((spam.signals || []).map((signal) => '<div class="settings-list-row"><span>' +
+          esc(signal.explanation) + '<small>Weight: ' + esc(signal.weight) + '</small></span></div>').join("") ||
+          '<p class="settings-empty">No analyzer signals were recorded.</p>');
       return;
     }
 

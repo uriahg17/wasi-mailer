@@ -1139,3 +1139,120 @@ async fn routing_reject_exact_alias_and_catch_all_phases_are_ordered() {
         .expect("routing audit aggregate");
     assert!(audits.i64("count").expect("routing audit count") >= 5);
 }
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "test fixture failures need contextual diagnostics"
+)]
+async fn spam_policy_lists_and_feedback_are_admin_controlled() {
+    let (app, db, store) = setup().await;
+    let alice = login(&app, DEMO_ALICE_EMAIL).await;
+    let bob = login(&app, DEMO_BOB_EMAIL).await;
+    let origin = "http://localhost:8787";
+    assert_eq!(
+        app.get("/api/admin/spam-filter", &[("cookie", &bob)])
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    let settings = serde_json::json!({
+        "threshold": 5.0,
+        "reject_threshold": null,
+        "analyzers": {
+            "auth_results": true,
+            "headers": true,
+            "content": true,
+            "sender_reputation": true,
+            "bayesian": true
+        }
+    });
+    assert_eq!(
+        app.put_json(
+            "/api/admin/spam-filter",
+            &settings,
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let allow = app
+        .post_json(
+            "/api/admin/spam-filter/lists",
+            &serde_json::json!({"kind":"allow_sender","pattern":"friend@spam.test"}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(allow.status(), StatusCode::CREATED);
+    let raw = b"From: Friend <friend@spam.test>\r\nTo: alice@example.test\r\nSubject: CLAIM YOUR PRIZE!!!\r\nDate: Wed, 02 Dec 2026 12:00:00 +0000\r\nMessage-ID: <spam-allow@example.test>\r\nAuthentication-Results: mx; spf=fail; dkim=fail; dmarc=fail\r\n\r\nAct now! Guaranteed winner! https://bit.ly/prize\r\n";
+    store
+        .put(
+            "inbound/spam-allow.eml",
+            Bytes::from_static(raw),
+            Some("message/rfc822"),
+        )
+        .await
+        .expect("store spam fixture");
+    let job = InboundJob {
+        idempotency_key: "spam-allow-event".to_owned(),
+        envelope_from: "friend@spam.test".to_owned(),
+        envelope_to: "alice@example.test".to_owned(),
+        raw_storage_key: "inbound/spam-allow.eml".to_owned(),
+        received_at: 1_764_700_200,
+    };
+    assert!(matches!(
+        process_inbound_job(db.as_ref(), store.as_ref(), &job)
+            .await
+            .expect("score allowed message"),
+        QueueOutcome::Ack
+    ));
+    let message = db
+        .query_one(
+            "SELECT id, folder_id, auth_results FROM messages WHERE rfc_message_id = '<spam-allow@example.test>'",
+            &[],
+        )
+        .await
+        .expect("spam message query")
+        .expect("spam message");
+    let folder = db
+        .query_one(
+            "SELECT slug FROM folders WHERE id = ?",
+            &[gol::db::SqlValue::from(
+                message.text("folder_id").expect("folder id"),
+            )],
+        )
+        .await
+        .expect("folder query")
+        .expect("folder");
+    assert_eq!(folder.text("slug").expect("folder slug"), "inbox");
+    let message_id = message.text("id").expect("message id");
+    assert_eq!(
+        app.post_json(
+            "/api/messages/bulk",
+            &serde_json::json!({"ids":[message_id.clone()],"action":"spam"}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let trained = db
+        .query_one(
+            "SELECT label FROM spam_training WHERE message_id = ?",
+            &[gol::db::SqlValue::from(message_id.as_str())],
+        )
+        .await
+        .expect("training query")
+        .expect("training row");
+    assert_eq!(trained.text("label").expect("training label"), "spam");
+    let details = app
+        .get(
+            &format!("/api/messages/{message_id}/spam-details"),
+            &[("cookie", &alice)],
+        )
+        .await;
+    assert_eq!(details.status(), StatusCode::OK);
+    let details: serde_json::Value = serde_json::from_slice(details.body()).expect("spam details");
+    assert_eq!(details["spam"]["signals"][0]["code"], "allowlist");
+}

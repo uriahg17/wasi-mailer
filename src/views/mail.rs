@@ -362,7 +362,10 @@ pub fn render_message_page(
     let read_ico = if s.is_read { ICO_MAIL } else { ICO_MAIL_OPEN };
     let status_banner = if s.folder_slug == "spam" {
         format!(
-            r#"<div class="message-status-banner spam-banner">{ICO_SHIELD}<span>This message is in Spam.</span><button type="button" data-msg-action="not_spam" data-msg-id="{id}">Not spam</button></div>"#,
+            r#"<div class="message-status-banner spam-banner">{ICO_SHIELD}<span>This message is in Spam.</span><button type="button" data-spam-why data-msg-id="{id}">Why is this spam?</button><button type="button" data-msg-action="not_spam" data-msg-id="{id}">Not spam</button></div>
+<dialog id="spam-why-dialog" class="card" style="width:min(520px,calc(100vw - 32px));max-height:80vh;overflow:auto;border:1px solid var(--border);border-radius:16px;background:var(--panel);color:var(--text)">
+  <form method="dialog"><div class="settings-actions"><h2>Why is this spam?</h2><button class="pill-btn" type="submit">Close</button></div><div id="spam-why-signals" class="settings-list"></div></form>
+</dialog>"#,
             id = encode_text(&s.id)
         )
     } else if let Some(until) = s.snoozed_until {

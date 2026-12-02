@@ -180,23 +180,26 @@ pub fn render_admin_section_page(
         ),
         "spam-filter" => (
             "Spam Filter",
-            r#"<div class="card">
-  <h2>Spam &amp; Privacy Filtering</h2>
-  <div class="drive-list" style="display:flex;margin-bottom:14px">
-    <div class="drive-list-row" style="grid-template-columns:minmax(0,1fr) 110px">
-      <div><div class="crm-row-name">Remote Tracking Pixels &amp; Images</div><div class="crm-row-sub">Blocked by default until user clicks Load once or Always trust</div></div>
-      <span class="status-pill ok" style="justify-self:end">Enforced</span>
-    </div>
-    <div class="drive-list-row" style="grid-template-columns:minmax(0,1fr) 110px">
-      <div><div class="crm-row-name">Strict HTML Sanitizer (Ammonia)</div><div class="crm-row-sub">Strips scripts, event handlers, and active SVG/HTML payloads</div></div>
-      <span class="status-pill ok" style="justify-self:end">Enforced</span>
-    </div>
-  </div>
-  <form class="form-stack" onsubmit="event.preventDefault();document.getElementById('toast').textContent='Spam threshold updated';document.getElementById('toast').classList.add('show')">
-    <div><label class="field-label">Quarantine Score Threshold</label><input class="input" type="number" value="5.0" step="0.5" style="max-width:160px"></div>
-    <div><button type="submit" class="pill-btn primary">Save Policy</button></div>
+            r#"<section class="card settings-section">
+  <header><h2>Spam scoring policy</h2><p>Messages at or above the threshold are filed in Spam. Allow-list entries always win over block-list entries.</p></header>
+  <form id="admin-spam-settings-form" class="settings-stack">
+    <div class="settings-form-row"><label for="spam-threshold">Spam threshold</label><input class="input" id="spam-threshold" name="threshold" type="number" min="0" max="100" step="0.5" value="5"></div>
+    <div class="settings-form-row"><label for="spam-reject">Reject threshold (optional)</label><input class="input" id="spam-reject" name="reject_threshold" type="number" min="0" max="1000" step="0.5" placeholder="Off"></div>
+    <fieldset class="settings-stack"><legend>Analyzers</legend>
+      <label><input type="checkbox" name="analyzer_auth_results" checked> SPF / DKIM / DMARC results</label>
+      <label><input type="checkbox" name="analyzer_headers" checked> Header and subject heuristics</label>
+      <label><input type="checkbox" name="analyzer_content" checked> Content and URL signals</label>
+      <label><input type="checkbox" name="analyzer_sender_reputation" checked> Sender reputation</label>
+      <label><input type="checkbox" name="analyzer_bayesian" checked> Bayesian classification</label>
+    </fieldset>
+    <div class="settings-actions"><span id="admin-spam-status" role="status"></span><button class="pill-btn primary" type="submit">Save policy</button></div>
   </form>
-</div>"#
+</section>
+<section class="card settings-section"><header><h2>Sender lists</h2><p>Match a complete sender address. Allow-list entries override all scoring signals.</p></header>
+  <form id="admin-spam-list-form" class="settings-inline"><select class="input" name="kind"><option value="allow_sender">Allow sender</option><option value="block_sender">Block sender</option></select><input class="input" type="email" name="pattern" placeholder="sender@example.test" required><button class="pill-btn primary" type="submit">Add sender</button></form>
+  <div id="admin-spam-lists" class="settings-list"></div>
+</section>
+<section class="card settings-section"><header><h2>Bayesian training</h2><p id="admin-spam-training">Feedback from Report spam and Not spam trains the message corpus.</p></header><button class="pill-btn" id="admin-spam-reset" type="button">Reset training</button></section>"#
                 .to_owned(),
         ),
         "backups" => (

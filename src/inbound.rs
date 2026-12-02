@@ -14,6 +14,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::general::load_general;
 use crate::outbound::{SendInput, build_outbound_mime};
+use crate::spam::{
+    SpamInput, load_settings as load_spam_settings, score_message, sender_lists, sender_reputation,
+    training_counts,
+};
 use crate::threading::resolve_thread_id;
 
 /// Maximum accepted raw inbound email size (25 MiB).
@@ -391,13 +395,55 @@ pub async fn process_inbound_job_with_transport(
         .is_some_and(|value| value.eq_ignore_ascii_case("yes"));
     let spam_status = raw_header_value(raw_bytes, "X-Spam-Status")
         .is_some_and(|value| value.to_ascii_lowercase().starts_with("yes"));
-    let auth_results =
+    let mut auth_results =
         authentication_results(raw_header_value(raw_bytes, "Authentication-Results").as_deref());
+    let body_text = parsed
+        .body_text(0)
+        .map(|content| content.into_owned())
+        .unwrap_or_default();
+    let body_html = parsed.body_html(0).map(|content| content.into_owned());
+    let (allowlist, blocklist) = sender_lists(db).await?;
+    let allowlisted = allowlist
+        .iter()
+        .any(|pattern| sender_matches(pattern, &sender_address));
+    let blocklisted = blocklist
+        .iter()
+        .any(|pattern| sender_matches(pattern, &sender_address));
+    let spam_settings = load_spam_settings(db).await?;
+    let training = training_counts(db).await?;
+    let (sender_spam_count, sender_ham_count) = sender_reputation(db, &sender_address).await?;
+    let spam = score_message(
+        &SpamInput {
+            sender: &sender_address,
+            reply_to: raw_header_value(raw_bytes, "Reply-To").as_deref(),
+            subject: &subject,
+            body: &body_text,
+            html_only: body_text.trim().is_empty() && body_html.is_some(),
+            has_date: raw_header_value(raw_bytes, "Date").is_some(),
+            has_message_id: raw_header_value(raw_bytes, "Message-ID").is_some(),
+            auth_results: &auth_results,
+            allowlisted,
+            blocklisted,
+            sender_spam_count,
+            sender_ham_count,
+        },
+        &spam_settings,
+        &training,
+    );
     let dmarc_failed = auth_results["dmarc"] == "fail";
-    if spam_flag || spam_status || dmarc_failed {
+    if !allowlisted
+        && spam_settings
+            .reject_threshold
+            .is_some_and(|threshold| spam.score >= threshold)
+    {
+        decision.rejected = true;
+    }
+    if !spam.is_spam && !allowlisted && (spam_flag || spam_status || dmarc_failed) {
+        decision.folder_slug = "spam".to_owned();
+    } else if spam.is_spam {
         decision.folder_slug = "spam".to_owned();
     }
-    let spam_score = raw_header_value(raw_bytes, "X-Spam-Score").and_then(|value| {
+    let external_spam_score = raw_header_value(raw_bytes, "X-Spam-Score").and_then(|value| {
         let value = value.trim();
         value
             .split_once('.')
@@ -405,6 +451,18 @@ pub async fn process_inbound_job_with_transport(
             .parse::<i64>()
             .ok()
     });
+    let spam_score = external_spam_score.unwrap_or_else(|| spam.score.round() as i64);
+    if let Some(results) = auth_results.as_object_mut() {
+        results.insert(
+            "spam".to_owned(),
+            serde_json::json!({
+                "score": spam.score,
+                "threshold": spam_settings.threshold,
+                "is_spam": spam.is_spam,
+                "signals": spam.signals,
+            }),
+        );
+    }
     let auth_results = serde_json::to_string(&auth_results).map_err(|error| {
         GolError::Internal(format!("serialize authentication results failed: {error}"))
     })?;
@@ -442,11 +500,6 @@ pub async fn process_inbound_job_with_transport(
         }
     };
 
-    let body_text = parsed
-        .body_text(0)
-        .map(|c| c.into_owned())
-        .unwrap_or_default();
-    let body_html = parsed.body_html(0).map(|c| c.into_owned());
     let rule_effects = crate::rules::apply_rules(
         db,
         &mailbox_id,
@@ -626,6 +679,25 @@ pub async fn process_inbound_job_with_transport(
         tracing::warn!(mailbox_id, error = %error, "could not persist inbound notification");
     }
     Ok(QueueOutcome::Ack)
+}
+
+fn sender_matches(pattern: &str, address: &str) -> bool {
+    let pattern = pattern.trim().to_ascii_lowercase();
+    let address = address.trim().to_ascii_lowercase();
+    if pattern == address {
+        return true;
+    }
+    if let Some(domain) = pattern.strip_prefix("*@") {
+        return address
+            .split_once('@')
+            .is_some_and(|(_, actual)| actual == domain);
+    }
+    if let Some(domain) = pattern.strip_prefix('@') {
+        return address
+            .split_once('@')
+            .is_some_and(|(_, actual)| actual == domain);
+    }
+    false
 }
 
 async fn send_auto_reply(
