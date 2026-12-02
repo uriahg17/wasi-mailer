@@ -5,6 +5,7 @@ use gol::db::{Database, SqlValue};
 use http::{Method, StatusCode};
 use mail_gol::scheduler::run_scheduled;
 use mail_gol::seed::DEMO_ALICE_EMAIL;
+use sha2::Digest;
 
 #[path = "support/phase5.rs"]
 mod support;
@@ -131,7 +132,8 @@ async fn draft_autosave_persists_sanitized_rich_text() {
                 "to":["contact@outside.test"],
                 "subject":"Autosaved",
                 "body_text":"Hello",
-                "body_html":"<p>Hello</p><script>bad()</script>"
+                "body_html":"<p>Hello</p><script>bad()</script>",
+                "attachments":[{"filename":"notes.txt","content_type":"text/plain","data_base64":"aGVsbG8="}]
             }),
             &headers,
         )
@@ -154,6 +156,13 @@ async fn draft_autosave_persists_sanitized_rich_text() {
         .unwrap_or_default();
     assert!(html.contains("<p>Hello</p>"));
     assert!(!html.contains("<script"));
+    let reopened = harness
+        .app
+        .get(&format!("/api/drafts/{id}"), &headers)
+        .await;
+    assert_eq!(reopened.status(), StatusCode::OK);
+    let reopened: serde_json::Value = serde_json::from_slice(reopened.body()).unwrap_or_default();
+    assert_eq!(reopened["attachments"][0]["data_base64"], "aGVsbG8=");
 
     let update_body = serde_json::to_vec(&serde_json::json!({
         "mailbox_id":"mb_alice",
@@ -177,6 +186,259 @@ async fn draft_autosave_persists_sanitized_rich_text() {
         )
         .await;
     assert_eq!(updated.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "tracking endpoint assertions need actionable setup failures"
+)]
+async fn tracking_pixel_records_anonymous_open_with_trimmed_user_agent() {
+    let harness = support::setup().await;
+    let message = harness
+        .db
+        .query_one(
+            "SELECT id FROM messages WHERE mailbox_id = 'mb_alice' LIMIT 1",
+            &[],
+        )
+        .await
+        .expect("seed message query")
+        .expect("seed message");
+    let message_id = message.text("id").expect("message id");
+    let token = "tracking-test-token";
+    let token_hash = hex::encode(sha2::Sha256::digest(token.as_bytes()));
+    harness
+        .db
+        .execute(
+            "INSERT INTO message_tracking (message_id, token_hash, created_at) VALUES (?, ?, ?)",
+            &[
+                SqlValue::from(message_id.as_str()),
+                SqlValue::from(token_hash.as_str()),
+                SqlValue::from(harness.state.clock.now_unix()),
+            ],
+        )
+        .await
+        .expect("tracking token");
+    let response = harness
+        .app
+        .get(
+            &format!("/t/{token}.gif"),
+            &[("user-agent", "Mozilla/5.0 Chrome/124.0.0.0 Safari/537.36")],
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(response.body().starts_with(b"GIF89a"));
+    let open = harness
+        .db
+        .query_one(
+            "SELECT user_agent FROM message_opens WHERE message_id = ?",
+            &[SqlValue::from(message_id.as_str())],
+        )
+        .await
+        .expect("open query")
+        .expect("open recorded");
+    assert_eq!(
+        open.text("user_agent").expect("trimmed user agent"),
+        "Chrome"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "follow-up assertions need actionable setup failures"
+)]
+async fn due_follow_up_is_resurfaced_in_inbox() {
+    let harness = support::setup().await;
+    let alice = support::login(&harness.app, DEMO_ALICE_EMAIL).await;
+    let headers = [
+        ("cookie", alice.as_str()),
+        ("origin", "http://localhost:8787"),
+    ];
+    let response = harness
+        .app
+        .post_json(
+            "/api/messages/send",
+            &serde_json::json!({
+                "mailbox_id":"mb_alice",
+                "to":["follow-up@outside.test"],
+                "subject":"Follow up",
+                "body_text":"Hello",
+                "follow_up_days":1
+            }),
+            &headers,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let value: serde_json::Value = serde_json::from_slice(response.body()).unwrap_or_default();
+    let id = value["id"].as_str().unwrap_or_default();
+    let now = harness.state.clock.now_unix();
+    harness
+        .db
+        .execute(
+            "UPDATE outbound_jobs SET status = 'sent' WHERE message_id = ?",
+            &[SqlValue::from(id)],
+        )
+        .await
+        .expect("mark sent");
+    harness
+        .db
+        .execute(
+            "UPDATE follow_ups SET due_at = ? WHERE message_id = ?",
+            &[SqlValue::from(now - 1), SqlValue::from(id)],
+        )
+        .await
+        .expect("make reminder due");
+    let report = run_scheduled(&harness.state, now, "*/5 * * * *")
+        .await
+        .expect("scheduled follow-up");
+    assert_eq!(report.follow_ups_triggered, 1);
+    let reminder = harness
+        .db
+        .query_one(
+            "SELECT f.slug, fu.status FROM follow_ups fu
+         JOIN messages m ON m.id = fu.message_id
+         JOIN folders f ON f.id = m.folder_id WHERE fu.message_id = ?",
+            &[SqlValue::from(id)],
+        )
+        .await
+        .expect("follow-up query")
+        .expect("reminder");
+    assert_eq!(reminder.text("slug").expect("folder"), "inbox");
+    assert_eq!(reminder.text("status").expect("status"), "triggered");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "unsubscribe route assertions need actionable setup failures"
+)]
+async fn one_click_unsubscribe_uses_mock_http_transport() {
+    let harness = support::setup().await;
+    let alice = support::login(&harness.app, DEMO_ALICE_EMAIL).await;
+    let message = harness
+        .db
+        .query_one(
+            "SELECT id FROM messages WHERE mailbox_id = 'mb_alice' LIMIT 1",
+            &[],
+        )
+        .await
+        .expect("seed message")
+        .expect("message exists");
+    let message_id = message.text("id").expect("message id");
+    let key = format!("test/unsubscribe/{message_id}.eml");
+    let raw = Bytes::from_static(
+        b"From: News <news@example.test>\r\nList-Unsubscribe: <https://unsubscribe.example.test/u/1>, <mailto:leave@example.test>\r\nList-Unsubscribe-Post: List-Unsubscribe=One-Click\r\n\r\nHello",
+    );
+    harness
+        .state
+        .store
+        .put(&key, raw, Some("message/rfc822"))
+        .await
+        .expect("store message source");
+    harness
+        .db
+        .execute(
+            "UPDATE messages SET raw_storage_key = ? WHERE id = ?",
+            &[
+                SqlValue::from(key.as_str()),
+                SqlValue::from(message_id.as_str()),
+            ],
+        )
+        .await
+        .expect("update raw storage key");
+    let response = harness
+        .app
+        .post_json(
+            &format!("/api/messages/{message_id}/unsubscribe"),
+            &serde_json::json!({}),
+            &[("cookie", &alice), ("origin", "http://localhost:8787")],
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: serde_json::Value = serde_json::from_slice(response.body()).unwrap_or_default();
+    assert_eq!(value["ok"], true);
+    let reader = harness
+        .app
+        .get(&format!("/messages/{message_id}"), &[("cookie", &alice)])
+        .await;
+    assert_eq!(reader.status(), StatusCode::OK);
+    assert!(String::from_utf8_lossy(reader.body()).contains("Unsubscribe"));
+    let thread = harness
+        .app
+        .get(
+            &format!("/api/messages/{message_id}/thread"),
+            &[("cookie", &alice)],
+        )
+        .await;
+    assert_eq!(thread.status(), StatusCode::OK);
+    let thread: serde_json::Value = serde_json::from_slice(thread.body()).unwrap_or_default();
+    assert!(
+        !thread["messages"]
+            .as_array()
+            .unwrap_or(&Vec::new())
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "immediate dispatch assertions need actionable setup failures"
+)]
+async fn post_undo_send_dispatches_without_waiting_for_cron() {
+    let harness = support::setup().await;
+    let alice = support::login(&harness.app, DEMO_ALICE_EMAIL).await;
+    let headers = [
+        ("cookie", alice.as_str()),
+        ("origin", "http://localhost:8787"),
+    ];
+    let prefs = harness
+        .app
+        .request(
+            Method::PUT,
+            "/api/settings/preferences",
+            &[
+                ("cookie", alice.as_str()),
+                ("origin", "http://localhost:8787"),
+                ("content-type", "application/json"),
+            ],
+            Bytes::from_static(br#"{"undo_send_seconds":0}"#),
+        )
+        .await;
+    assert_eq!(prefs.status(), StatusCode::OK);
+    let response = harness
+        .app
+        .post_json(
+            "/api/messages/send",
+            &serde_json::json!({
+                "mailbox_id":"mb_alice",
+                "to":["immediate@outside.test"],
+                "subject":"Immediate",
+                "body_text":"Ready"
+            }),
+            &headers,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let value: serde_json::Value = serde_json::from_slice(response.body()).unwrap_or_default();
+    let id = value["id"].as_str().unwrap_or_default();
+    for _ in 0..100 {
+        let job = harness
+            .db
+            .query_one(
+                "SELECT status FROM outbound_jobs WHERE message_id = ?",
+                &[SqlValue::from(id)],
+            )
+            .await
+            .expect("job query")
+            .expect("job exists");
+        if job.text("status").expect("job status") == "sent" {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("outbound job did not dispatch immediately");
 }
 
 #[tokio::test]

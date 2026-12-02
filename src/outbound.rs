@@ -11,6 +11,7 @@ use gol::storage::ObjectStore;
 use gol::validation::{Validate, finish_validation, is_valid_email};
 use mail_builder::MessageBuilder;
 use serde::{Deserialize, Serialize};
+use sha2::Digest;
 
 use crate::access::MailboxScope;
 use crate::general::load_general;
@@ -83,6 +84,15 @@ pub struct SendInput {
     /// Optional existing draft ID to remove once sent.
     #[serde(default)]
     pub draft_id: Option<String>,
+    /// Whether this message should include an open-tracking pixel.
+    #[serde(default)]
+    pub track_opens: Option<bool>,
+    /// Number of days before an unanswered send is resurfaced.
+    #[serde(default)]
+    pub follow_up_days: Option<u8>,
+    /// Trusted application origin supplied by the authenticated route.
+    #[serde(skip)]
+    pub tracking_base_url: Option<String>,
 }
 
 /// Binary attachment included in a composed message.
@@ -128,6 +138,12 @@ impl Validate for SendInput {
         }
         if self.attachments.len() > 20 {
             errors.add("attachments", "no more than 20 attachments are allowed");
+        }
+        if self
+            .follow_up_days
+            .is_some_and(|days| !matches!(days, 1 | 3 | 7))
+        {
+            errors.add("follow_up_days", "must be 1, 3, or 7 days");
         }
         let mut total_attachment_bytes = 0_usize;
         for attachment in &self.attachments {
@@ -696,10 +712,29 @@ async fn send_message_inner(
     )
     .await?;
 
+    let mut outbound_input = input.clone();
+    let tracking_token = if input.track_opens == Some(true) {
+        input.tracking_base_url.as_deref().map(|base_url| {
+            generate_opaque_token("open").map(|token| {
+                let base_url = base_url.trim_end_matches('/');
+                let pixel = format!(
+                    r#"<img src="{base_url}/t/{token}.gif" width="1" height="1" alt="" aria-hidden="true">"#
+                );
+                outbound_input.body_html = Some(format!(
+                    "{}{}",
+                    outbound_input.body_html.as_deref().unwrap_or_default(),
+                    pixel
+                ));
+                token
+            })
+        }).transpose()?
+    } else {
+        None
+    };
     let raw_mime = build_outbound_mime(
         &identity.display_name,
         &identity.address,
-        input,
+        &outbound_input,
         &rfc_message_id,
         references.as_deref(),
     )?;
@@ -741,11 +776,40 @@ async fn send_message_inner(
             SqlValue::from(input.subject.trim()),
             SqlValue::from(snippet.as_str()),
             SqlValue::from(input.body_text.as_str()),
-            SqlValue::from(input.body_html.clone()),
+            SqlValue::from(outbound_input.body_html.clone()),
             SqlValue::from(now_unix),
         ],
     )
     .await?;
+    if let Some(token) = tracking_token {
+        let token_hash = hex::encode(sha2::Sha256::digest(token.as_bytes()));
+        db.execute(
+            "INSERT INTO message_tracking (message_id, token_hash, created_at) VALUES (?, ?, ?)",
+            &[
+                SqlValue::from(msg_id.as_str()),
+                SqlValue::from(token_hash.as_str()),
+                SqlValue::from(now_unix),
+            ],
+        )
+        .await?;
+    }
+    if let Some(days) = input.follow_up_days {
+        let follow_up_id = generate_opaque_token("follow")?;
+        db.execute(
+            "INSERT INTO follow_ups
+             (id, message_id, mailbox_id, thread_id, due_at, status, created_at, triggered_at)
+             VALUES (?, ?, ?, ?, ?, 'pending', ?, NULL)",
+            &[
+                SqlValue::from(follow_up_id.as_str()),
+                SqlValue::from(msg_id.as_str()),
+                SqlValue::from(input.mailbox_id.as_str()),
+                SqlValue::from(thread_id.as_str()),
+                SqlValue::from(now_unix.saturating_add(i64::from(days) * 86_400)),
+                SqlValue::from(now_unix),
+            ],
+        )
+        .await?;
+    }
     for attachment in &input.attachments {
         let bytes = STANDARD
             .decode(&attachment.data_base64)

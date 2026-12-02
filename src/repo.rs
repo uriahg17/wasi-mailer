@@ -139,6 +139,12 @@ pub struct MessageSummary {
     pub delivery_status: Option<String>,
     /// Number of attachments.
     pub attachment_count: u64,
+    /// Recorded opt-in opens.
+    pub open_count: u64,
+    /// Most recent opt-in open timestamp.
+    pub last_opened_at: Option<i64>,
+    /// Whether an unanswered follow-up reminder has been surfaced.
+    pub follow_up_pending: bool,
 }
 
 /// Attachment metadata exposed on message detail responses.
@@ -389,7 +395,10 @@ pub async fn list_messages(
                 m.is_read, m.is_starred, m.snoozed_until, m.received_at,
                 (SELECT status FROM outbound_jobs j WHERE j.message_id = m.id) AS delivery_status,
                 (SELECT COUNT(*) FROM attachments a WHERE a.message_id = m.id) AS attachment_count,
-                (SELECT COUNT(*) FROM messages mt WHERE mt.mailbox_id = m.mailbox_id AND mt.thread_id = m.thread_id) AS thread_count
+                (SELECT COUNT(*) FROM messages mt WHERE mt.mailbox_id = m.mailbox_id AND mt.thread_id = m.thread_id) AS thread_count,
+                (SELECT COUNT(*) FROM message_opens mo WHERE mo.message_id = m.id) AS open_count,
+                (SELECT MAX(mo.opened_at) FROM message_opens mo WHERE mo.message_id = m.id) AS last_opened_at,
+                (SELECT COUNT(*) FROM follow_ups fu WHERE fu.message_id = m.id AND fu.status = 'triggered') AS follow_up_pending
          FROM messages m
          JOIN folders f ON f.id = m.folder_id
          WHERE {where_clause}
@@ -417,6 +426,9 @@ pub async fn list_messages(
             received_at: row.i64("received_at")?,
             delivery_status: row.opt_text("delivery_status")?,
             attachment_count: u64::try_from(row.i64("attachment_count")?).unwrap_or(0),
+            open_count: u64::try_from(row.i64("open_count")?).unwrap_or(0),
+            last_opened_at: row.opt_i64("last_opened_at")?,
+            follow_up_pending: row.i64("follow_up_pending")? > 0,
         });
     }
     Ok(Page::new(items, page_req, total))
@@ -573,8 +585,22 @@ pub async fn list_messages_by_folder(
     if let Some(slug) = folder_slug
         && !slug.is_empty()
     {
-        where_clause.push_str(" AND f.slug = ?");
-        base_params.push(SqlValue::from(slug));
+        match slug {
+            "inbox" => where_clause.push_str(
+                " AND (f.slug = 'inbox' OR EXISTS (
+                   SELECT 1 FROM follow_ups fu WHERE fu.message_id = m.id AND fu.status = 'triggered'
+                 ))",
+            ),
+            "sent" => where_clause.push_str(
+                " AND (f.slug = 'sent' OR EXISTS (
+                   SELECT 1 FROM outbound_jobs oj WHERE oj.message_id = m.id AND oj.status = 'sent'
+                 ))",
+            ),
+            _ => {
+                where_clause.push_str(" AND f.slug = ?");
+                base_params.push(SqlValue::from(slug));
+            }
+        }
     }
 
     let count_sql = format!(
@@ -596,7 +622,10 @@ pub async fn list_messages_by_folder(
                 m.is_read, m.is_starred, m.snoozed_until, m.received_at,
                 (SELECT status FROM outbound_jobs j WHERE j.message_id = m.id) AS delivery_status,
                 (SELECT COUNT(*) FROM attachments a WHERE a.message_id = m.id) AS attachment_count,
-                (SELECT COUNT(*) FROM messages mt WHERE mt.mailbox_id = m.mailbox_id AND mt.thread_id = m.thread_id) AS thread_count
+                (SELECT COUNT(*) FROM messages mt WHERE mt.mailbox_id = m.mailbox_id AND mt.thread_id = m.thread_id) AS thread_count,
+                (SELECT COUNT(*) FROM message_opens mo WHERE mo.message_id = m.id) AS open_count,
+                (SELECT MAX(mo.opened_at) FROM message_opens mo WHERE mo.message_id = m.id) AS last_opened_at,
+                (SELECT COUNT(*) FROM follow_ups fu WHERE fu.message_id = m.id AND fu.status = 'triggered') AS follow_up_pending
          FROM messages m
          JOIN folders f ON f.id = m.folder_id
          WHERE {where_clause}
@@ -627,6 +656,9 @@ pub async fn list_messages_by_folder(
             received_at: row.i64("received_at")?,
             delivery_status: row.opt_text("delivery_status")?,
             attachment_count: u64::try_from(row.i64("attachment_count")?).unwrap_or(0),
+            open_count: u64::try_from(row.i64("open_count")?).unwrap_or(0),
+            last_opened_at: row.opt_i64("last_opened_at")?,
+            follow_up_pending: row.i64("follow_up_pending")? > 0,
         });
     }
 
@@ -658,7 +690,10 @@ pub async fn get_message_detail_with_options(
                 m.sender_name, m.sender_address, m.recipient_addresses, m.subject,
                 m.snippet, m.body_text, m.body_html, m.is_read, m.is_starred,
                 m.snoozed_until, m.received_at,
-                (SELECT status FROM outbound_jobs j WHERE j.message_id = m.id) AS delivery_status
+                (SELECT status FROM outbound_jobs j WHERE j.message_id = m.id) AS delivery_status,
+                (SELECT COUNT(*) FROM message_opens mo WHERE mo.message_id = m.id) AS open_count,
+                (SELECT MAX(mo.opened_at) FROM message_opens mo WHERE mo.message_id = m.id) AS last_opened_at,
+                (SELECT COUNT(*) FROM follow_ups fu WHERE fu.message_id = m.id AND fu.status = 'triggered') AS follow_up_pending
          FROM messages m
          JOIN folders f ON f.id = m.folder_id
          WHERE m.id = ? AND m.mailbox_id IN ({placeholders})"
@@ -714,6 +749,9 @@ pub async fn get_message_detail_with_options(
         received_at: row.i64("received_at")?,
         delivery_status: row.opt_text("delivery_status")?,
         attachment_count: attachments.len() as u64,
+        open_count: u64::try_from(row.i64("open_count")?).unwrap_or(0),
+        last_opened_at: row.opt_i64("last_opened_at")?,
+        follow_up_pending: row.i64("follow_up_pending")? > 0,
     };
 
     Ok(Some(MessageDetail {

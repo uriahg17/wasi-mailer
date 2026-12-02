@@ -184,6 +184,9 @@ async fn main() {
         in_reply_to: Some("<m1@example.test>".to_owned()),
         references: Some("<m0@example.test> <m1@example.test>".to_owned()),
         draft_id: None,
+        track_opens: None,
+        follow_up_days: None,
+        tracking_base_url: None,
         attachments: Vec::new(),
     };
     for _ in 0..WARMUP {

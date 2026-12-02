@@ -444,7 +444,7 @@ pub(super) fn render_shell_page(
       </button>
       <div class="topbar-right">
         <button type="button" class="ico-btn accent-pill" id="ai-toggle-btn" title="AI Assistant" aria-label="Toggle AI Assistant">{ICO_SPARKLE}</button>
-        <button type="button" class="user-avatar-btn" id="user-menu-btn" title="{user_name}" aria-label="Account menu"><img class="user-avatar-image" src="/api/profile/avatar/{user_id}" alt="" hidden><span>{user_init}</span></button>
+        <button type="button" class="user-avatar-btn" id="user-menu-btn" title="{user_name}" aria-label="Account menu"><img class="user-avatar-image" data-avatar-src="/api/profile/avatar/{user_id}" alt="" hidden><span>{user_init}</span></button>
         <div class="popover-menu" id="user-menu-popover" role="menu">
           <div class="popover-header">
             <div class="popover-name">{user_name}</div>

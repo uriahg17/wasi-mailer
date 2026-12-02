@@ -13,6 +13,7 @@ use gol::auth::{
 };
 use gol::db::Database;
 use gol::error::{GolError, Result, ValidationErrors};
+use gol::http_client::HttpRequest;
 use gol::middleware::{OriginCsrfMiddleware, RequestIdMiddleware, SecurityHeadersMiddleware};
 use gol::queue::QueueProducer;
 use gol::rate_limit::{RateLimiter, enforce_rate_limit};
@@ -44,9 +45,11 @@ use crate::mfa::{
     list_passkeys, regenerate_recovery_codes, register_passkey, verify_and_enable_totp,
     verify_mfa_or_recovery, verify_passkey_assertion,
 };
+#[cfg(not(target_arch = "wasm32"))]
+use crate::outbound::process_outbound_job;
 use crate::outbound::{
-    DraftInput, SendInput, delete_draft, process_outbound_job, retry_outbound_job, save_draft,
-    send_message, send_message_from_alias, update_draft,
+    DraftInput, SendInput, delete_draft, retry_outbound_job, save_draft, send_message,
+    send_message_from_alias, update_draft,
 };
 use crate::pim::{
     CalendarEventInput, ContactInput, create_calendar_event, create_contact, delete_calendar_event,
@@ -1797,6 +1800,58 @@ fn raw_message_header(raw: &[u8], name: &str) -> Option<String> {
         })
 }
 
+fn privacy_trimmed_user_agent(user_agent: &str) -> String {
+    [
+        ("Edg", "Edge"),
+        ("CriOS", "Chrome iOS"),
+        ("Chrome", "Chrome"),
+        ("FxiOS", "Firefox iOS"),
+        ("Firefox", "Firefox"),
+        ("Safari", "Safari"),
+    ]
+    .iter()
+    .find_map(|(needle, family)| user_agent.contains(needle).then(|| (*family).to_owned()))
+    .unwrap_or_else(|| "Other".to_owned())
+}
+
+fn unsubscribe_uris(value: &str) -> Vec<String> {
+    value
+        .split(">,")
+        .map(|part| part.trim().trim_matches(['<', '>', ' ']).to_owned())
+        .filter(|uri| !uri.is_empty())
+        .collect()
+}
+
+async fn message_has_unsubscribe(
+    state: &AppState,
+    scope: &crate::access::MailboxScope,
+    message_id: &str,
+) -> Result<bool> {
+    for mailbox_id in scope.mailbox_ids() {
+        let Some(row) = state
+            .db
+            .query_one(
+                "SELECT raw_storage_key FROM messages WHERE id = ? AND mailbox_id = ?",
+                &[
+                    gol::db::SqlValue::from(message_id),
+                    gol::db::SqlValue::from(mailbox_id.as_str()),
+                ],
+            )
+            .await?
+        else {
+            continue;
+        };
+        let Some(key) = row.opt_text("raw_storage_key")? else {
+            return Ok(false);
+        };
+        let Some(raw) = state.store.get(&key).await? else {
+            return Ok(false);
+        };
+        return Ok(raw_message_header(&raw.bytes, "List-Unsubscribe").is_some());
+    }
+    Ok(false)
+}
+
 fn envelope_address(value: &str) -> Option<String> {
     let first = value.split(',').next()?.trim();
     let address = first
@@ -3238,6 +3293,49 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     })?;
 
     let s = Arc::clone(&state);
+    let router = router.get("/t/:token.gif", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            const TRACKING_GIF: &[u8] = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;";
+            if let Ok(token) = req.path_params().require("token") {
+                let token_hash = hex::encode(sha2::Sha256::digest(token.as_bytes()));
+                if let Ok(Some(tracking)) = s
+                    .db
+                    .query_one(
+                        "SELECT message_id FROM message_tracking WHERE token_hash = ?",
+                        &[gol::db::SqlValue::from(token_hash.as_str())],
+                    )
+                    .await
+                    && let Ok(message_id) = tracking.text("message_id")
+                    && let Ok(id) = password::generate_opaque_token("open")
+                {
+                    let user_agent = req
+                        .header_str(&header::USER_AGENT)
+                        .map(privacy_trimmed_user_agent)
+                        .unwrap_or_else(|| "Unknown".to_owned());
+                    let _ = s.db.execute(
+                        "INSERT INTO message_opens (id, message_id, opened_at, user_agent) VALUES (?, ?, ?, ?)",
+                        &[
+                            gol::db::SqlValue::from(id.as_str()),
+                            gol::db::SqlValue::from(message_id.as_str()),
+                            gol::db::SqlValue::from(s.clock.now_unix()),
+                            gol::db::SqlValue::from(user_agent.as_str()),
+                        ],
+                    ).await;
+                }
+            }
+            let mut response = Binary {
+                content_type: "image/gif".to_owned(),
+                body: Bytes::from_static(TRACKING_GIF),
+                content_disposition: None,
+            }
+            .into_response();
+            append_header(&mut response, header::CACHE_CONTROL, "no-store");
+            response
+        }
+    })?;
+
+    let s = Arc::clone(&state);
     let router = router.get("/register", move |req| {
         let s = Arc::clone(&s);
         async move {
@@ -4623,7 +4721,17 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             let key = match row.opt_text("avatar_key") {
                 Ok(Some(key)) => key,
-                _ => return GolError::NotFound("avatar not found".to_owned()).into_response(),
+                Ok(None) => {
+                    let mut response = Binary {
+                        content_type: "image/png".to_owned(),
+                        body: Bytes::new(),
+                        content_disposition: None,
+                    }
+                    .into_response();
+                    *response.status_mut() = StatusCode::NO_CONTENT;
+                    return response;
+                }
+                Err(error) => return error.into_response(),
             };
             match s.store.get(&key).await {
                 Ok(Some(object)) => Binary {
@@ -4635,7 +4743,16 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     content_disposition: Some("inline".to_owned()),
                 }
                 .into_response(),
-                Ok(None) => GolError::NotFound("avatar not found".to_owned()).into_response(),
+                Ok(None) => {
+                    let mut response = Binary {
+                        content_type: "image/png".to_owned(),
+                        body: Bytes::new(),
+                        content_disposition: None,
+                    }
+                    .into_response();
+                    *response.status_mut() = StatusCode::NO_CONTENT;
+                    response
+                }
                 Err(error) => error.into_response(),
             }
         }
@@ -6873,6 +6990,124 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
+    let s = Arc::clone(&state);
+    let router = router.post("/api/messages/:id/unsubscribe", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
+                    .await
+                {
+                    Ok(scope) => scope,
+                    Err(error) => return error.into_response(),
+                };
+            let mut raw_bytes = None;
+            for mailbox_id in scope.mailbox_ids() {
+                match s
+                    .db
+                    .query_one(
+                        "SELECT raw_storage_key FROM messages WHERE id = ? AND mailbox_id = ?",
+                        &[
+                            gol::db::SqlValue::from(id.as_str()),
+                            gol::db::SqlValue::from(mailbox_id.as_str()),
+                        ],
+                    )
+                    .await
+                {
+                    Ok(Some(row)) => {
+                        let key = match row.opt_text("raw_storage_key") {
+                            Ok(Some(key)) => key,
+                            Ok(None) => {
+                                return GolError::BadRequest(
+                                    "unsubscribe header unavailable".to_owned(),
+                                )
+                                .into_response();
+                            }
+                            Err(error) => return error.into_response(),
+                        };
+                        raw_bytes = match s.store.get(&key).await {
+                            Ok(Some(object)) => Some(object.bytes),
+                            Ok(None) => {
+                                return GolError::NotFound("message source unavailable".to_owned())
+                                    .into_response();
+                            }
+                            Err(error) => return error.into_response(),
+                        };
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(error) => return error.into_response(),
+                }
+            }
+            let Some(raw_bytes) = raw_bytes else {
+                return GolError::NotFound("message not found".to_owned()).into_response();
+            };
+            let links = raw_message_header(&raw_bytes, "List-Unsubscribe")
+                .map(|value| unsubscribe_uris(&value))
+                .unwrap_or_default();
+            let one_click =
+                raw_message_header(&raw_bytes, "List-Unsubscribe-Post").is_some_and(|value| {
+                    value
+                        .to_ascii_lowercase()
+                        .contains("list-unsubscribe=one-click")
+                });
+            if one_click && let Some(url) = links.iter().find(|link| link.starts_with("https://")) {
+                let uri = match url.parse::<http::Uri>() {
+                    Ok(uri) => uri,
+                    Err(_) => {
+                        return GolError::BadRequest("invalid unsubscribe URL".to_owned())
+                            .into_response();
+                    }
+                };
+                let host = uri.host().unwrap_or_default();
+                if uri.scheme_str() != Some("https")
+                    || !host.contains('.')
+                    || host.ends_with(".local")
+                    || host.eq_ignore_ascii_case("localhost")
+                    || host.parse::<std::net::IpAddr>().is_ok()
+                {
+                    return GolError::BadRequest("unsafe unsubscribe URL".to_owned())
+                        .into_response();
+                }
+                return match s
+                    .provider_http
+                    .send(HttpRequest {
+                        method: "POST".to_owned(),
+                        url: url.clone(),
+                        headers: vec![(
+                            "Content-Type".to_owned(),
+                            "application/x-www-form-urlencoded".to_owned(),
+                        )],
+                        body: Bytes::from_static(b"List-Unsubscribe=One-Click"),
+                    })
+                    .await
+                {
+                    Ok(response) if (200..300).contains(&response.status) => {
+                        Json(serde_json::json!({"ok":true})).into_response()
+                    }
+                    Ok(_) => GolError::BadRequest("unsubscribe request was rejected".to_owned())
+                        .into_response(),
+                    Err(error) => error.into_response(),
+                };
+            }
+            if let Some(mailto) = links
+                .iter()
+                .find(|link| link.starts_with("mailto:") && !link.contains(['\r', '\n']))
+            {
+                return Json(serde_json::json!({"mailto":mailto})).into_response();
+            }
+            GolError::BadRequest("no supported unsubscribe method".to_owned()).into_response()
+        }
+    })?;
+
     // POST /api/messages/:id/read
     let s = Arc::clone(&state);
     let router = router.post("/api/messages/:id/read", move |req| {
@@ -7229,6 +7464,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .await
             {
                 Ok(Some(detail)) => {
+                    let unsubscribe_available =
+                        match message_has_unsubscribe(&s, &scope, &msg_id).await {
+                            Ok(available) => available,
+                            Err(error) => return error.into_response(),
+                        };
                     let ctx = ShellContext {
                         user: &user,
                         mailboxes: &mailboxes,
@@ -7241,7 +7481,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                             .map(|preferences| preferences.shortcuts_enabled)
                             .unwrap_or(true),
                     };
-                    Html(render_message_page(&ctx, &detail, allow_images)).into_response()
+                    Html(render_message_page(
+                        &ctx,
+                        &detail,
+                        allow_images,
+                        unsubscribe_available,
+                    ))
+                    .into_response()
                 }
                 Ok(None) => GolError::NotFound("message not found".to_owned()).into_response(),
                 Err(e) => e.into_response(),
@@ -7676,6 +7922,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             input.body_html = input
                 .body_html
                 .map(|html| sanitize_email_html(&html, false));
+            input.tracking_base_url = s.allowed_origins.first().cloned();
             let send_scope = match resolve_mailbox_scope(
                 s.db.as_ref(),
                 &user.id,
@@ -7687,6 +7934,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(e) => return e.into_response(),
             };
             let now = s.clock.now_unix();
+            if input.track_opens.is_none() {
+                input.track_opens = Some(
+                    get_prefs(s.db.as_ref(), &user.id)
+                        .await
+                        .map(|preferences| preferences.track_opens_default)
+                        .unwrap_or(false),
+                );
+            }
             let alias_id = input
                 .mailbox_id
                 .strip_prefix("alias:")
@@ -7759,6 +8014,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                                  ) WHERE id = ?",
                                 &[gol::db::SqlValue::from(res.id.as_str())],
                             ).await
+                        {
+                            return error.into_response();
+                        }
+                        if scheduled_at.is_none()
+                            && let Err(error) = enqueue_outbound_message(&s, &res.id).await
                         {
                             return error.into_response();
                         }
@@ -8255,6 +8515,9 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 in_reply_to: form.in_reply_to.clone().filter(|s| !s.trim().is_empty()),
                 references: None,
                 draft_id: form.draft_id.clone(),
+                track_opens: None,
+                follow_up_days: None,
+                tracking_base_url: None,
             };
             let send_result = if let Some(alias_id) = alias_id.as_deref() {
                 send_message_from_alias(

@@ -2257,12 +2257,75 @@
     formatTimestamps();
     syncBulkToolbar();
     updateMailBadges();
+    initUserAvatar();
+    initConversationReader();
     initFantasticalCalendar();
   initCrmContacts();
   initDrive();
   initAdmin();
   initSettings();
   initComposer();
+  }
+
+  function initUserAvatar() {
+    const image = document.querySelector(".user-avatar-image[data-avatar-src]");
+    if (!image) return;
+    fetch("/api/settings/profile", { credentials: "same-origin" })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((profile) => {
+        if (!profile?.avatar_key) return;
+        image.addEventListener("load", () => {
+          image.hidden = false;
+          if (image.nextElementSibling) image.nextElementSibling.hidden = true;
+        }, { once: true });
+        image.addEventListener("error", () => {
+          image.hidden = true;
+          if (image.nextElementSibling) image.nextElementSibling.hidden = false;
+        }, { once: true });
+        image.src = image.dataset.avatarSrc;
+      })
+      .catch(() => {});
+  }
+
+  async function initConversationReader() {
+    const container = document.getElementById("conversation-thread");
+    if (!container) return;
+    const preferences = await fetch("/api/settings/preferences", { credentials: "same-origin" })
+      .then((response) => response.ok ? response.json() : null)
+      .catch(() => null);
+    if (!preferences?.conversation_view) return;
+    const response = await fetch(`/api/messages/${encodeURIComponent(container.dataset.messageId)}/thread`, {
+      credentials: "same-origin",
+    }).catch(() => null);
+    if (!response?.ok) return;
+    const payload = await response.json().catch(() => ({}));
+    const messages = payload.messages || [];
+    if (messages.length < 2) return;
+    const latest = messages[messages.length - 1];
+    document.getElementById("reader-current-body")?.setAttribute("hidden", "");
+    const reply = document.getElementById("reader-reply");
+    if (reply && latest?.summary?.id) {
+      reply.href = `/compose?reply_to=${encodeURIComponent(latest.summary.id)}`;
+    }
+    container.innerHTML = messages.map((message, index) => {
+      const summary = message.summary || {};
+      const title = esc(summary.sender_name || summary.sender_address || "Message");
+      const snippet = esc(summary.snippet || "");
+      const body = message.body_html_sanitized || `<pre>${esc(message.body_text || "")}</pre>`;
+      const expanded = index === messages.length - 1;
+      return `<article class="conversation-item${expanded ? " expanded" : ""}">
+        <button type="button" class="conversation-summary" aria-expanded="${expanded}">${title} · ${esc(summary.subject || "")} — ${snippet}</button>
+        <div class="conversation-body"${expanded ? "" : " hidden"}>${body}</div>
+      </article>`;
+    }).join("");
+    container.hidden = false;
+    container.querySelectorAll(".conversation-summary").forEach((button) => {
+      button.addEventListener("click", () => {
+        const body = button.nextElementSibling;
+        body.hidden = !body.hidden;
+        button.setAttribute("aria-expanded", String(!body.hidden));
+      });
+    });
   }
 
   function initComposer() {
@@ -2281,6 +2344,8 @@
     const status = document.getElementById("compose-status");
     const draftId = document.getElementById("draft_id");
     const sendAt = document.getElementById("send_at");
+    const trackOpens = document.getElementById("compose-track-opens");
+    const followUp = document.getElementById("compose-follow-up");
     let autosaveId = draftId?.value || "";
     let recipients = (to?.value || "").split(",").map((address) => address.trim()).filter(Boolean);
     const contacts = [];
@@ -2332,6 +2397,12 @@
       if (contact) return;
     });
     renderRecipients();
+    fetch("/api/settings/preferences", { credentials: "same-origin" })
+      .then((response) => (response.ok ? response.json() : null))
+      .then((preferences) => {
+        if (trackOpens && preferences) trackOpens.checked = !!preferences.track_opens_default;
+      })
+      .catch(() => {});
     toEntry?.addEventListener("keydown", (event) => {
       if (event.key === "Enter" || event.key === ",") {
         event.preventDefault();
@@ -2657,6 +2728,8 @@
         draft_id: autosaveId || null,
         body_html: cleanHtml(editor.innerHTML),
         send_at: sendAt.value ? Number(sendAt.value) : null,
+        track_opens: !!trackOpens?.checked,
+        follow_up_days: followUp?.value ? Number(followUp.value) : null,
       };
       status.textContent = "Sending…";
       try {
@@ -3524,6 +3597,19 @@
     }
     if (e.target.closest("#reader-back-btn")) {
       document.body.classList.remove("reader-open");
+      return;
+    }
+
+    const unsubscribeButton = e.target.closest("[data-unsubscribe-msg]");
+    if (unsubscribeButton) {
+      e.preventDefault();
+      const id = unsubscribeButton.dataset.unsubscribeMsg;
+      settingsJson(`/api/messages/${encodeURIComponent(id)}/unsubscribe`, { method: "POST", body: "{}" })
+        .then((result) => {
+          if (result.mailto) window.location.href = result.mailto;
+          else toast("Unsubscribed");
+        })
+        .catch((error) => toast(error.message || "Could not unsubscribe"));
       return;
     }
 

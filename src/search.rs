@@ -90,7 +90,10 @@ pub async fn search_messages_scoped(
                 m.sender_name, m.sender_address, m.subject, m.snippet,
                 m.is_read, m.is_starred, m.snoozed_until, m.received_at,
                 (SELECT COUNT(*) FROM attachments a WHERE a.message_id = m.id) AS attachment_count,
-                (SELECT COUNT(*) FROM messages mt WHERE mt.mailbox_id = m.mailbox_id AND mt.thread_id = m.thread_id) AS thread_count
+                (SELECT COUNT(*) FROM messages mt WHERE mt.mailbox_id = m.mailbox_id AND mt.thread_id = m.thread_id) AS thread_count,
+                (SELECT COUNT(*) FROM message_opens mo WHERE mo.message_id = m.id) AS open_count,
+                (SELECT MAX(mo.opened_at) FROM message_opens mo WHERE mo.message_id = m.id) AS last_opened_at,
+                (SELECT COUNT(*) FROM follow_ups fu WHERE fu.message_id = m.id AND fu.status = 'triggered') AS follow_up_pending
          FROM messages_fts fts
          JOIN messages m ON m.id = fts.message_id
          JOIN folders f ON f.id = m.folder_id
@@ -122,6 +125,9 @@ pub async fn search_messages_scoped(
             received_at: row.i64("received_at")?,
             delivery_status: None,
             attachment_count: u64::try_from(row.i64("attachment_count")?.max(0)).unwrap_or(0),
+            open_count: u64::try_from(row.i64("open_count")?.max(0)).unwrap_or(0),
+            last_opened_at: row.opt_i64("last_opened_at")?,
+            follow_up_pending: row.i64("follow_up_pending")? > 0,
         });
     }
 

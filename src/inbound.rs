@@ -574,6 +574,15 @@ pub async fn process_inbound_job_with_resolver_and_secret(
         references.as_deref(),
     )
     .await?;
+    db.execute(
+        "UPDATE follow_ups SET status = 'replied'
+         WHERE mailbox_id = ? AND thread_id = ? AND status IN ('pending', 'triggered')",
+        &[
+            SqlValue::from(mailbox_id.as_str()),
+            SqlValue::from(thread_id.as_str()),
+        ],
+    )
+    .await?;
 
     let msg_id = generate_opaque_token("msg")?;
 
@@ -877,6 +886,9 @@ async fn send_auto_reply(
         in_reply_to: None,
         references: None,
         draft_id: None,
+        track_opens: None,
+        follow_up_days: None,
+        tracking_base_url: None,
     };
     let mime = build_outbound_mime(
         &mailbox.text("display_name")?,

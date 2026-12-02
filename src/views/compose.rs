@@ -159,6 +159,12 @@ pub fn render_compose_page(
         <input type="hidden" id="body_html" name="body_html">
         <div class="compose-attachments"><input id="compose-attachments" type="file" multiple hidden><div id="compose-attachment-list" class="compose-attachment-list" aria-live="polite"></div><div id="compose-dropzone" hidden>Drop files to attach</div></div>
       </section>
+      <div class="compose-options">
+        <label><input type="checkbox" id="compose-track-opens"> Track opens</label>
+        <label for="compose-follow-up">Remind me if no reply
+          <select id="compose-follow-up"><option value="">Never</option><option value="1">in 1 day</option><option value="3">in 3 days</option><option value="7">in 7 days</option></select>
+        </label>
+      </div>
       <div class="compose-popover" id="template-popover" hidden>
         <div class="compose-popover-head"><strong>Templates</strong><button type="button" class="ico-btn sm" data-popover-close="template-popover" aria-label="Close templates">×</button></div>
         <div id="template-list"></div>

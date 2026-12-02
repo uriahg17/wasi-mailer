@@ -19,6 +19,8 @@ pub struct ScheduledRunReport {
     pub webhook_retries: usize,
     /// Import job chunks processed.
     pub import_chunks: usize,
+    /// Due unanswered sends surfaced in Inbox.
+    pub follow_ups_triggered: u64,
     /// Calendar notifications left for the Phase 7 Web Push implementation.
     pub web_push_reminders_deferred: bool,
     /// Daily backups created, if enabled.
@@ -41,6 +43,33 @@ pub async fn run_scheduled(state: &AppState, now: i64, cron: &str) -> Result<Sch
     match cron {
         "*/5 * * * *" => {
             report.web_push_reminders_deferred = true;
+            report.follow_ups_triggered = state
+                .db
+                .execute(
+                    "UPDATE follow_ups SET status = 'triggered', triggered_at = ?
+                 WHERE status = 'pending' AND due_at <= ?
+                   AND NOT EXISTS (
+                     SELECT 1 FROM messages reply
+                     WHERE reply.mailbox_id = follow_ups.mailbox_id
+                       AND reply.thread_id = follow_ups.thread_id
+                       AND NOT EXISTS (
+                         SELECT 1 FROM outbound_jobs sent
+                         WHERE sent.message_id = reply.id
+                       )
+                   )",
+                    &[SqlValue::from(now), SqlValue::from(now)],
+                )
+                .await?;
+            state
+                .db
+                .execute(
+                    "UPDATE messages SET folder_id = (
+                   SELECT id FROM folders WHERE mailbox_id = messages.mailbox_id AND slug = 'inbox'
+                 )
+                 WHERE id IN (SELECT message_id FROM follow_ups WHERE status = 'triggered')",
+                    &[],
+                )
+                .await?;
             report.snoozes_awakened = state
                 .db
                 .execute(

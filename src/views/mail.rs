@@ -108,6 +108,22 @@ fn render_message_rows(
         } else {
             String::new()
         };
+        let open_chip = if m.open_count > 0 {
+            format!(
+                r#"<span class="tracking-chip">Opened {}×{} </span>"#,
+                m.open_count,
+                m.last_opened_at
+                    .map(|timestamp| format!(r#" · last <time data-ts="{timestamp}"></time>"#))
+                    .unwrap_or_default()
+            )
+        } else {
+            String::new()
+        };
+        let follow_up_chip = if m.follow_up_pending {
+            r#"<span class="follow-up-chip">No reply yet</span>"#.to_owned()
+        } else {
+            String::new()
+        };
         let href = if m.folder_slug == "drafts" {
             format!("/compose?draft_id={}", encode_text(&m.id))
         } else {
@@ -119,7 +135,7 @@ fn render_message_rows(
   <button type="button" class="{star_cls}" data-star-btn="{id}" data-starred="{is_starred}" title="Star" aria-label="Star message">{star_ico}</button>
   <a class="msg-link" href="{href}" data-live-msg="{id}" data-msg-subject="{subject}">
     <span class="msg-sender-line"><span class="msg-sender">{sender}</span>{acct_pill}{att_ico}</span>
-    <span class="msg-subject">{subject}{thread_count}{delivery_chip}</span>
+    <span class="msg-subject">{subject}{thread_count}{delivery_chip}{open_chip}{follow_up_chip}</span>
     <span class="msg-snippet">{snippet}</span>
   </a>
   <span class="msg-right">
@@ -142,6 +158,8 @@ fn render_message_rows(
             subject = encode_text(&m.subject),
             thread_count = thread_count,
             delivery_chip = delivery_chip,
+            open_chip = open_chip,
+            follow_up_chip = follow_up_chip,
             snippet = encode_text(&m.snippet),
             ts = m.received_at,
         ));
@@ -329,6 +347,7 @@ pub fn render_message_page(
     ctx: &ShellContext<'_>,
     detail: &MessageDetail,
     images_loaded: bool,
+    unsubscribe_available: bool,
 ) -> String {
     let s = &detail.summary;
     let back_href = format!(
@@ -407,6 +426,30 @@ pub fn render_message_page(
     } else {
         String::new()
     };
+    let open_tracking_chip = if s.open_count > 0 {
+        format!(
+            r#"<span class="tracking-chip">Opened {}×{} </span>"#,
+            s.open_count,
+            s.last_opened_at
+                .map(|timestamp| format!(r#" · last <time data-ts="{timestamp}"></time>"#))
+                .unwrap_or_default()
+        )
+    } else {
+        String::new()
+    };
+    let follow_up_chip = if s.follow_up_pending {
+        r#"<span class="follow-up-chip">No reply yet</span>"#.to_owned()
+    } else {
+        String::new()
+    };
+    let unsubscribe_link = if unsubscribe_available {
+        format!(
+            r#"<button type="button" class="text-link-btn" data-unsubscribe-msg="{}">Unsubscribe</button>"#,
+            encode_text(&s.id)
+        )
+    } else {
+        String::new()
+    };
     let status_banner = if s.folder_slug == "spam" {
         format!(
             r#"<div class="message-status-banner spam-banner">{ICO_SHIELD}<span>This message is in Spam.</span><button type="button" data-spam-why data-msg-id="{id}">Why is this spam?</button><button type="button" data-msg-action="not_spam" data-msg-id="{id}">Not spam</button></div>
@@ -433,7 +476,7 @@ pub fn render_message_page(
       <button type="button" class="ico-btn sm danger" data-msg-action="trash" data-msg-id="{id}" title="Delete" aria-label="Delete">{ICO_TRASH}</button>
       <button type="button" class="ico-btn sm" data-msg-action="toggle-read" data-msg-id="{id}" data-is-read="{is_read}" title="Toggle read" aria-label="Toggle read">{read_ico}</button>
       <span class="toolbar-sep"></span>
-      <a class="ico-btn sm" href="/compose?reply_to={id}" title="Reply" aria-label="Reply">{ICO_REPLY}</a>
+      <a class="ico-btn sm" id="reader-reply" href="/compose?reply_to={id}" title="Reply" aria-label="Reply">{ICO_REPLY}</a>
       <button type="button" class="ico-btn sm" data-reader-nav="previous" data-message-id="{id}" data-view="{folder}" title="Previous message" aria-label="Previous message">{ICO_CHEV_L}</button>
       <button type="button" class="ico-btn sm" data-reader-nav="next" data-message-id="{id}" data-view="{folder}" title="Next message" aria-label="Next message">{ICO_CHEV_R}</button>
     </div>
@@ -453,7 +496,10 @@ pub fn render_message_page(
   <div class="reader-scroll">
     <h1 class="reader-subject">{subject}</h1>
     {delivery_status}
+    {open_tracking_chip}
+    {follow_up_chip}
     {status_banner}
+    {unsubscribe_link}
     <div class="reader-sender-row">
       <span class="avatar {tone}">{init}</span>
       <div class="reader-sender-meta">
@@ -465,7 +511,8 @@ pub fn render_message_page(
       </div>
     </div>
     {privacy_bar}
-    {body_html}
+    <div id="reader-current-body">{body_html}</div>
+    <div id="conversation-thread" data-message-id="{id}" hidden></div>
     {att_html}
   </div>
 </main>"#,
@@ -473,6 +520,9 @@ pub fn render_message_page(
         folder = encode_text(&s.folder_slug),
         is_read = if s.is_read { "1" } else { "0" },
         subject = encode_text(&s.subject),
+        open_tracking_chip = open_tracking_chip,
+        follow_up_chip = follow_up_chip,
+        unsubscribe_link = unsubscribe_link,
         sender_name = encode_text(sender_name),
         from_addr = encode_text(&s.sender_address),
         to_addrs = encode_text(&detail.recipient_addresses),

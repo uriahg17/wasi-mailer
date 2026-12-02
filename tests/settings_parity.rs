@@ -179,7 +179,7 @@ async fn settings_endpoints_enforce_user_ownership() {
         app.get("/api/profile/avatar/usr_bob", &[("cookie", &alice)])
             .await
             .status(),
-        StatusCode::NOT_FOUND
+        StatusCode::NO_CONTENT
     );
 
     step_up(&app, &alice, None).await;
@@ -567,7 +567,7 @@ async fn profile_avatar_password_and_totp_lifecycles() {
         app.get("/api/profile/avatar/usr_bob", &[("cookie", &cookie)])
             .await
             .status(),
-        StatusCode::NOT_FOUND
+        StatusCode::NO_CONTENT
     );
 
     let enroll = app
