@@ -486,8 +486,10 @@ mod tests {
 
     #[test]
     fn spam_analyzers_explain_findings_and_honor_thresholds() {
-        let mut settings = SpamSettings::default();
-        settings.threshold = 4.0;
+        let settings = SpamSettings {
+            threshold: 4.0,
+            ..SpamSettings::default()
+        };
         let auth = serde_json::json!({"spf":"fail","dmarc":"fail"});
         let result = score_message(
             &SpamInput {
@@ -547,8 +549,10 @@ mod tests {
 
     #[test]
     fn bayesian_classifier_uses_feedback_token_counts() {
-        let mut settings = SpamSettings::default();
-        settings.threshold = 2.0;
+        let settings = SpamSettings {
+            threshold: 2.0,
+            ..SpamSettings::default()
+        };
         let training = [("prize", (20, 0)), ("winner", (20, 0)), ("claim", (20, 0))]
             .into_iter()
             .map(|(token, counts)| (token.to_owned(), counts))

@@ -650,9 +650,10 @@ fn required_admin_api_scope(req: &Request) -> Option<&'static str> {
         Some("domains")
     } else if path.starts_with("/api/admin/mailboxes") {
         Some("mailboxes")
-    } else if path.starts_with("/api/admin/backup") || path.starts_with("/api/admin/backups") {
-        Some("storage")
-    } else if path.starts_with("/api/drive") {
+    } else if path.starts_with("/api/admin/backup")
+        || path.starts_with("/api/admin/backups")
+        || path.starts_with("/api/drive")
+    {
         Some("storage")
     } else {
         None
@@ -7298,10 +7299,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 }
                 Err(error) => return error.into_response(),
             };
-            if let Ok(Some(key)) = row.opt_text("storage_key") {
-                if let Err(error) = s.store.delete(&key).await {
-                    return error.into_response();
-                }
+            if let Ok(Some(key)) = row.opt_text("storage_key")
+                && let Err(error) = s.store.delete(&key).await
+            {
+                return error.into_response();
             }
             match s
                 .db
@@ -8980,7 +8981,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 if let Err(error) = authenticate_admin(&s, &req).await {
                     return error.into_response();
                 }
-                Response::builder()
+                http::Response::builder()
                     .status(StatusCode::NOT_IMPLEMENTED)
                     .body(Bytes::from_static(
                         b"{\"error\":\"migration apply is native-only\"}",

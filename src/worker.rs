@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
+use gol::db::Database;
 use gol::db::d1::D1Adapter;
 use gol::error::{GolError, Result};
 use gol::mail::{MailTransport, OutboundEmail, SendReceipt};
@@ -179,11 +180,11 @@ pub async fn queue(
                             "delivery_id":delivery_id,
                             "delaySeconds":delay
                         });
-                        if let Ok(payload) = serde_json::to_vec(&payload) {
-                            if import_queue.enqueue("inbound", Bytes::from(payload), None).await.is_err() {
-                                msg.retry();
-                                continue;
-                            }
+                        if let Ok(payload) = serde_json::to_vec(&payload)
+                            && import_queue.enqueue("inbound", Bytes::from(payload), None).await.is_err()
+                        {
+                            msg.retry();
+                            continue;
                         }
                     }
                     msg.ack();

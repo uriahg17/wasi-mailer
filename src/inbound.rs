@@ -450,9 +450,7 @@ pub async fn process_inbound_job_with_transport_and_secret(
     {
         decision.rejected = true;
     }
-    if !spam.is_spam && !allowlisted && (spam_flag || spam_status || dmarc_failed) {
-        decision.folder_slug = "spam".to_owned();
-    } else if spam.is_spam {
+    if spam.is_spam || (!allowlisted && (spam_flag || spam_status || dmarc_failed)) {
         decision.folder_slug = "spam".to_owned();
     }
     let external_spam_score = raw_header_value(raw_bytes, "X-Spam-Score").and_then(|value| {

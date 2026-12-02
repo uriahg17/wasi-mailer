@@ -19,7 +19,7 @@ pub struct AdminOverviewData {
     pub domains: usize,
     /// Number of messages.
     pub messages: usize,
-    /// Approximate stored bytes from drive objects.
+    /// Approximate stored bytes from drive objects and attachments.
     pub storage_bytes: i64,
     /// Database dialect label.
     pub database: String,
@@ -414,7 +414,7 @@ pub fn render_admin_section_page(
   <div class="stat-card"><div class="stat-label">Mailboxes</div><div class="stat-value">{}</div></div>
   <div class="stat-card"><div class="stat-label">Domains</div><div class="stat-value">{}</div></div>
   <div class="stat-card"><div class="stat-label">Messages</div><div class="stat-value">{}</div></div>
-  <div class="stat-card"><div class="stat-label">Storage</div><div class="stat-value">{}</div><small>bytes · drive files</small></div>
+  <div class="stat-card"><div class="stat-label">Storage</div><div class="stat-value">{}</div><small>bytes · drive files and attachments</small></div>
 </div>
 <section class="card settings-section"><header><h2>System health</h2></header><div class="settings-list">
   <div class="settings-list-row"><strong>Database</strong><span class="status-pill ok">{}</span></div>
