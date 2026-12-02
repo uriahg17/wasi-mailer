@@ -164,7 +164,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         secure_cookies: false,
         secret_key,
         relay_secret,
-        allowed_origins: vec![format!("http://{addr}")],
+        allowed_origins: allowed_origins(&addr.to_string()),
     });
     let scheduled_state = Arc::clone(&state);
     tokio::spawn(async move {
@@ -200,4 +200,22 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     );
     gol::runtime::serve::serve(addr, router).await?;
     Ok(())
+}
+
+/// Origins trusted for cookie-authenticated writes: the bind address plus
+/// `APP_URL` and comma-separated `MAIL_GOL_ALLOWED_ORIGINS`.
+fn allowed_origins(addr: &str) -> Vec<String> {
+    let mut origins = vec![format!("http://{addr}")];
+    let configured = std::env::var("MAIL_GOL_ALLOWED_ORIGINS").unwrap_or_default();
+    let app_url = std::env::var("APP_URL").unwrap_or_default();
+    for raw in configured
+        .split(',')
+        .chain(std::iter::once(app_url.as_str()))
+    {
+        let origin = raw.trim().trim_end_matches('/');
+        if !origin.is_empty() && !origins.iter().any(|o| o == origin) {
+            origins.push(origin.to_owned());
+        }
+    }
+    origins
 }
