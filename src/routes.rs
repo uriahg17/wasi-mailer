@@ -1819,5 +1819,17 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
+    // GET /login (alias for sign-in page)
+    let s = Arc::clone(&state);
+    let router = router.get("/login", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if authenticate(&s, &req).await.is_ok() {
+                return Redirect::found("/inbox").into_response();
+            }
+            Html(render_login_page(None)).into_response()
+        }
+    })?;
+
     Ok(router)
 }
