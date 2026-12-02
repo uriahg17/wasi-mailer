@@ -1062,11 +1062,14 @@ body.ai-open.ai-expanded .page-pane {
 .email-body a { color: var(--accent-text); text-decoration: underline; }
 .email-body p { margin: 0 0 12px; }
 .email-body pre {
+  max-width: 100%;
   background: var(--elevated);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 12px 14px;
   overflow-x: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   font-family: var(--font-mono);
   font-size: 12.5px;
   color: var(--text);
@@ -2047,6 +2050,18 @@ body:not(.crm-inspector-open) .crm-layout { grid-template-columns: 204px minmax(
   outline: none;
 }
 .input:focus, .textarea:focus, .select:focus { border-color: var(--accent); }
+input[type="file"] { max-width: 100%; color: var(--text-2); font: inherit; }
+input[type="file"]::file-selector-button {
+  margin-right: 10px;
+  padding: 5px 10px;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--surface);
+  color: var(--text-2);
+  font: inherit;
+  cursor: pointer;
+}
+input[type="file"]::file-selector-button:hover { background: var(--hover); color: var(--text); }
 .textarea { min-height: 150px; resize: vertical; }
 .pill-btn {
   display: inline-flex;
@@ -2709,6 +2724,7 @@ body:not(.crm-inspector-open) .crm-layout { grid-template-columns: 204px minmax(
 .drive-select { position: absolute; z-index: 2; top: 10px; left: 10px; }
 .drive-list-row .drive-select { position: static; }
 .drive-bulk-bar { position: sticky; top: 8px; z-index: 4; display: flex; align-items: center; gap: 8px; width: fit-content; margin: 10px 0; padding: 7px 10px; border: 1px solid var(--border-strong); border-radius: 12px; background: var(--surface); box-shadow: var(--shadow-sm); }
+.drive-bulk-bar[hidden] { display: none; }
 .drive-upload-progress { position: fixed; right: 20px; bottom: 20px; z-index: 80; width: min(360px, calc(100vw - 40px)); padding: 14px; border: 1px solid var(--border); border-radius: 12px; background: var(--surface); box-shadow: var(--shadow-md); }
 .drive-upload-progress progress { width: 100%; }
 .drive-upload-row { padding: 6px 0; }
@@ -2731,6 +2747,6 @@ body:not(.crm-inspector-open) .crm-layout { grid-template-columns: 204px minmax(
 .public-share-text-preview { max-height: min(60vh, 520px); overflow: auto; margin: 18px 0; padding: 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2); color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; font-family: ui-monospace, monospace; font-size: 12px; line-height: 1.5; }
 .public-share-page form { display: grid; gap: 12px; max-width: 360px; margin-top: 20px; }
 @media (max-width: 700px) {
-  .drive-bulk-bar { position: fixed; right: 12px; bottom: 12px; left: 12px; justify-content: space-between; width: auto; }
+  .drive-bulk-bar { position: fixed; top: auto; right: 12px; bottom: 12px; left: 12px; justify-content: space-between; width: auto; }
   .drive-upload-progress { right: 12px; bottom: 70px; left: 12px; width: auto; }
 }

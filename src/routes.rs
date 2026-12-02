@@ -14227,9 +14227,27 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 };
                 format!(r#"{preview}<a href="/s/{token}/download">Download</a>"#)
             };
-            Html(format!(r#"<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width"><title>{title} · Shared file</title><link rel="stylesheet" href="/static/app.css"><main class="public-share-page"><h1>{title}</h1><p>{size}</p>{body}</main></html>"#,
+            Html(format!(
+                r#"<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>{title} · Shared file</title>
+  <link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+  <main class="public-share-page">
+    <h1>{title}</h1>
+    <p>{size}</p>
+    {body}
+  </main>
+  <script src="/static/app.js" defer></script>
+</body>
+</html>"#,
                 size = crate::views::shell::format_bytes(share.file.size_bytes),
-            )).into_response()
+            ))
+            .into_response()
         }
     })?;
 
