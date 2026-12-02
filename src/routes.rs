@@ -296,7 +296,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
-    // GET /static/app.css (cached for instant transitions)
+    // GET /static/app.css (content-hashed ?v= in HTML; no-cache prevents stale styles)
     let router = router.get("/static/app.css", |_req| async {
         let mut resp = Binary {
             content_type: "text/css; charset=utf-8".to_owned(),
@@ -304,11 +304,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             content_disposition: None,
         }
         .into_response();
-        append_header(&mut resp, header::CACHE_CONTROL, "public, max-age=3600");
+        append_header(&mut resp, header::CACHE_CONTROL, "no-cache");
         resp
     })?;
 
-    // GET /static/app.js (cached for instant transitions)
+    // GET /static/app.js (content-hashed ?v= in HTML; no-cache prevents stale runtime)
     let router = router.get("/static/app.js", |_req| async {
         let mut resp = Binary {
             content_type: "application/javascript; charset=utf-8".to_owned(),
@@ -316,7 +316,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             content_disposition: None,
         }
         .into_response();
-        append_header(&mut resp, header::CACHE_CONTROL, "public, max-age=3600");
+        append_header(&mut resp, header::CACHE_CONTROL, "no-cache");
         resp
     })?;
 

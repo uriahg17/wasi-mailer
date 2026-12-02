@@ -160,6 +160,18 @@ fn render_modals() -> &'static str {
 "##
 }
 
+fn asset_version() -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in include_bytes!("../static/app.css")
+        .iter()
+        .chain(include_bytes!("../static/app.js").iter())
+    {
+        h ^= u64::from(*b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    h
+}
+
 fn brand_logo_img(branding: Option<&DomainBranding>) -> String {
     match branding
         .and_then(|b| b.logo_url.as_deref())
@@ -259,6 +271,7 @@ fn render_shell_page(
     };
 
     let nav_active = |k: &str| if ctx.active_nav == k { " active" } else { "" };
+    let ver = asset_version();
 
     format!(
         r#"<!doctype html>
@@ -267,7 +280,7 @@ fn render_shell_page(
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>{title} — {brand}</title>
-  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/app.css?v={ver}">
   {brand_css}
 </head>
 <body data-mailbox-id="{mb_id}" data-mailbox-address="{mb_label}">
@@ -323,7 +336,7 @@ fn render_shell_page(
     <a class="{m_more}" href="/settings">More</a>
   </nav>
   {modals}
-  <script src="/static/app.js" defer></script>
+  <script src="/static/app.js?v={ver}" defer></script>
 </body>
 </html>"#,
         title = encode_text(page_title),
@@ -350,6 +363,7 @@ pub fn render_login_page(error: Option<&str>, branding: Option<&DomainBranding>)
         ),
         None => String::new(),
     };
+    let ver = asset_version();
     format!(
         r#"<!doctype html>
 <html lang="en">
@@ -357,7 +371,7 @@ pub fn render_login_page(error: Option<&str>, branding: Option<&DomainBranding>)
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>Sign in — {brand}</title>
-  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/app.css?v={ver}">
   {brand_css}
 </head>
 <body>
@@ -385,7 +399,7 @@ pub fn render_login_page(error: Option<&str>, branding: Option<&DomainBranding>)
       </div>
     </div>
   </main>
-  <script src="/static/app.js" defer></script>
+  <script src="/static/app.js?v={ver}" defer></script>
 </body>
 </html>"#,
         brand = encode_text(brand),

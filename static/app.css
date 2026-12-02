@@ -1013,7 +1013,7 @@ mark { background: var(--accent-soft); color: var(--accent); padding: 0 2px; bor
 .cal-month-title { margin: 0; font-size: var(--text-base); font-weight: 700; letter-spacing: -0.01em; }
 .cal-weekdays {
   display: grid;
-  grid-template-columns: repeat(7, 1fr);
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   border-bottom: 1px solid var(--border);
   background: var(--elevated);
 }
@@ -1028,9 +1028,11 @@ mark { background: var(--accent-soft); color: var(--accent); padding: 0 2px; bor
 }
 .cal-month-grid {
   display: grid;
-  grid-template-columns: repeat(7, 1fr);
+  grid-template-columns: repeat(7, minmax(0, 1fr));
 }
 .cal-day {
+  min-width: 0;
+  overflow: hidden;
   min-height: 92px;
   padding: 6px;
   border-right: 1px solid var(--border);
