@@ -175,7 +175,7 @@ fn render_message_rows(
                 is_starred = if m.is_starred { "1" } else { "0" },
             )
         } else {
-            String::new()
+            r#"<span class="star-slot" aria-hidden="true"></span>"#.to_owned()
         };
         let delivery_chip = if m.folder_slug == "sent" {
             delivery_status_chip(m, false)
