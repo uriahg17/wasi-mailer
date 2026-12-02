@@ -154,7 +154,7 @@ async fn evaluate_routing_rules(
         .query(
             "SELECT match_field, match_value, action, action_value
              FROM routing_rules
-             WHERE enabled = 1
+             WHERE enabled = TRUE
                AND (mailbox_id = ? OR (mailbox_id IS NULL AND domain_id = ?))
              ORDER BY priority ASC, id ASC",
             &[SqlValue::from(mailbox_id), SqlValue::from(domain_id)],
@@ -254,7 +254,10 @@ pub async fn process_inbound_job_with_transport(
             &[SqlValue::from(job.idempotency_key.as_str())],
         )
         .await?
-        && existing.text("status")? == "processed"
+        && matches!(
+            existing.text("status")?.as_str(),
+            "processed" | "rejected" | "forward_intent"
+        )
     {
         return Ok(QueueOutcome::Ack);
     }
@@ -291,25 +294,9 @@ pub async fn process_inbound_job_with_transport(
         });
     };
 
-    // 4. Resolve destination mailbox by envelope_to
-    let Some(mb_row) = db
-        .query_one(
-            "SELECT id, domain_id FROM mailboxes WHERE lower(address) = ?",
-            &[SqlValue::from(job.envelope_to.to_ascii_lowercase())],
-        )
-        .await?
-    else {
-        record_event(db, job, "dead_letter", Some("unknown recipient mailbox")).await?;
-        return Ok(QueueOutcome::DeadLetter {
-            reason: format!("unknown recipient mailbox `{}`", job.envelope_to),
-        });
-    };
-    let mailbox_id = mb_row.text("id")?;
-    let domain_id = mb_row.text("domain_id")?;
-
     let (sender_name, sender_address) = parsed
         .from()
-        .and_then(|a| a.first())
+        .and_then(|addresses| addresses.first())
         .map(|addr| {
             let email = addr
                 .address()
@@ -322,6 +309,64 @@ pub async fn process_inbound_job_with_transport(
             (name, email)
         })
         .unwrap_or_else(|| (job.envelope_from.clone(), job.envelope_from.clone()));
+
+    // 4. Apply domain reject rules, exact mailbox/alias delivery, then catch-all fallback.
+    let routing = crate::routing::evaluate(db, &sender_address, &job.envelope_to).await?;
+    match routing.decision.as_str() {
+        "reject" => {
+            let detail = routing.matched_rule.as_deref().unwrap_or("reject rule");
+            record_event(db, job, "rejected", Some(detail)).await?;
+            return Ok(QueueOutcome::Ack);
+        }
+        "forward" => {
+            let intent = format!(
+                "rule={};to={}",
+                routing.matched_rule.as_deref().unwrap_or("unknown"),
+                routing.forward_to.as_deref().unwrap_or("")
+            );
+            record_event(db, job, "forward_intent", Some(&intent)).await?;
+            return Ok(QueueOutcome::Ack);
+        }
+        "deliver" => {}
+        _ => {
+            record_event(db, job, "dead_letter", Some("unknown recipient mailbox")).await?;
+            return Ok(QueueOutcome::DeadLetter {
+                reason: format!("unknown recipient mailbox `{}`", job.envelope_to),
+            });
+        }
+    }
+    let Some(routed_mailbox_id) = routing.mailbox_id.as_deref() else {
+        record_event(
+            db,
+            job,
+            "dead_letter",
+            Some("routing decision has no destination"),
+        )
+        .await?;
+        return Ok(QueueOutcome::DeadLetter {
+            reason: "routing decision has no destination".to_owned(),
+        });
+    };
+    let Some(mb_row) = db
+        .query_one(
+            "SELECT id, domain_id FROM mailboxes WHERE id = ?",
+            &[SqlValue::from(routed_mailbox_id)],
+        )
+        .await?
+    else {
+        record_event(
+            db,
+            job,
+            "dead_letter",
+            Some("routed mailbox no longer exists"),
+        )
+        .await?;
+        return Ok(QueueOutcome::DeadLetter {
+            reason: "routed mailbox no longer exists".to_owned(),
+        });
+    };
+    let mailbox_id = mb_row.text("id")?;
+    let domain_id = mb_row.text("domain_id")?;
 
     let subject = parsed.subject().unwrap_or("(no subject)").to_owned();
     let rfc_message_id = parsed

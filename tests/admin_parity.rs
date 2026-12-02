@@ -14,7 +14,7 @@ use gol::rate_limit::MemoryRateLimiter;
 use gol::realtime::MemoryEventBus;
 use gol::storage::{MemoryObjectStore, ObjectStore};
 use gol::testing::TestApp;
-use http::StatusCode;
+use http::{Method, StatusCode};
 use mail_gol::inbound::{InboundJob, process_inbound_job};
 use mail_gol::routes::{AppState, Clock, build_router};
 use mail_gol::schema::MIGRATIONS;
@@ -59,15 +59,19 @@ async fn setup() -> (TestApp, Arc<SqliteDatabase>, Arc<MemoryObjectStore>) {
     )
 }
 
+async fn login(app: &TestApp, email: &str) -> String {
+    login_with_password(app, email, DEMO_PASSWORD).await
+}
+
 #[expect(
     clippy::expect_used,
     reason = "test fixture failures need contextual diagnostics"
 )]
-async fn login(app: &TestApp, email: &str) -> String {
+async fn login_with_password(app: &TestApp, email: &str, password: &str) -> String {
     let response = app
         .post_json(
             "/api/auth/login",
-            &serde_json::json!({"email": email, "password": DEMO_PASSWORD}),
+            &serde_json::json!({"email": email, "password": password}),
             &[],
         )
         .await;
@@ -243,4 +247,895 @@ async fn general_policy_blocks_oversize_mail_and_flagged_attachments() {
         )
         .await;
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "test fixture failures need contextual diagnostics"
+)]
+async fn account_admin_lifecycle_is_scoped_audited_and_seeds_timezone() {
+    let (app, db, _) = setup().await;
+    let alice = login(&app, DEMO_ALICE_EMAIL).await;
+    let bob = login(&app, DEMO_BOB_EMAIL).await;
+    let origin = "http://localhost:8787";
+    assert_eq!(
+        app.get("/api/admin/accounts", &[("cookie", &bob)])
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.get("/api/admin/accounts/usr_bob", &[("cookie", &bob)])
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.put_json(
+            "/api/admin/accounts/usr_bob/profile",
+            &serde_json::json!({"display_name":"Bob","email":"bob@example.test","role":"member"}),
+            &[("cookie", &bob), ("origin", origin)],
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.post_json(
+            "/api/admin/accounts/primary",
+            &serde_json::json!({"user_id":"usr_alice"}),
+            &[("cookie", &bob), ("origin", origin)],
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let settings = serde_json::json!({
+        "workspace_name":"Example Mail", "app_url":"https://mail.example.test",
+        "signup_mode":"closed", "trash_retention_days":14,
+        "max_message_size_mb":25, "blocked_attachment_extensions":[],
+        "default_timezone":"Europe/Paris"
+    });
+    assert_eq!(
+        app.put_json(
+            "/api/admin/general",
+            &settings,
+            &[("cookie", &alice), ("origin", origin)]
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let created = app
+        .post_json(
+            "/api/admin/users",
+            &serde_json::json!({
+                "email":"temporary-admin@example.test",
+                "display_name":"Temporary Admin",
+                "role":"admin",
+                "password":"demo-password-123",
+                "domain_id":"dom_demo"
+            }),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created_body: serde_json::Value =
+        serde_json::from_slice(created.body()).expect("created account response");
+    let id = created_body["user"]["id"].as_str().expect("user id");
+    let mailbox_id = created_body["mailbox_id"].as_str().expect("mailbox id");
+    let prefs = db
+        .query_one(
+            "SELECT prefs_json FROM user_preferences WHERE user_id = ?",
+            &[gol::db::SqlValue::from(id)],
+        )
+        .await
+        .expect("preferences query")
+        .expect("seeded preferences");
+    let prefs: serde_json::Value =
+        serde_json::from_str(&prefs.text("prefs_json").expect("preference json"))
+            .expect("valid preference JSON");
+    assert_eq!(prefs["time_zone"], "Europe/Paris");
+
+    let detail = app
+        .get(&format!("/api/admin/accounts/{id}"), &[("cookie", &alice)])
+        .await;
+    assert_eq!(detail.status(), StatusCode::OK);
+    for suffix in ["", "/mailboxes", "/password", "/permissions"] {
+        let page = app
+            .get(&format!("/accounts/{id}{suffix}"), &[("cookie", &alice)])
+            .await;
+        assert_eq!(page.status(), StatusCode::OK, "account page {suffix}");
+    }
+
+    let profile = app
+        .put_json(
+            &format!("/api/admin/accounts/{id}/profile"),
+            &serde_json::json!({
+                "display_name":"Temporary Admin Updated",
+                "email":"temporary-admin@example.test",
+                "role":"admin"
+            }),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(profile.status(), StatusCode::OK);
+    let grant = app
+        .post_json(
+            &format!("/api/admin/accounts/{id}/mailboxes"),
+            &serde_json::json!({"mailbox_id":"mb_team","permission":"read_only"}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(grant.status(), StatusCode::OK);
+    let access = app
+        .get(
+            &format!("/api/admin/accounts/{id}/mailboxes"),
+            &[("cookie", &alice)],
+        )
+        .await;
+    assert_eq!(access.status(), StatusCode::OK);
+    let access: serde_json::Value = serde_json::from_slice(access.body()).expect("mailbox access");
+    assert!(
+        access["mailboxes"]
+            .as_array()
+            .expect("mailbox list")
+            .iter()
+            .any(|mailbox| mailbox["id"] == "mb_team" && mailbox["permission"] == "read_only")
+    );
+    let revoke = app
+        .delete(
+            &format!("/api/admin/accounts/{id}/mailboxes/mb_team"),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(revoke.status(), StatusCode::OK);
+
+    let permissions = app
+        .put_json(
+            &format!("/api/admin/accounts/{id}/permissions"),
+            &serde_json::json!({"permissions":["manage_mailboxes","manage_routing"]}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(permissions.status(), StatusCode::OK);
+    let temporary_session = login(&app, "temporary-admin@example.test").await;
+    let password = app
+        .put_json(
+            &format!("/api/admin/accounts/{id}/password"),
+            &serde_json::json!({"password":"temporary-password-456"}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(password.status(), StatusCode::OK);
+    assert!(
+        db.query_one(
+            "SELECT id FROM sessions WHERE user_id = ?",
+            &[gol::db::SqlValue::from(id)],
+        )
+        .await
+        .expect("session query")
+        .is_none()
+    );
+    assert_eq!(
+        app.get("/api/auth/me", &[("cookie", &temporary_session)])
+            .await
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+
+    let transfer = app
+        .post_json(
+            "/api/admin/accounts/primary",
+            &serde_json::json!({"user_id":id}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(transfer.status(), StatusCode::OK);
+    assert_eq!(
+        app.post_json(
+            "/api/admin/accounts/primary",
+            &serde_json::json!({"user_id":"usr_alice"}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN,
+        "a non-primary administrator cannot transfer ownership"
+    );
+    let new_primary = login_with_password(
+        &app,
+        "temporary-admin@example.test",
+        "temporary-password-456",
+    )
+    .await;
+    let transfer_back = app
+        .post_json(
+            "/api/admin/accounts/primary",
+            &serde_json::json!({"user_id":"usr_alice"}),
+            &[("cookie", &new_primary), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(transfer_back.status(), StatusCode::OK);
+    for role in ["member", "admin"] {
+        let role_update = app
+            .put_json(
+                &format!("/api/admin/accounts/{id}/profile"),
+                &serde_json::json!({
+                    "display_name":"Temporary Admin Updated",
+                    "email":"temporary-admin@example.test",
+                    "role":role
+                }),
+                &[("cookie", &alice), ("origin", origin)],
+            )
+            .await;
+        assert_eq!(role_update.status(), StatusCode::OK);
+    }
+
+    let disable = app
+        .put_json(
+            &format!("/api/admin/accounts/{id}/status"),
+            &serde_json::json!({"disabled":true}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(disable.status(), StatusCode::OK);
+    let enable = app
+        .put_json(
+            &format!("/api/admin/accounts/{id}/status"),
+            &serde_json::json!({"disabled":false}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(enable.status(), StatusCode::OK);
+    let delete = app
+        .delete(
+            &format!("/api/admin/accounts/{id}"),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(delete.status(), StatusCode::OK);
+    assert_eq!(
+        app.post_json(
+            "/api/admin/mailboxes/mb_team/access",
+            &serde_json::json!({"user_id":id,"permission":"read_only"}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await
+        .status(),
+        StatusCode::NOT_FOUND,
+        "deleted accounts cannot receive new mailbox grants"
+    );
+    assert_eq!(
+        app.post_json(
+            "/api/auth/login",
+            &serde_json::json!({"email":"temporary-admin@example.test","password":"temporary-password-456"}),
+            &[],
+        ).await.status(),
+        StatusCode::UNAUTHORIZED,
+        "soft-deleted users cannot log in"
+    );
+    let restore = app
+        .post_json(
+            &format!("/api/admin/accounts/{id}/restore"),
+            &serde_json::json!({}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(restore.status(), StatusCode::OK);
+    assert!(!mailbox_id.is_empty());
+    let audits = db
+        .query_one(
+            "SELECT COUNT(*) AS count FROM audit_logs WHERE action LIKE 'admin.account.%'",
+            &[],
+        )
+        .await
+        .expect("audit count")
+        .expect("audit aggregate");
+    assert!(audits.i64("count").expect("audit count") >= 8);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "test fixture failures need contextual diagnostics"
+)]
+async fn mailbox_admin_requires_typed_delete_and_audits_mutations() {
+    let (app, db, _) = setup().await;
+    let alice = login(&app, DEMO_ALICE_EMAIL).await;
+    let bob = login(&app, DEMO_BOB_EMAIL).await;
+    let origin = "http://localhost:8787";
+    assert_eq!(
+        app.get("/api/admin/mailboxes", &[("cookie", &bob)])
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.post_json(
+            "/api/admin/mailboxes",
+            &serde_json::json!({
+                "local_part":"ops",
+                "domain_id":"dom_demo",
+                "owner_id":"usr_alice",
+                "display_name":"Operations"
+            }),
+            &[("cookie", &bob), ("origin", origin)],
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.get("/api/admin/mailboxes/mb_alice", &[("cookie", &bob)])
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.post_json(
+            "/api/admin/mailboxes/mb_alice/aliases",
+            &serde_json::json!({"address":"other@example.test"}),
+            &[("cookie", &bob), ("origin", origin)],
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.put_json(
+            "/api/admin/mailboxes/mb_alice/catch-all",
+            &serde_json::json!({"enabled":true}),
+            &[("cookie", &bob), ("origin", origin)],
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let created = app
+        .post_json(
+            "/api/admin/mailboxes",
+            &serde_json::json!({
+                "local_part":"ops",
+                "domain_id":"dom_demo",
+                "owner_id":"usr_alice",
+                "display_name":"Operations"
+            }),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: serde_json::Value =
+        serde_json::from_slice(created.body()).expect("mailbox response");
+    let id = created["id"].as_str().expect("mailbox id");
+    assert_eq!(created["address"], "ops@example.test");
+    let initial_folders = db
+        .query_one(
+            "SELECT COUNT(*) AS count FROM folders WHERE mailbox_id = ? AND slug = 'inbox'",
+            &[gol::db::SqlValue::from(id)],
+        )
+        .await
+        .expect("new mailbox folder query")
+        .expect("folder count");
+    assert_eq!(initial_folders.i64("count").expect("folder count"), 1);
+    assert_eq!(
+        app.post_json(
+            "/api/admin/mailboxes",
+            &serde_json::json!({
+                "local_part":"OPS",
+                "domain_id":"dom_demo",
+                "owner_id":"usr_alice",
+                "display_name":"Duplicate Operations"
+            }),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await
+        .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert_eq!(
+        app.get("/mailboxes", &[("cookie", &alice)]).await.status(),
+        StatusCode::OK
+    );
+    assert_eq!(
+        app.get(&format!("/mailboxes/{id}"), &[("cookie", &alice)])
+            .await
+            .status(),
+        StatusCode::OK
+    );
+    let alias = app
+        .post_json(
+            &format!("/api/admin/mailboxes/{id}/aliases"),
+            &serde_json::json!({"address":"operations@example.test","display_name":"Operations Alias"}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(alias.status(), StatusCode::OK);
+    let alias: serde_json::Value = serde_json::from_slice(alias.body()).expect("alias response");
+    let alias_id = alias["id"].as_str().expect("alias id");
+    assert_eq!(
+        app.post_json(
+            &format!("/api/admin/mailboxes/{id}/aliases"),
+            &serde_json::json!({"address":"OPERATIONS@example.test","display_name":"Duplicate Alias"}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await
+        .status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    let acl = app
+        .post_json(
+            &format!("/api/admin/mailboxes/{id}/access"),
+            &serde_json::json!({"user_id":"usr_bob","permission":"read_only"}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(acl.status(), StatusCode::OK);
+    let catch_all = app
+        .put_json(
+            &format!("/api/admin/mailboxes/{id}/catch-all"),
+            &serde_json::json!({"enabled":true}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(catch_all.status(), StatusCode::OK);
+    let detail = app
+        .get(&format!("/api/admin/mailboxes/{id}"), &[("cookie", &alice)])
+        .await;
+    let detail: serde_json::Value = serde_json::from_slice(detail.body()).expect("mailbox detail");
+    assert_eq!(detail["mailbox"]["catch_all"], true);
+    assert_eq!(detail["mailbox"]["is_shared"], true);
+    assert_eq!(detail["aliases"][0]["address"], "operations@example.test");
+    assert!(
+        detail["members"]
+            .as_array()
+            .expect("members")
+            .iter()
+            .any(|member| member["user_id"] == "usr_bob")
+    );
+    let revoke_acl = app
+        .delete(
+            &format!("/api/admin/mailboxes/{id}/access/usr_bob"),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(revoke_acl.status(), StatusCode::OK);
+    let sharing = db
+        .query_one(
+            "SELECT is_shared FROM mailboxes WHERE id = ?",
+            &[gol::db::SqlValue::from(id)],
+        )
+        .await
+        .expect("mailbox sharing query")
+        .expect("mailbox sharing row");
+    assert!(!sharing.bool("is_shared").expect("shared flag"));
+
+    let alias_delete = app
+        .delete(
+            &format!("/api/admin/mailboxes/{id}/aliases/{alias_id}"),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(alias_delete.status(), StatusCode::OK);
+    let missing_confirmation = app
+        .delete(
+            &format!("/api/admin/mailboxes/{id}"),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(
+        missing_confirmation.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
+    assert!(
+        db.query_one(
+            "SELECT id FROM mailboxes WHERE id = ?",
+            &[gol::db::SqlValue::from(id)],
+        )
+        .await
+        .expect("mailbox query")
+        .is_some()
+    );
+    let mismatch = app
+        .request(
+            Method::DELETE,
+            &format!("/api/admin/mailboxes/{id}"),
+            &[
+                ("cookie", &alice),
+                ("origin", origin),
+                ("content-type", "application/json"),
+            ],
+            Bytes::from_static(br#"{"confirm_address":"wrong@example.test"}"#),
+        )
+        .await;
+    assert_eq!(mismatch.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let request_body = serde_json::to_vec(&serde_json::json!({
+        "confirm_address":"ops@example.test"
+    }))
+    .expect("delete body");
+    let delete = app
+        .request(
+            Method::DELETE,
+            &format!("/api/admin/mailboxes/{id}"),
+            &[
+                ("cookie", &alice),
+                ("origin", origin),
+                ("content-type", "application/json"),
+            ],
+            Bytes::from(request_body),
+        )
+        .await;
+    assert_eq!(delete.status(), StatusCode::OK);
+    let audit = db
+        .query_one(
+            "SELECT COUNT(*) AS count FROM audit_logs WHERE action LIKE 'admin.mailbox.%'",
+            &[],
+        )
+        .await
+        .expect("mailbox audit")
+        .expect("audit aggregate");
+    assert!(audit.i64("count").expect("audit count") >= 4);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "test fixture failures need contextual diagnostics"
+)]
+async fn routing_reject_exact_alias_and_catch_all_phases_are_ordered() {
+    let (app, db, store) = setup().await;
+    let alice = login(&app, DEMO_ALICE_EMAIL).await;
+    let bob = login(&app, DEMO_BOB_EMAIL).await;
+    let origin = "http://localhost:8787";
+    let forbidden = app
+        .post_json(
+            "/api/admin/routing/test",
+            &serde_json::json!({"from":"sender@external.test","to":"alice@example.test"}),
+            &[("cookie", &bob), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        app.get(
+            "/api/admin/routing/rules?domain_id=dom_demo",
+            &[("cookie", &bob)]
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        app.get("/routing", &[("cookie", &alice)]).await.status(),
+        StatusCode::OK
+    );
+
+    let alias = app
+        .post_json(
+            "/api/admin/mailboxes/mb_bob/aliases",
+            &serde_json::json!({"address":"bob-route@example.test","display_name":"Bob Route"}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(alias.status(), StatusCode::OK);
+    let catch_all = app
+        .put_json(
+            "/api/admin/mailboxes/mb_team/catch-all",
+            &serde_json::json!({"enabled":true}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(catch_all.status(), StatusCode::OK);
+
+    let reject_oldest = app
+        .post_json(
+            "/api/admin/routing/rules",
+            &serde_json::json!({
+                "domain_id":"dom_demo", "phase":"reject", "match_field":"recipient",
+                "match_value":"*", "action":"reject", "priority":50, "enabled":true
+            }),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(reject_oldest.status(), StatusCode::OK);
+    let reject_newer = app
+        .post_json(
+            "/api/admin/routing/rules",
+            &serde_json::json!({
+                "domain_id":"dom_demo", "phase":"reject", "match_field":"recipient",
+                "match_value":"alice@example.test", "action":"reject", "priority":50, "enabled":true
+            }),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(reject_newer.status(), StatusCode::OK);
+    let reject_newer: serde_json::Value =
+        serde_json::from_slice(reject_newer.body()).expect("routing rule");
+    let oldest_rule: serde_json::Value =
+        serde_json::from_slice(reject_oldest.body()).expect("routing rule");
+    let reject_high_priority = app
+        .post_json(
+            "/api/admin/routing/rules",
+            &serde_json::json!({
+                "domain_id":"dom_demo", "phase":"reject", "match_field":"sender",
+                "match_value":"sender@external.test", "action":"reject", "priority":75, "enabled":true
+            }),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(reject_high_priority.status(), StatusCode::OK);
+    let reject_high_priority: serde_json::Value =
+        serde_json::from_slice(reject_high_priority.body()).expect("routing rule");
+
+    let add_forward = app
+        .post_json(
+            "/api/admin/routing/rules",
+            &serde_json::json!({
+                "domain_id":"dom_demo", "phase":"fallback", "match_field":"recipient",
+                "match_value":"forward@example.test", "action":"forward",
+                "action_value":"external@destination.test", "priority":100
+            }),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(add_forward.status(), StatusCode::OK);
+    let add_store = app
+        .post_json(
+            "/api/admin/routing/rules",
+            &serde_json::json!({
+                "domain_id":"dom_demo", "phase":"fallback", "match_field":"recipient",
+                "match_value":"store@example.test", "action":"store",
+                "mailbox_id":"mb_bob", "priority":90
+            }),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(add_store.status(), StatusCode::OK);
+
+    // These recipients deliberately match reject rules, so remove those after checking rule ordering below.
+    let check_reject = app
+        .post_json(
+            "/api/admin/routing/test",
+            &serde_json::json!({"from":"sender@external.test","to":"alice@example.test"}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(check_reject.status(), StatusCode::OK);
+    let check_reject: serde_json::Value =
+        serde_json::from_slice(check_reject.body()).expect("routing test response");
+    assert_eq!(check_reject["decision"], "reject");
+    assert_eq!(check_reject["matched_rule"], reject_high_priority["id"]);
+    assert_ne!(check_reject["matched_rule"], oldest_rule["id"]);
+    assert_eq!(
+        app.delete(
+            &format!(
+                "/api/admin/routing/rules/{}",
+                reject_high_priority["id"].as_str().expect("rule id")
+            ),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
+    let check_oldest = app
+        .post_json(
+            "/api/admin/routing/test",
+            &serde_json::json!({"from":"sender@external.test","to":"alice@example.test"}),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    let check_oldest: serde_json::Value =
+        serde_json::from_slice(check_oldest.body()).expect("routing test response");
+    assert_eq!(check_oldest["matched_rule"], oldest_rule["id"]);
+    assert_ne!(check_oldest["matched_rule"], reject_newer["id"]);
+
+    for rule_id in [
+        oldest_rule["id"].as_str().expect("rule id"),
+        reject_newer["id"].as_str().expect("rule id"),
+    ] {
+        assert_eq!(
+            app.delete(
+                &format!("/api/admin/routing/rules/{rule_id}"),
+                &[("cookie", &alice), ("origin", origin)],
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+    }
+
+    let route_app = &app;
+    let route_cookie = alice.as_str();
+    let route_origin = origin;
+    let route_test = |to: &'static str| async move {
+        route_app
+            .post_json(
+                "/api/admin/routing/test",
+                &serde_json::json!({"from":"sender@external.test","to":to}),
+                &[("cookie", route_cookie), ("origin", route_origin)],
+            )
+            .await
+    };
+    let exact = route_test("alice@example.test").await;
+    let exact: serde_json::Value = serde_json::from_slice(exact.body()).expect("exact route");
+    assert_eq!(exact["decision"], "deliver");
+    assert_eq!(exact["mailbox_id"], "mb_alice");
+    assert_eq!(exact["matched_by"], "mailbox");
+    let alias = route_test("bob-route@example.test").await;
+    let alias: serde_json::Value = serde_json::from_slice(alias.body()).expect("alias route");
+    assert_eq!(alias["decision"], "deliver");
+    assert_eq!(alias["mailbox_id"], "mb_bob");
+    assert_eq!(alias["matched_by"], "alias");
+    let catch_all = route_test("unmatched@example.test").await;
+    let catch_all: serde_json::Value =
+        serde_json::from_slice(catch_all.body()).expect("catch-all route");
+    assert_eq!(catch_all["decision"], "deliver");
+    assert_eq!(catch_all["mailbox_id"], "mb_team");
+    assert_eq!(catch_all["matched_by"], "catch_all");
+    let forward = route_test("forward@example.test").await;
+    let forward: serde_json::Value = serde_json::from_slice(forward.body()).expect("forward route");
+    assert_eq!(forward["decision"], "forward");
+    assert_eq!(forward["forward_to"], "external@destination.test");
+    let store_decision = route_test("store@example.test").await;
+    let store_decision: serde_json::Value =
+        serde_json::from_slice(store_decision.body()).expect("store route");
+    assert_eq!(store_decision["decision"], "deliver");
+    assert_eq!(store_decision["mailbox_id"], "mb_bob");
+    assert_eq!(store_decision["matched_by"], "fallback_rule");
+
+    for (key, recipient, expected_mailbox, message_id) in [
+        (
+            "route-exact",
+            "alice@example.test",
+            "mb_alice",
+            "route-exact@example.test",
+        ),
+        (
+            "route-alias",
+            "bob-route@example.test",
+            "mb_bob",
+            "route-alias@example.test",
+        ),
+        (
+            "route-catch-all",
+            "unknown@example.test",
+            "mb_team",
+            "route-catch-all@example.test",
+        ),
+    ] {
+        let raw = format!(
+            "From: Sender <sender@external.test>\r\nTo: {recipient}\r\nSubject: Route integration\r\nMessage-ID: <{message_id}>\r\n\r\nbody\r\n"
+        );
+        let storage_key = format!("inbound/{key}.eml");
+        store
+            .put(&storage_key, Bytes::from(raw), Some("message/rfc822"))
+            .await
+            .expect("store inbound route fixture");
+        let job = InboundJob {
+            idempotency_key: key.to_owned(),
+            envelope_from: "sender@external.test".to_owned(),
+            envelope_to: recipient.to_owned(),
+            raw_storage_key: storage_key,
+            received_at: 1_764_700_100,
+        };
+        assert!(matches!(
+            process_inbound_job(db.as_ref(), store.as_ref(), &job)
+                .await
+                .expect("process route fixture"),
+            QueueOutcome::Ack
+        ));
+        let stored = db
+            .query_one(
+                "SELECT mailbox_id FROM messages WHERE rfc_message_id = ?",
+                &[gol::db::SqlValue::from(format!("<{message_id}>"))],
+            )
+            .await
+            .expect("inbound result query")
+            .expect("routed message");
+        assert_eq!(
+            stored.text("mailbox_id").expect("mailbox id"),
+            expected_mailbox
+        );
+    }
+    let forward_raw = b"From: Sender <sender@external.test>\r\nTo: forward@example.test\r\nSubject: Forward intent\r\nMessage-ID: <forward-intent@example.test>\r\n\r\nbody\r\n";
+    store
+        .put(
+            "inbound/forward-intent.eml",
+            Bytes::from_static(forward_raw),
+            Some("message/rfc822"),
+        )
+        .await
+        .expect("store forward fixture");
+    let forward_job = InboundJob {
+        idempotency_key: "route-forward-intent".to_owned(),
+        envelope_from: "sender@external.test".to_owned(),
+        envelope_to: "forward@example.test".to_owned(),
+        raw_storage_key: "inbound/forward-intent.eml".to_owned(),
+        received_at: 1_764_700_101,
+    };
+    assert!(matches!(
+        process_inbound_job(db.as_ref(), store.as_ref(), &forward_job)
+            .await
+            .expect("record forward intent"),
+        QueueOutcome::Ack
+    ));
+    let event = db
+        .query_one(
+            "SELECT status, last_error FROM inbound_events WHERE idempotency_key = ?",
+            &[gol::db::SqlValue::from("route-forward-intent")],
+        )
+        .await
+        .expect("forward event query")
+        .expect("forward event");
+    assert_eq!(event.text("status").expect("status"), "forward_intent");
+    assert!(
+        event
+            .text("last_error")
+            .expect("forward intent")
+            .contains("external@destination.test")
+    );
+    assert!(
+        db.query_one(
+            "SELECT id FROM messages WHERE rfc_message_id = '<forward-intent@example.test>'",
+            &[],
+        )
+        .await
+        .expect("forward message query")
+        .is_none()
+    );
+    let reject_rule = app
+        .post_json(
+            "/api/admin/routing/rules",
+            &serde_json::json!({
+                "domain_id":"dom_demo", "phase":"reject", "match_field":"recipient",
+                "match_value":"blocked@example.test", "action":"reject", "priority":200
+            }),
+            &[("cookie", &alice), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(reject_rule.status(), StatusCode::OK);
+    let blocked_raw = b"From: Sender <sender@external.test>\r\nTo: blocked@example.test\r\nSubject: Rejected\r\nMessage-ID: <blocked-route@example.test>\r\n\r\nbody\r\n";
+    store
+        .put(
+            "inbound/rejected-route.eml",
+            Bytes::from_static(blocked_raw),
+            Some("message/rfc822"),
+        )
+        .await
+        .expect("store rejected fixture");
+    let blocked_job = InboundJob {
+        idempotency_key: "route-rejected-event".to_owned(),
+        envelope_from: "sender@external.test".to_owned(),
+        envelope_to: "blocked@example.test".to_owned(),
+        raw_storage_key: "inbound/rejected-route.eml".to_owned(),
+        received_at: 1_764_700_102,
+    };
+    assert!(matches!(
+        process_inbound_job(db.as_ref(), store.as_ref(), &blocked_job)
+            .await
+            .expect("reject inbound"),
+        QueueOutcome::Ack
+    ));
+    let rejected = db
+        .query_one(
+            "SELECT status FROM inbound_events WHERE idempotency_key = ?",
+            &[gol::db::SqlValue::from("route-rejected-event")],
+        )
+        .await
+        .expect("rejected event query")
+        .expect("rejected event");
+    assert_eq!(
+        rejected.text("status").expect("rejected status"),
+        "rejected"
+    );
+    let audits = db
+        .query_one(
+            "SELECT COUNT(*) AS count FROM audit_logs WHERE action LIKE 'admin.routing.rule.%'",
+            &[],
+        )
+        .await
+        .expect("routing audit count")
+        .expect("routing audit aggregate");
+    assert!(audits.i64("count").expect("routing audit count") >= 5);
 }
