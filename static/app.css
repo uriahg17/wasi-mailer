@@ -2049,6 +2049,29 @@ body.ai-expanded .ai-foot-inner {
 }
 
 /* Responsive Tablet (<= 1099px) & Mobile (<= 767px) */
+@media (min-width: 768px) and (max-width: 1099px) {
+  /* Auto-activate mini sidebar on tablet immediately via CSS (zero flash) */
+  body:not(.sidebar-expanded-tablet) .sidebar {
+    width: var(--sidebar-mini-w);
+    padding: 12px 8px 10px;
+    align-items: center;
+  }
+  body:not(.sidebar-expanded-tablet) .sidebar nav { width: 100%; display: flex; flex-direction: column; align-items: center; }
+  body:not(.sidebar-expanded-tablet) .compose-pill { width: 38px; height: 38px; padding: 0; margin: 0 0 14px; align-self: center; justify-content: center; }
+  body:not(.sidebar-expanded-tablet) .compose-pill span { display: none; }
+  body:not(.sidebar-expanded-tablet) .nav-section { width: 28px; height: 1px; padding: 0; margin: 10px auto; background: var(--border-strong); font-size: 0; overflow: hidden; }
+  body:not(.sidebar-expanded-tablet) .nav-list { width: 100%; align-items: center; gap: 4px; }
+  body:not(.sidebar-expanded-tablet) .nav-link { width: 40px; height: 36px; padding: 0; justify-content: center; position: relative; }
+  body:not(.sidebar-expanded-tablet) .nav-link .nav-label { display: none; }
+  body:not(.sidebar-expanded-tablet) .nav-link .nav-badge { position: absolute; top: 2px; right: 2px; margin: 0; min-width: 15px; height: 15px; padding: 0 3px; border-radius: 999px; background: var(--accent); color: #fff; font-size: 9.5px; line-height: 15px; text-align: center; }
+  body:not(.sidebar-expanded-tablet) .sidebar-foot { width: 100%; align-items: center; }
+  body:not(.sidebar-expanded-tablet) .sidebar-acct-chip,
+  body:not(.sidebar-expanded-tablet) .shortcuts-trigger { width: 40px; height: 34px; padding: 0; justify-content: center; }
+  body:not(.sidebar-expanded-tablet) .sidebar-acct-label,
+  body:not(.sidebar-expanded-tablet) .shortcuts-trigger-left span,
+  body:not(.sidebar-expanded-tablet) .shortcuts-trigger .kbd { display: none; }
+}
+
 @media (max-width: 1099px) {
   .topbar-left { min-width: auto; }
   /* Tablet & Mobile Inbox: single-pane list -> click email navigates to full reader */

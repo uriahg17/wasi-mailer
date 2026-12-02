@@ -50,14 +50,18 @@
   function syncViewportMode() {
     const w = window.innerWidth;
     if (w <= 767) {
-      document.body.classList.remove("sidebar-mini");
+      document.body.classList.remove("sidebar-mini", "sidebar-expanded-tablet");
     } else if (w <= 1099) {
       document.body.classList.remove("drawer-open");
-      if (userSidebarPref !== "expanded-tablet") {
+      if (userSidebarPref === "expanded-tablet") {
+        document.body.classList.remove("sidebar-mini");
+        document.body.classList.add("sidebar-expanded-tablet");
+      } else {
         document.body.classList.add("sidebar-mini");
+        document.body.classList.remove("sidebar-expanded-tablet");
       }
     } else {
-      document.body.classList.remove("drawer-open", "reader-open");
+      document.body.classList.remove("drawer-open", "reader-open", "sidebar-expanded-tablet");
       document.body.classList.toggle("sidebar-mini", userSidebarPref === "1");
     }
   }
@@ -918,6 +922,13 @@
       if (!res.ok) { window.location.href = href; return; }
       const html = await res.text();
       const doc = new DOMParser().parseFromString(html, "text/html");
+      // Auto full-reload if the server deployed a newer CSS/JS asset version
+      const curCss = document.querySelector('link[rel="stylesheet"]')?.getAttribute("href");
+      const newCss = doc.querySelector('link[rel="stylesheet"]')?.getAttribute("href");
+      if (curCss && newCss && curCss !== newCss) {
+        window.location.href = href;
+        return;
+      }
       const newArea = doc.querySelector(".workspace-area");
       const curArea = document.querySelector(".workspace-area");
       const newSidebar = doc.querySelector(".sidebar");
@@ -972,6 +983,7 @@
         document.body.classList.toggle("drawer-open");
       } else if (w <= 1099) {
         const isNowMini = document.body.classList.toggle("sidebar-mini");
+        document.body.classList.toggle("sidebar-expanded-tablet", !isNowMini);
         userSidebarPref = isNowMini ? "1" : "expanded-tablet";
       } else {
         const isNowMini = document.body.classList.toggle("sidebar-mini");
