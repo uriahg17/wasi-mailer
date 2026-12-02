@@ -175,23 +175,43 @@
   }
 
   let currentPaletteItems = [];
+  function runPaletteItem(it) {
+    closeModals();
+    if (it.action) it.action();
+    else if (it.href) navigateSmooth(it.href, true);
+  }
+
   function renderPalette() {
     if (!paletteResults) return;
     paletteResults.innerHTML = "";
+    if (!currentPaletteItems.length) {
+      paletteResults.innerHTML = "<div class='muted' style='padding:12px'>No matching accounts or commands.</div>";
+      return;
+    }
+    let activeEl = null;
     currentPaletteItems.forEach((it, idx) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = "palette-item" + (idx === paletteIdx ? " active" : "");
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", idx === paletteIdx ? "true" : "false");
       btn.innerHTML = "<span></span><span class='muted'></span>";
       btn.children[0].textContent = it.label;
       btn.children[1].textContent = it.sub;
-      btn.addEventListener("click", () => {
-        closeModals();
-        if (it.action) it.action();
-        else if (it.href) window.location.href = it.href;
+      btn.addEventListener("mouseenter", () => {
+        if (paletteIdx !== idx) {
+          paletteIdx = idx;
+          paletteResults.querySelectorAll(".palette-item").forEach((el, i) => {
+            el.classList.toggle("active", i === paletteIdx);
+            el.setAttribute("aria-selected", i === paletteIdx ? "true" : "false");
+          });
+        }
       });
+      btn.addEventListener("click", () => runPaletteItem(it));
+      if (idx === paletteIdx) activeEl = btn;
       paletteResults.appendChild(btn);
     });
+    if (activeEl) activeEl.scrollIntoView({ block: "nearest" });
   }
 
   async function openPalette() {
@@ -206,28 +226,27 @@
     paletteInput.focus();
   }
 
-  if (paletteInput) {
+  if (paletteInput && paletteModal) {
     paletteInput.addEventListener("input", async () => {
       const mbs = await loadMailboxes();
       paletteIdx = 0;
       currentPaletteItems = buildPaletteItems(mbs, paletteInput.value);
       renderPalette();
     });
-    paletteInput.addEventListener("keydown", (e) => {
-      if (e.key === "ArrowDown") {
+    paletteModal.addEventListener("keydown", (e) => {
+      if (!paletteModal.classList.contains("open")) return;
+      const len = currentPaletteItems.length;
+      if (e.key === "ArrowDown" && len > 0) {
         e.preventDefault();
-        paletteIdx = Math.min(paletteIdx + 1, Math.max(0, currentPaletteItems.length - 1));
+        paletteIdx = (paletteIdx + 1) % len;
         renderPalette();
-      } else if (e.key === "ArrowUp") {
+      } else if (e.key === "ArrowUp" && len > 0) {
         e.preventDefault();
-        paletteIdx = Math.max(paletteIdx - 1, 0);
+        paletteIdx = (paletteIdx - 1 + len) % len;
         renderPalette();
       } else if (e.key === "Enter" && currentPaletteItems[paletteIdx]) {
         e.preventDefault();
-        const it = currentPaletteItems[paletteIdx];
-        closeModals();
-        if (it.action) it.action();
-        else if (it.href) window.location.href = it.href;
+        runPaletteItem(currentPaletteItems[paletteIdx]);
       }
     });
   }
@@ -239,24 +258,36 @@
   const searchResultsEl = document.getElementById("search-overlay-results");
   let searchScopeMailbox = "";
   let searchTimer = null;
+  let searchIdx = -1;
 
   function openSearchOverlay(globalMode) {
     if (!searchModal) return;
     closeModals();
-    searchScopeMailbox = globalMode ? "" : activeMailboxId;
+    searchScopeMailbox = globalMode ? "" : (document.body.dataset.mailboxId || activeMailboxId);
+    const addr = document.body.dataset.mailboxAddress || activeMailboxAddr;
     if (searchScopeLabel) {
-      searchScopeLabel.textContent = searchScopeMailbox
-        ? "In: " + activeMailboxAddr
-        : "All Accounts";
+      searchScopeLabel.textContent = searchScopeMailbox ? "In: " + addr : "All Accounts";
     }
+    searchIdx = -1;
     searchModal.classList.add("open");
     searchInput.focus();
     searchInput.select();
   }
 
+  function highlightSearchRow() {
+    if (!searchResultsEl) return;
+    const rows = searchResultsEl.querySelectorAll(".palette-item");
+    rows.forEach((el, i) => {
+      const on = i === searchIdx;
+      el.classList.toggle("active", on);
+      if (on) el.scrollIntoView({ block: "nearest" });
+    });
+  }
+
   async function runOverlaySearch() {
     if (!searchResultsEl) return;
     const q = (searchInput.value || "").trim();
+    searchIdx = -1;
     if (!q) {
       searchResultsEl.innerHTML = "<div class='muted' style='padding:12px'>Type to search messages. Press Enter for full results page.</div>";
       return;
@@ -271,7 +302,7 @@
       searchResultsEl.innerHTML = "<div class='muted' style='padding:12px'>No matching messages found.</div>";
       return;
     }
-    items.slice(0, 8).forEach((m) => {
+    items.slice(0, 12).forEach((m) => {
       const a = document.createElement("a");
       a.className = "palette-item";
       a.href = "/messages/" + encodeURIComponent(m.id);
@@ -283,17 +314,34 @@
     });
   }
 
-  if (searchInput) {
+  if (searchInput && searchModal) {
     searchInput.addEventListener("input", () => {
       clearTimeout(searchTimer);
       searchTimer = setTimeout(runOverlaySearch, 160);
     });
-    searchInput.addEventListener("keydown", (e) => {
-      if (e.key === "Enter") {
+    searchModal.addEventListener("keydown", (e) => {
+      if (!searchModal.classList.contains("open")) return;
+      const rows = searchResultsEl ? searchResultsEl.querySelectorAll(".palette-item") : [];
+      if (e.key === "ArrowDown" && rows.length > 0) {
         e.preventDefault();
-        const q = encodeURIComponent(searchInput.value.trim());
-        const mb = searchScopeMailbox ? "&mailbox_id=" + encodeURIComponent(searchScopeMailbox) : "";
-        window.location.href = "/search?q=" + q + mb;
+        searchIdx = (searchIdx + 1) % rows.length;
+        highlightSearchRow();
+      } else if (e.key === "ArrowUp" && rows.length > 0) {
+        e.preventDefault();
+        searchIdx = searchIdx <= 0 ? rows.length - 1 : searchIdx - 1;
+        highlightSearchRow();
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        if (searchIdx >= 0 && rows[searchIdx]) {
+          const href = rows[searchIdx].getAttribute("href");
+          closeModals();
+          if (href) navigateSmooth(href, true);
+        } else {
+          const q = encodeURIComponent(searchInput.value.trim());
+          const mb = searchScopeMailbox ? "&mailbox_id=" + encodeURIComponent(searchScopeMailbox) : "";
+          closeModals();
+          navigateSmooth("/search?q=" + q + mb, true);
+        }
       }
     });
   }
