@@ -26,6 +26,8 @@ aes-gcm = "0.10"
 async-trait = "0.1"
 base64 = "0.22"
 bytes = "1.11"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = { version = "0.10", features = ["serde"] }
 gol = { path = "../gol", default-features = false }
 hex = "0.4"
 hmac = "0.12"

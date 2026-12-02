@@ -389,6 +389,7 @@ pub async fn fetch(
         queue,
         transport_resolver,
         provider_http,
+        vapid_subject: worker_env_value(&env, "MAIL_GOL_VAPID_SUBJECT"),
         cloudflare_api_token: worker_env_value(&env, "CLOUDFLARE_API_TOKEN"),
         rate_limiter,
         events,
@@ -685,13 +686,15 @@ pub async fn queue(
             msg.ack();
             continue;
         };
-        let result = crate::inbound::process_inbound_job_with_resolver_and_secret_and_http(
+        let push_subject = worker_env_value(&env, "MAIL_GOL_VAPID_SUBJECT");
+        let result = crate::inbound::process_inbound_job_with_resolver_and_secret_and_push(
             db.as_ref(),
             store.as_ref(),
             &job,
             Some(&transport_resolver),
             &secret_key,
             Some(provider_http.as_ref()),
+            push_subject.as_deref(),
         )
         .await;
         if matches!(&result, Ok(QueueOutcome::Ack)) {
@@ -752,6 +755,7 @@ async fn scheduled_inner(event: worker::ScheduledEvent, env: worker::Env) -> wor
         }),
         transport_resolver: resolver,
         provider_http,
+        vapid_subject: worker_env_value(&env, "MAIL_GOL_VAPID_SUBJECT"),
         cloudflare_api_token: worker_env_value(&env, "CLOUDFLARE_API_TOKEN"),
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),

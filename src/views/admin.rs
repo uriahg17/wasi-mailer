@@ -320,6 +320,7 @@ pub fn render_admin_section_page(
 <form id="admin-general-form" class="settings-stack">
 <div class="settings-form-row"><label for="general-name">Workspace name</label><input class="input" id="general-name" name="workspace_name" value="{name}" required maxlength="80"></div>
 <div class="settings-form-row"><label for="general-url">APP_URL</label><input class="input" id="general-url" name="app_url" value="{url}" type="url" required></div>
+<div class="settings-form-row"><label for="general-vapid-subject">Web Push contact</label><input class="input" id="general-vapid-subject" name="vapid_subject" value="{vapid_subject}" placeholder="mailto:admin@example.com"><small>Optional VAPID contact URI; defaults to postmaster at the APP_URL host.</small></div>
 <div class="settings-form-row"><label for="general-signup">Signup mode</label><select class="input" id="general-signup" name="signup_mode"><option value="closed" {closed}>Closed</option><option value="invite" {invite}>Invite only</option><option value="open" {open}>Open</option></select></div>
 <div class="settings-form-row"><label for="general-trash">Default trash retention (days)</label><input class="input" id="general-trash" name="trash_retention_days" type="number" min="0" max="3650" value="{trash}" required></div>
 <div class="settings-form-row"><label for="general-size">Maximum message size (MB)</label><input class="input" id="general-size" name="max_message_size_mb" type="number" min="1" max="100" value="{size}" required></div>
@@ -329,6 +330,7 @@ pub fn render_admin_section_page(
 </form></section>"#,
                     name = encode_text(&general.workspace_name),
                     url = encode_text(&general.app_url),
+                    vapid_subject = encode_text(general.vapid_subject.as_deref().unwrap_or("")),
                     closed = selected("closed"),
                     invite = selected("invite"),
                     open = selected("open"),

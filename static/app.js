@@ -587,6 +587,218 @@
     renderGrid();
   }
 
+  function initBookingCalendar() {
+    const panel = document.getElementById("calendar-booking-panel");
+    if (!panel) return;
+    const calendar = document.getElementById("calendar-view-panel");
+    const onBookingTab = new URLSearchParams(location.search).get("tab") === "booking";
+    panel.hidden = !onBookingTab;
+    if (calendar) calendar.hidden = onBookingTab;
+    document.getElementById("calendar-booking-tab")?.classList.toggle("active", onBookingTab);
+    document.getElementById("calendar-events-tab")?.classList.toggle("active", !onBookingTab);
+    if (!onBookingTab) return;
+
+    const cards = document.getElementById("booking-event-cards");
+    const form = document.getElementById("booking-event-form");
+    const status = document.getElementById("booking-editor-status");
+    const userSlug = panel.dataset.bookingUser;
+    const escape = (value) => String(value ?? "").replace(/[&<>"']/g, (char) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+    })[char]);
+    const icon = (kind) => kind === "copy"
+      ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 8V5a2 2 0 0 0-2-2H5a2 2 0 0 0-2 2v9a2 2 0 0 0 2 2h3"/></svg>'
+      : kind === "edit"
+        ? '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg>'
+        : '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18"/><path d="M8 6V4h8v2"/><path d="m19 6-1 14H6L5 6"/></svg>';
+
+    async function loadEvents() {
+      if (!cards) return;
+      const response = await fetch("/api/calendar/booking-events");
+      if (!response.ok) {
+        cards.textContent = "Could not load booking event types.";
+        return;
+      }
+      const data = await response.json();
+      if (!data.events?.length) {
+        cards.innerHTML = '<p class="booking-muted">No event types yet. Create one to share your booking page.</p>';
+        return;
+      }
+      cards.innerHTML = data.events.map((event) => {
+        const url = `${location.origin}/book/${encodeURIComponent(userSlug)}/${encodeURIComponent(event.slug)}`;
+        return `<article class="booking-event-card" data-booking-card="${escape(event.id)}">
+          <div class="booking-event-card-copy"><h3>${escape(event.title)}</h3>
+          <p>${Number(event.duration_minutes)} min · ${Number(event.buffer_minutes)} min buffer · ${event.enabled ? "Available" : "Paused"}</p>
+          <a href="${escape(url)}" target="_blank" rel="noreferrer">${escape(url)}</a></div>
+          <div class="booking-event-card-actions">
+            <button type="button" class="ico-btn sm" data-copy-booking="${escape(url)}" title="Copy booking link" aria-label="Copy booking link">${icon("copy")}</button>
+            <button type="button" class="ico-btn sm" data-edit-booking="${escape(event.id)}" title="Edit event type" aria-label="Edit event type">${icon("edit")}</button>
+            <button type="button" class="ico-btn sm danger" data-delete-booking="${escape(event.id)}" title="Delete event type" aria-label="Delete event type">${icon("delete")}</button>
+          </div></article>`;
+      }).join("");
+      cards.querySelectorAll("[data-copy-booking]").forEach((button) => {
+        button.addEventListener("click", async () => {
+          try {
+            await navigator.clipboard.writeText(button.dataset.copyBooking);
+            toast("Booking link copied");
+          } catch {
+            toast("Could not copy booking link");
+          }
+        });
+      });
+      cards.querySelectorAll("[data-edit-booking]").forEach((button) => {
+        button.addEventListener("click", () => {
+          const event = data.events.find((item) => item.id === button.dataset.editBooking);
+          if (!event || !form) return;
+          form.hidden = false;
+          form.elements.id.value = event.id;
+          form.elements.title.value = event.title;
+          form.elements.slug.value = event.slug;
+          form.elements.duration_minutes.value = event.duration_minutes;
+          form.elements.buffer_minutes.value = event.buffer_minutes;
+          form.elements.availability.value = JSON.stringify(event.availability, null, 2);
+          form.elements.enabled.checked = event.enabled;
+          form.elements.title.focus();
+        });
+      });
+      cards.querySelectorAll("[data-delete-booking]").forEach((button) => {
+        button.addEventListener("click", async () => {
+          const response = await fetch(`/api/calendar/booking-events/${encodeURIComponent(button.dataset.deleteBooking)}`, { method: "DELETE" });
+          if (response.ok) loadEvents();
+          else toast("Could not delete booking event type");
+        });
+      });
+    }
+
+    document.getElementById("booking-new-event")?.addEventListener("click", () => {
+      if (!form) return;
+      form.reset();
+      form.elements.id.value = "";
+      form.elements.availability.value = JSON.stringify({
+        monday: [{ start: "09:00", end: "17:00" }],
+        tuesday: [{ start: "09:00", end: "17:00" }],
+        wednesday: [{ start: "09:00", end: "17:00" }],
+        thursday: [{ start: "09:00", end: "17:00" }],
+        friday: [{ start: "09:00", end: "17:00" }],
+      }, null, 2);
+      form.hidden = false;
+      form.elements.title.focus();
+    });
+    document.getElementById("booking-cancel-edit")?.addEventListener("click", () => {
+      if (form) form.hidden = true;
+    });
+    form?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      let availability;
+      try {
+        availability = JSON.parse(form.elements.availability.value);
+      } catch {
+        if (status) status.textContent = "Availability must be valid JSON.";
+        return;
+      }
+      const id = form.elements.id.value;
+      const response = await fetch(id
+        ? `/api/calendar/booking-events/${encodeURIComponent(id)}`
+        : "/api/calendar/booking-events", {
+        method: id ? "PUT" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: form.elements.title.value,
+          slug: form.elements.slug.value,
+          duration_minutes: Number(form.elements.duration_minutes.value),
+          buffer_minutes: Number(form.elements.buffer_minutes.value),
+          availability,
+          enabled: form.elements.enabled.checked,
+        }),
+      });
+      if (response.ok) {
+        form.hidden = true;
+        loadEvents();
+      } else if (status) {
+        const error = await response.json().catch(() => ({}));
+        status.textContent = error.error || "Could not save event type.";
+      }
+    });
+    loadEvents();
+  }
+
+  function initPublicBooking() {
+    const root = document.querySelector(".public-booking[data-booking-event]");
+    if (!root) return;
+    const date = document.getElementById("booking-date");
+    const timezone = document.getElementById("booking-timezone");
+    const slots = document.getElementById("booking-slots");
+    const form = document.getElementById("public-booking-form");
+    const submit = document.getElementById("booking-submit");
+    const status = document.getElementById("booking-status");
+    let selectedSlot = null;
+    if (form) form.hidden = true;
+    if (timezone && !timezone.value) {
+      timezone.value = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+    }
+    if (date && !date.value) {
+      const today = new Date();
+      date.value = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+    }
+    async function loadSlots() {
+      if (!date?.value || !timezone?.value || !slots) return;
+      selectedSlot = null;
+      if (form) form.hidden = true;
+      if (submit) submit.disabled = true;
+      slots.textContent = "Loading available times…";
+      const query = new URLSearchParams({ date: date.value, timezone: timezone.value });
+      const response = await fetch(`/api/book/${encodeURIComponent(root.dataset.bookingUser)}/${encodeURIComponent(root.dataset.bookingEvent)}/slots?${query}`);
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        slots.textContent = data.error || "Could not load available times.";
+        return;
+      }
+      if (!data.slots?.length) {
+        slots.innerHTML = '<p class="booking-muted">No times are available for this date.</p>';
+        return;
+      }
+      slots.innerHTML = data.slots.map((slot) =>
+        `<label class="booking-slot-option"><input type="radio" name="booking-slot" value="${Number(slot.starts_at)}"><span>${String(slot.local_time).replace(/[&<>"']/g, "")}</span></label>`
+      ).join("");
+      slots.querySelectorAll('input[name="booking-slot"]').forEach((input) => {
+        input.addEventListener("change", () => {
+          selectedSlot = Number(input.value);
+          slots.querySelectorAll(".booking-slot-option").forEach((option) => option.classList.toggle("selected", option.contains(input)));
+          if (form) form.hidden = false;
+          if (submit) submit.disabled = false;
+        });
+      });
+    }
+    date?.addEventListener("change", loadSlots);
+    timezone?.addEventListener("change", loadSlots);
+    form?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!selectedSlot) return;
+      if (status) status.textContent = "Confirming your booking…";
+      const response = await fetch(`/api/book/${encodeURIComponent(root.dataset.bookingUser)}/${encodeURIComponent(root.dataset.bookingEvent)}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          name: form.elements.name.value,
+          email: form.elements.email.value,
+          website: form.elements.website.value,
+          starts_at: selectedSlot,
+          timezone: timezone?.value || "UTC",
+        }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        if (status) status.textContent = data.error || "Could not confirm this time. Please choose another.";
+        await loadSlots();
+        return;
+      }
+      form.hidden = true;
+      slots.hidden = true;
+      const confirmation = document.getElementById("booking-confirmation");
+      if (confirmation) confirmation.hidden = false;
+    });
+    loadSlots();
+  }
+
   /* 6. Full CRM Contacts Workspace (P4) */
   function initCrmContacts() {
     const rowsEl = document.getElementById("crm-rows");
@@ -1170,6 +1382,7 @@
         const input = Object.fromEntries(fd);
         input.trash_retention_days = Number(input.trash_retention_days);
         input.max_message_size_mb = Number(input.max_message_size_mb);
+        input.vapid_subject = String(input.vapid_subject || "").trim() || null;
         input.blocked_attachment_extensions = String(input.blocked_attachment_extensions || "")
           .split(",").map((extension) => extension.trim()).filter(Boolean);
         const response = await fetch("/api/admin/general", {
@@ -2344,6 +2557,8 @@
     initUserAvatar();
     initConversationReader();
     initFantasticalCalendar();
+    initBookingCalendar();
+    initPublicBooking();
   initCrmContacts();
   initDrive();
   initAdmin();
@@ -3011,6 +3226,7 @@
   }
 
   function startDesktopNotifications(enabled = true) {
+    if (document.body.classList.contains("public-booking-body")) return;
     desktopNotificationsEnabled = Boolean(enabled);
     if (desktopNotificationTimer !== null || desktopNotificationSocket !== null) return;
     const showEvent = (event) => {

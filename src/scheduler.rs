@@ -256,13 +256,14 @@ async fn dispatch_due_calendar_reminders(state: &AppState, now: i64) -> Result<u
             "url": "/calendar",
             "tag": format!("calendar-reminder-{id}"),
         });
-        if let Err(error) = crate::push::send_to_user(
+        if let Err(error) = crate::push::send_to_user_with_subject(
             state.db.as_ref(),
             state.provider_http.as_ref(),
             &state.secret_key,
             &user_id,
             &push_payload,
             now,
+            state.vapid_subject.as_deref(),
         )
         .await
         {

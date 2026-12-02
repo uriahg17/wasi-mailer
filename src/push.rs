@@ -1,5 +1,7 @@
 //! RFC 8291 Web Push encryption, RFC 8292 VAPID, and subscription delivery.
 
+use std::net::IpAddr;
+
 use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes128Gcm, Nonce};
 use base64::Engine;
@@ -18,7 +20,6 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const VAPID_SETTING: &str = "web_push_vapid";
-const VAPID_SUBJECT: &str = "mailto:postmaster@mail-gol.invalid";
 const RECORD_SIZE: u32 = 4096;
 
 #[derive(Serialize, Deserialize)]
@@ -131,15 +132,9 @@ pub async fn save_subscription(
     secret_key: &[u8; 32],
     now: i64,
 ) -> Result<()> {
-    let endpoint_uri = endpoint
-        .parse::<http::Uri>()
-        .map_err(|_| GolError::BadRequest("invalid push endpoint".to_owned()))?;
-    if endpoint.len() > 4096
-        || endpoint_uri.scheme_str() != Some("https")
-        || !crate::webhooks::valid_endpoint(endpoint)
-    {
+    if !valid_push_endpoint(endpoint) {
         return Err(GolError::BadRequest(
-            "push endpoint must use HTTPS".to_owned(),
+            "push endpoint must be an allowed HTTPS push-service URL".to_owned(),
         ));
     }
     let public_key = decode_subscription_key(p256dh)?;
@@ -211,6 +206,32 @@ pub async fn send_to_user(
     payload: &serde_json::Value,
     now: i64,
 ) -> Result<usize> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let subject = std::env::var("MAIL_GOL_VAPID_SUBJECT").ok();
+    #[cfg(target_arch = "wasm32")]
+    let subject: Option<String> = None;
+    send_to_user_with_subject(
+        db,
+        http,
+        secret_key,
+        user_id,
+        payload,
+        now,
+        subject.as_deref(),
+    )
+    .await
+}
+
+/// Delivers a notification using an optional runtime-provided VAPID subject.
+pub async fn send_to_user_with_subject(
+    db: &dyn Database,
+    http: &dyn HttpClient,
+    secret_key: &[u8; 32],
+    user_id: &str,
+    payload: &serde_json::Value,
+    now: i64,
+    configured_subject: Option<&str>,
+) -> Result<usize> {
     let subscriptions = db
         .query(
             "SELECT id, endpoint, p256dh, auth_secret FROM push_subscriptions WHERE user_id = ? ORDER BY created_at",
@@ -220,6 +241,7 @@ pub async fn send_to_user(
     if subscriptions.is_empty() {
         return Ok(0);
     }
+    let subject = resolve_vapid_subject(db, configured_subject).await?;
     let keys = load_or_create_vapid_keys(db, secret_key, now).await?;
     let payload = serde_json::to_vec(payload)
         .map_err(|error| GolError::Internal(format!("serialize push payload: {error}")))?;
@@ -247,7 +269,7 @@ pub async fn send_to_user(
             }
         };
         let body = encrypt_payload(&keys.private_key, &public_key, &auth, &payload)?;
-        let authorization = vapid_authorization(&keys, &endpoint, now)?;
+        let authorization = vapid_authorization(&keys, &endpoint, now, &subject)?;
         let request = HttpRequest {
             method: "POST".to_owned(),
             url: endpoint,
@@ -277,6 +299,97 @@ pub async fn send_to_user(
         }
     }
     Ok(delivered)
+}
+
+/// Resolves the VAPID contact URI from runtime configuration, general settings, or APP_URL.
+pub async fn resolve_vapid_subject(
+    db: &dyn Database,
+    configured_subject: Option<&str>,
+) -> Result<String> {
+    if let Some(subject) = configured_subject
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if crate::general::is_valid_vapid_subject(subject) {
+            return Ok(subject.to_owned());
+        }
+        return Err(GolError::BadRequest("invalid VAPID subject".to_owned()));
+    }
+
+    let general = crate::general::load_general(db).await?;
+    if let Some(subject) = general
+        .vapid_subject
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        if crate::general::is_valid_vapid_subject(subject) {
+            return Ok(subject.to_owned());
+        }
+        return Err(GolError::BadRequest("invalid VAPID subject".to_owned()));
+    }
+    let app_url = general
+        .app_url
+        .parse::<http::Uri>()
+        .map_err(|_| GolError::BadRequest("invalid APP_URL".to_owned()))?;
+    let host = app_url
+        .host()
+        .filter(|host| !host.is_empty())
+        .ok_or_else(|| GolError::BadRequest("APP_URL must include a host".to_owned()))?;
+    let subject = format!("mailto:postmaster@{host}");
+    if crate::general::is_valid_vapid_subject(&subject) {
+        Ok(subject)
+    } else {
+        Err(GolError::BadRequest(
+            "APP_URL host cannot be used for VAPID contact".to_owned(),
+        ))
+    }
+}
+
+fn valid_push_endpoint(endpoint: &str) -> bool {
+    if endpoint.len() > 4096 {
+        return false;
+    }
+    let Ok(uri) = endpoint.parse::<http::Uri>() else {
+        return false;
+    };
+    if uri.scheme_str() != Some("https") {
+        return false;
+    }
+    let Some(authority) = uri.authority() else {
+        return false;
+    };
+    if authority.as_str().contains('@') || uri.port_u16().is_some_and(|port| port != 443) {
+        return false;
+    }
+    let Some(host) = uri.host() else {
+        return false;
+    };
+    let host = host
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    if host.is_empty()
+        || host.parse::<IpAddr>().is_ok()
+        || matches!(
+            host.as_str(),
+            "localhost" | "localhost.localdomain" | "ip6-localhost"
+        )
+        || [".localhost", ".local", ".internal", ".lan", ".home.arpa"]
+            .iter()
+            .any(|suffix| host.ends_with(suffix))
+    {
+        return false;
+    }
+    [
+        "fcm.googleapis.com",
+        "updates.push.services.mozilla.com",
+        "push.apple.com",
+        "notify.windows.com",
+    ]
+    .iter()
+    .any(|suffix| host == *suffix || host.ends_with(&format!(".{suffix}")))
+        || host == "web.push.apple.com"
 }
 
 async fn delete_subscription_id(db: &dyn Database, id: &str, user_id: &str) -> Result<()> {
@@ -324,14 +437,19 @@ fn endpoint_origin(endpoint: &str) -> Result<String> {
     Ok(format!("https://{host}{port}"))
 }
 
-fn vapid_authorization(keys: &VapidKeys, endpoint: &str, now: i64) -> Result<String> {
+fn vapid_authorization(
+    keys: &VapidKeys,
+    endpoint: &str,
+    now: i64,
+    subject: &str,
+) -> Result<String> {
     let signing_key = SigningKey::from_bytes(&keys.private_key.to_bytes())
         .map_err(|_| GolError::Internal("invalid VAPID signing key".to_owned()))?;
     let header = URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"ES256"}"#);
     let claims = serde_json::json!({
         "aud": endpoint_origin(endpoint)?,
         "exp": now.saturating_add(12 * 60 * 60),
-        "sub": VAPID_SUBJECT,
+        "sub": subject,
     });
     let claims = serde_json::to_vec(&claims)
         .map_err(|error| GolError::Internal(format!("serialize VAPID claims: {error}")))?;
@@ -413,7 +531,8 @@ fn encrypt_payload_with_salt(
 #[cfg(test)]
 mod tests {
     use super::{
-        VAPID_SUBJECT, VapidKeys, encrypt_payload_with_salt, endpoint_origin, vapid_authorization,
+        VapidKeys, encrypt_payload_with_salt, endpoint_origin, valid_push_endpoint,
+        vapid_authorization,
     };
     use base64::Engine;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -454,9 +573,13 @@ mod tests {
             public_key,
             private_key: private.clone(),
         };
-        let authorization =
-            vapid_authorization(&keys, "https://push.example.test/send/1", 1_700_000_000)
-                .unwrap_or_default();
+        let authorization = vapid_authorization(
+            &keys,
+            "https://fcm.googleapis.com/send/1",
+            1_700_000_000,
+            "mailto:push@example.test",
+        )
+        .unwrap_or_default();
         let token = authorization
             .strip_prefix("vapid t=")
             .and_then(|value| value.split(", k=").next())
@@ -468,9 +591,9 @@ mod tests {
         assert!(parts.next().is_none());
         assert_eq!(header, br#"{"typ":"JWT","alg":"ES256"}"#);
         let claims: serde_json::Value = serde_json::from_slice(&claims).unwrap_or_default();
-        assert_eq!(claims["aud"], "https://push.example.test");
+        assert_eq!(claims["aud"], "https://fcm.googleapis.com");
         assert_eq!(claims["exp"], 1_700_043_200_i64);
-        assert_eq!(claims["sub"], VAPID_SUBJECT);
+        assert_eq!(claims["sub"], "mailto:push@example.test");
         let signature = Signature::from_slice(&signature).ok();
         let verifying_key =
             VerifyingKey::from_sec1_bytes(private.public_key().to_encoded_point(false).as_bytes())
@@ -493,6 +616,34 @@ mod tests {
             Some("https://push.example.test:8443".to_owned())
         );
         assert!(endpoint_origin("http://push.example.test/send/token").is_err());
+    }
+
+    #[test]
+    fn push_endpoints_are_limited_to_public_known_push_services() {
+        for endpoint in [
+            "https://fcm.googleapis.com/send/token",
+            "https://updates.push.services.mozilla.com/wpush/v2/token",
+            "https://prod.push.apple.com/3/device/token",
+            "https://notify.windows.com/w/?token",
+            "https://web.push.apple.com/3/device/token",
+            "https://tenant.fcm.googleapis.com/send/token",
+        ] {
+            assert!(valid_push_endpoint(endpoint), "{endpoint}");
+        }
+        for endpoint in [
+            "http://fcm.googleapis.com/send/token",
+            "https://127.0.0.1/send/token",
+            "https://10.0.0.1/send/token",
+            "https://[::1]/send/token",
+            "https://localhost/send/token",
+            "https://mail.local/send/token",
+            "https://push.example.test/send/token",
+            "https://fcm.googleapis.com.evil.test/send/token",
+            "https://user@fcm.googleapis.com/send/token",
+            "https://fcm.googleapis.com:8443/send/token",
+        ] {
+            assert!(!valid_push_endpoint(endpoint), "{endpoint}");
+        }
     }
 
     fn secret(value: &str) -> SecretKey {

@@ -61,6 +61,7 @@ async fn main() {
         queue: Arc::new(gol::queue::MemoryQueue::new()),
         transport_resolver: Arc::clone(&transport) as Arc<dyn MailTransportResolver>,
         provider_http: Arc::new(gol::http_client::MemoryHttpClient::new()),
+        vapid_subject: None,
         relay_secret: None,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),

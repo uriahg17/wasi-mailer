@@ -3,16 +3,20 @@
 use bytes::Bytes;
 use gol::db::{Database, SqlValue};
 use gol::http_client::HttpResponse;
+use gol::queue::QueueProducer;
 use http::{Method, StatusCode};
-use mail_gol::inbound::{InboundJob, process_inbound_job_with_resolver_and_secret_and_http};
-use mail_gol::push::{save_subscription, send_to_user};
+use mail_gol::general::{load_general, save_general};
+use mail_gol::inbound::{
+    InboundConsumer, InboundJob, process_inbound_job_with_resolver_and_secret_and_http,
+};
+use mail_gol::push::{resolve_vapid_subject, save_subscription, send_to_user};
 use mail_gol::scheduler::run_scheduled;
 use mail_gol::seed::DEMO_ALICE_EMAIL;
 
 #[path = "support/phase5.rs"]
 mod support;
 
-const PUSH_ENDPOINT: &str = "https://push.example.test/send/alice-token";
+const PUSH_ENDPOINT: &str = "https://fcm.googleapis.com/send/alice-token";
 const UA_PUBLIC: &str =
     "BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4";
 const AUTH_SECRET: &str = "BTBZMqHH6r4Tts7J_aSIgg";
@@ -92,7 +96,7 @@ async fn subscription_route_encrypts_secrets_and_removes_gone_subscriptions() {
     save_subscription(
         harness.db.as_ref(),
         "usr_alice",
-        "https://push.example.test/send/alice-token-2",
+        "https://fcm.googleapis.com/send/alice-token-2",
         UA_PUBLIC,
         AUTH_SECRET,
         &harness.secret_key,
@@ -276,4 +280,164 @@ async fn inbound_message_delivers_push_to_mailbox_users() {
             .len(),
         1
     );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "native inbound push assertions require fixture setup"
+)]
+async fn native_inbound_consumer_runs_the_shared_post_delivery_push_hook() {
+    let harness = support::setup().await;
+    let now = harness.state.clock.now_unix();
+    save_subscription(
+        harness.db.as_ref(),
+        "usr_alice",
+        PUSH_ENDPOINT,
+        UA_PUBLIC,
+        AUTH_SECRET,
+        &harness.secret_key,
+        now,
+    )
+    .await
+    .expect("save subscription");
+    let key = "test/native-web-push-inbound.eml";
+    harness
+        .state
+        .store
+        .put(
+            key,
+            Bytes::from_static(
+                b"From: Native Sender <sender@outside.test>\r\nTo: alice@example.test\r\nSubject: Native push test\r\nMessage-ID: <native-push-1@outside.test>\r\n\r\nHello.",
+            ),
+            Some("message/rfc822"),
+        )
+        .await
+        .expect("store inbound message");
+    let job = InboundJob {
+        idempotency_key: "native-web-push-inbound".to_owned(),
+        envelope_from: "sender@outside.test".to_owned(),
+        envelope_to: DEMO_ALICE_EMAIL.to_owned(),
+        raw_storage_key: key.to_owned(),
+        received_at: now,
+    };
+    harness
+        .queue
+        .enqueue(
+            "inbound",
+            Bytes::from(serde_json::to_vec(&job).expect("serialize job")),
+            Some("native-web-push-inbound"),
+        )
+        .await
+        .expect("enqueue inbound job");
+    let consumer = InboundConsumer::with_push(
+        harness.db.clone() as std::sync::Arc<dyn Database>,
+        harness.state.store.clone(),
+        harness.resolver.clone(),
+        harness.http.clone(),
+        harness.secret_key,
+        Some("mailto:push@example.test".to_owned()),
+    );
+    let report = harness
+        .queue
+        .drain_with(&consumer, 3)
+        .await
+        .expect("drain inbound queue");
+    assert_eq!(report.acked, 1);
+    let requests = harness.http.recorded_requests().expect("push requests");
+    assert_eq!(requests.len(), 1);
+    let authorization = requests[0]
+        .headers
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case("authorization"))
+        .map(|(_, value)| value)
+        .expect("VAPID authorization");
+    let token = authorization
+        .strip_prefix("vapid t=")
+        .and_then(|value| value.split(", k=").next())
+        .expect("VAPID token");
+    let claims = token.split('.').nth(1).expect("VAPID claims");
+    let claims: serde_json::Value = serde_json::from_slice(
+        &base64::Engine::decode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, claims)
+            .expect("decode claims"),
+    )
+    .expect("parse claims");
+    assert_eq!(claims["sub"], "mailto:push@example.test");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "VAPID subject precedence assertions require settings setup"
+)]
+async fn vapid_subject_prefers_runtime_then_general_settings_then_app_url_host() {
+    let harness = support::setup().await;
+    let now = harness.state.clock.now_unix();
+    let mut settings = load_general(harness.db.as_ref())
+        .await
+        .expect("load general settings");
+    settings.app_url = "https://mail.example.test".to_owned();
+    settings.vapid_subject = Some("mailto:security@example.test".to_owned());
+    save_general(harness.db.as_ref(), settings, now)
+        .await
+        .expect("save general settings");
+    assert_eq!(
+        resolve_vapid_subject(harness.db.as_ref(), Some("mailto:runtime@example.test"))
+            .await
+            .expect("runtime subject"),
+        "mailto:runtime@example.test"
+    );
+    assert_eq!(
+        resolve_vapid_subject(harness.db.as_ref(), None)
+            .await
+            .expect("general subject"),
+        "mailto:security@example.test"
+    );
+
+    let mut settings = load_general(harness.db.as_ref())
+        .await
+        .expect("load general settings");
+    settings.vapid_subject = None;
+    save_general(harness.db.as_ref(), settings, now)
+        .await
+        .expect("clear general subject");
+    assert_eq!(
+        resolve_vapid_subject(harness.db.as_ref(), None)
+            .await
+            .expect("APP_URL fallback"),
+        "mailto:postmaster@mail.example.test"
+    );
+}
+
+#[tokio::test]
+async fn subscription_endpoints_reject_non_https_private_and_unknown_hosts() {
+    let harness = support::setup().await;
+    let now = harness.state.clock.now_unix();
+    for endpoint in [
+        "http://fcm.googleapis.com/send/token",
+        "https://127.0.0.1/send/token",
+        "https://10.0.0.1/send/token",
+        "https://192.168.0.2/send/token",
+        "https://172.16.0.1/send/token",
+        "https://[::1]/send/token",
+        "https://[fd00::1]/send/token",
+        "https://localhost/send/token",
+        "https://mail.local/send/token",
+        "https://push.example.test/send/token",
+    ] {
+        assert!(
+            save_subscription(
+                harness.db.as_ref(),
+                "usr_alice",
+                endpoint,
+                UA_PUBLIC,
+                AUTH_SECRET,
+                &harness.secret_key,
+                now,
+            )
+            .await
+            .is_err(),
+            "accepted {endpoint}"
+        );
+    }
 }

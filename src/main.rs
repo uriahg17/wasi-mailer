@@ -4,9 +4,12 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use bytes::Bytes;
 use gol::db::run_migrations;
 use gol::db::sqlite::SqliteDatabase;
+use gol::error::Result as GolResult;
 use gol::mail::MemoryMailTransport;
+use gol::queue::{MemoryQueue, QueueProducer};
 use gol::rate_limit::MemoryRateLimiter;
 use gol::realtime::MemoryEventBus;
 use gol::storage::fs::FsObjectStore;
@@ -14,8 +17,30 @@ use mail_gol::routes::{AppState, SystemClock, build_router};
 use mail_gol::schema::MIGRATIONS;
 use mail_gol::seed::{seed_demo_data, seed_workspace_demo_data};
 
+struct NativeInboundQueueRouter {
+    inbound: Arc<MemoryQueue>,
+    other: Arc<MemoryQueue>,
+}
+
+#[async_trait::async_trait]
+impl QueueProducer for NativeInboundQueueRouter {
+    async fn enqueue(
+        &self,
+        queue_name: &str,
+        payload: Bytes,
+        idempotency_key: Option<&str>,
+    ) -> GolResult<String> {
+        let queue = if queue_name == mail_gol::inbound::INBOUND_QUEUE_NAME {
+            &self.inbound
+        } else {
+            &self.other
+        };
+        queue.enqueue(queue_name, payload, idempotency_key).await
+    }
+}
+
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let data_dir = std::env::var("MAIL_GOL_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(".mail-gol-data"));
@@ -51,13 +76,38 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::clone(&provider_http),
         secret_key,
     ));
+    let inbound_queue = Arc::new(MemoryQueue::new());
+    let other_queue = Arc::new(MemoryQueue::new());
+    let vapid_subject = std::env::var("MAIL_GOL_VAPID_SUBJECT").ok();
+    let inbound_consumer = Arc::new(mail_gol::inbound::InboundConsumer::with_push(
+        Arc::clone(&db) as Arc<dyn gol::db::Database>,
+        Arc::clone(&store),
+        Arc::clone(&transport_resolver) as Arc<dyn mail_gol::providers::MailTransportResolver>,
+        Arc::clone(&provider_http),
+        secret_key,
+        vapid_subject.clone(),
+    ));
+    let queue_drain = Arc::clone(&inbound_queue);
+    tokio::spawn(async move {
+        let mut timer = tokio::time::interval(std::time::Duration::from_millis(250));
+        loop {
+            timer.tick().await;
+            if let Err(error) = queue_drain.drain_with(inbound_consumer.as_ref(), 3).await {
+                eprintln!("native inbound queue processing failed: {error}");
+            }
+        }
+    });
 
     let state = Arc::new(AppState {
         db: Arc::clone(&db) as Arc<dyn gol::db::Database>,
         store,
-        queue: Arc::new(gol::queue::MemoryQueue::new()),
+        queue: Arc::new(NativeInboundQueueRouter {
+            inbound: inbound_queue,
+            other: other_queue,
+        }),
         transport_resolver,
         provider_http,
+        vapid_subject,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(SystemClock),

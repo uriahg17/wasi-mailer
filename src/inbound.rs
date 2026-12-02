@@ -6,6 +6,7 @@ use bytes::Bytes;
 use gol::auth::password::{generate_opaque_token, hash_token_sha256};
 use gol::db::{Database, SqlValue};
 use gol::error::{GolError, Result};
+use gol::http_client::HttpClient;
 use gol::mail::{MailTransport, OutboundEmail};
 use gol::queue::{QueueConsumer, QueueMessage, QueueOutcome, QueueProducer};
 use gol::storage::ObjectStore;
@@ -294,7 +295,23 @@ pub async fn process_inbound_job_with_resolver_and_secret_and_http(
     job: &InboundJob,
     resolver: Option<&dyn MailTransportResolver>,
     secret_key: &[u8; 32],
-    push_http: Option<&dyn gol::http_client::HttpClient>,
+    push_http: Option<&dyn HttpClient>,
+) -> Result<QueueOutcome> {
+    process_inbound_job_with_resolver_and_secret_and_push(
+        db, store, job, resolver, secret_key, push_http, None,
+    )
+    .await
+}
+
+/// Processes an inbound job with the shared post-delivery Web Push hook.
+pub async fn process_inbound_job_with_resolver_and_secret_and_push(
+    db: &dyn Database,
+    store: &dyn ObjectStore,
+    job: &InboundJob,
+    resolver: Option<&dyn MailTransportResolver>,
+    secret_key: &[u8; 32],
+    push_http: Option<&dyn HttpClient>,
+    push_subject: Option<&str>,
 ) -> Result<QueueOutcome> {
     // 1. Idempotency check
     if let Some(existing) = db
@@ -736,7 +753,7 @@ pub async fn process_inbound_job_with_resolver_and_secret_and_http(
         tracing::warn!(mailbox_id, error = %error, "inbound auto-reply failed");
     }
     record_event(db, job, "processed", None).await?;
-    let notification_payload = serde_json::json!({
+    let push_payload = serde_json::json!({
         "id": msg_id,
         "mailbox_id": mailbox_id,
         "thread_id": thread_id,
@@ -749,12 +766,12 @@ pub async fn process_inbound_job_with_resolver_and_secret_and_http(
             http.as_ref(),
             secret_key,
             "message.received",
-            &notification_payload,
+            &push_payload,
             job.received_at,
         )
         .await;
     }
-    let notification_payload = serde_json::to_string(&notification_payload)
+    let notification_payload = serde_json::to_string(&push_payload)
         .map_err(|error| GolError::Internal(format!("serialize realtime event failed: {error}")))?;
     let notification_id = job.idempotency_key.as_str();
     let insert_event = match db.dialect() {
@@ -781,40 +798,61 @@ pub async fn process_inbound_job_with_resolver_and_secret_and_http(
         tracing::warn!(mailbox_id, error = %error, "could not persist inbound notification");
     }
     if let Some(http) = push_http {
-        let users = db
-            .query(
-                "SELECT user_id FROM mailbox_members WHERE mailbox_id = ?",
-                &[SqlValue::from(mailbox_id.as_str())],
-            )
-            .await;
-        match users {
-            Ok(users) => {
-                let payload = serde_json::json!({
-                    "title": subject,
-                    "body": format!("New message from {sender_name}"),
-                    "url": "/inbox",
-                    "tag": format!("message-{msg_id}"),
-                });
-                for row in users {
-                    if let Ok(user_id) = row.text("user_id")
-                        && let Err(error) = crate::push::send_to_user(
-                            db,
-                            http,
-                            secret_key,
-                            &user_id,
-                            &payload,
-                            job.received_at,
-                        )
-                        .await
-                    {
-                        tracing::warn!(%error, user_id, "new-message push failed");
-                    }
-                }
-            }
-            Err(error) => tracing::warn!(mailbox_id, %error, "could not load push recipients"),
+        let payload = serde_json::json!({
+            "title": subject,
+            "body": format!("New message from {sender_name}"),
+            "url": "/inbox",
+            "tag": format!("message-{msg_id}"),
+        });
+        if let Err(error) = dispatch_new_message_push(
+            db,
+            http,
+            secret_key,
+            push_subject,
+            &mailbox_id,
+            &payload,
+            job.received_at,
+        )
+        .await
+        {
+            tracing::warn!(mailbox_id, %error, "new-message push dispatch failed");
         }
     }
     Ok(QueueOutcome::Ack)
+}
+
+async fn dispatch_new_message_push(
+    db: &dyn Database,
+    http: &dyn HttpClient,
+    secret_key: &[u8; 32],
+    push_subject: Option<&str>,
+    mailbox_id: &str,
+    payload: &serde_json::Value,
+    now: i64,
+) -> Result<()> {
+    let users = db
+        .query(
+            "SELECT user_id FROM mailbox_members WHERE mailbox_id = ?",
+            &[SqlValue::from(mailbox_id)],
+        )
+        .await?;
+    for row in users {
+        let user_id = row.text("user_id")?;
+        if let Err(error) = crate::push::send_to_user_with_subject(
+            db,
+            http,
+            secret_key,
+            &user_id,
+            payload,
+            now,
+            push_subject,
+        )
+        .await
+        {
+            tracing::warn!(%error, user_id, "new-message push failed");
+        }
+    }
+    Ok(())
 }
 
 fn sender_matches(pattern: &str, address: &str) -> bool {
@@ -1044,6 +1082,10 @@ pub struct InboundConsumer {
     db: Arc<dyn Database>,
     store: Arc<dyn ObjectStore>,
     mail_transport: Option<Arc<dyn MailTransport>>,
+    resolver: Option<Arc<dyn MailTransportResolver>>,
+    push_http: Option<Arc<dyn HttpClient>>,
+    secret_key: [u8; 32],
+    push_subject: Option<String>,
 }
 
 struct FixedMailTransportResolver<'a>(&'a dyn MailTransport);
@@ -1068,6 +1110,10 @@ impl InboundConsumer {
             db,
             store,
             mail_transport: None,
+            resolver: None,
+            push_http: None,
+            secret_key: crate::secret_box::key_from_secret(None),
+            push_subject: None,
         }
     }
 
@@ -1082,6 +1128,31 @@ impl InboundConsumer {
             db,
             store,
             mail_transport: Some(mail_transport),
+            resolver: None,
+            push_http: None,
+            secret_key: crate::secret_box::key_from_secret(None),
+            push_subject: None,
+        }
+    }
+
+    /// Creates a native consumer sharing the Workers post-delivery push hook.
+    #[must_use]
+    pub fn with_push(
+        db: Arc<dyn Database>,
+        store: Arc<dyn ObjectStore>,
+        resolver: Arc<dyn MailTransportResolver>,
+        push_http: Arc<dyn HttpClient>,
+        secret_key: [u8; 32],
+        push_subject: Option<String>,
+    ) -> Self {
+        Self {
+            db,
+            store,
+            mail_transport: None,
+            resolver: Some(resolver),
+            push_http: Some(push_http),
+            secret_key,
+            push_subject,
         }
     }
 }
@@ -1098,11 +1169,40 @@ impl QueueConsumer for InboundConsumer {
                 });
             }
         };
-        process_inbound_job_with_transport(
+        let resolver = self.resolver.as_deref();
+        if let Some(resolver) = resolver {
+            return process_inbound_job_with_resolver_and_secret_and_push(
+                self.db.as_ref(),
+                self.store.as_ref(),
+                &job,
+                Some(resolver),
+                &self.secret_key,
+                self.push_http.as_deref(),
+                self.push_subject.as_deref(),
+            )
+            .await;
+        }
+        if let Some(transport) = self.mail_transport.as_deref() {
+            let resolver = FixedMailTransportResolver(transport);
+            return process_inbound_job_with_resolver_and_secret_and_push(
+                self.db.as_ref(),
+                self.store.as_ref(),
+                &job,
+                Some(&resolver),
+                &self.secret_key,
+                self.push_http.as_deref(),
+                self.push_subject.as_deref(),
+            )
+            .await;
+        }
+        process_inbound_job_with_resolver_and_secret_and_push(
             self.db.as_ref(),
             self.store.as_ref(),
             &job,
-            self.mail_transport.as_deref(),
+            None,
+            &self.secret_key,
+            self.push_http.as_deref(),
+            self.push_subject.as_deref(),
         )
         .await
     }

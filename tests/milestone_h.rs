@@ -45,6 +45,7 @@ async fn setup_app() -> TestApp {
         queue: Arc::new(gol::queue::MemoryQueue::new()),
         transport_resolver: Arc::new(MemoryMailTransport::new()),
         provider_http: Arc::new(gol::http_client::MemoryHttpClient::new()),
+        vapid_subject: None,
         relay_secret: None,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
@@ -74,10 +75,10 @@ async fn login(app: &TestApp, email: &str) -> String {
     reason = "migration definitions are required for schema assertions"
 )]
 fn all_migrations_ship_sqlite_postgres_and_mysql_dialects() {
-    assert_eq!(MIGRATIONS.len(), 28);
+    assert_eq!(MIGRATIONS.len(), 29);
     assert_eq!(
         MIGRATIONS.last().map(|migration| migration.version),
-        Some("0028")
+        Some("0029")
     );
     for m in MIGRATIONS {
         assert!(
@@ -118,6 +119,20 @@ fn all_migrations_ship_sqlite_postgres_and_mysql_dialects() {
                     .is_some_and(|sql| sql.contains(table))
             );
         }
+    }
+    let booking_migration = MIGRATIONS
+        .iter()
+        .find(|migration| migration.version == "0029")
+        .expect("booking events migration");
+    for sql in [
+        booking_migration.sqlite_sql,
+        booking_migration.postgres_sql.expect("postgres"),
+        booking_migration.mysql_sql.expect("mysql"),
+    ] {
+        assert!(sql.contains("booking_events"));
+        assert!(sql.contains("availability"));
+        assert!(sql.contains("duration_minutes"));
+        assert!(sql.contains("buffer_minutes"));
     }
     let templates_migration = MIGRATIONS
         .iter()

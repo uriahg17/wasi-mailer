@@ -7,6 +7,7 @@ pub mod audit;
 pub mod aws;
 pub mod aws_sigv4;
 pub mod backup;
+pub mod booking;
 pub mod cloudflare_api;
 pub mod cloudflare_send;
 pub mod drive;

@@ -65,6 +65,7 @@ pub async fn setup() -> Harness {
         queue: Arc::clone(&queue) as Arc<dyn gol::queue::QueueProducer>,
         transport_resolver: Arc::clone(&resolver) as Arc<dyn MailTransportResolver>,
         provider_http: Arc::clone(&http) as Arc<dyn HttpClient>,
+        vapid_subject: None,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(FixedClock(1_764_690_000)),

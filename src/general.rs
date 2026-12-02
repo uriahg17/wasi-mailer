@@ -22,6 +22,9 @@ pub struct GeneralSettings {
     pub blocked_attachment_extensions: Vec<String>,
     /// Default IANA timezone for new accounts.
     pub default_timezone: String,
+    /// Optional contact URI included in VAPID assertions.
+    #[serde(default)]
+    pub vapid_subject: Option<String>,
 }
 
 impl Default for GeneralSettings {
@@ -34,6 +37,7 @@ impl Default for GeneralSettings {
             max_message_size_mb: 25,
             blocked_attachment_extensions: vec!["exe".to_owned(), "bat".to_owned()],
             default_timezone: "UTC".to_owned(),
+            vapid_subject: None,
         }
     }
 }
@@ -71,6 +75,13 @@ impl Validate for GeneralSettings {
         if self.default_timezone.trim().is_empty() || self.default_timezone.len() > 100 {
             errors.add("default_timezone", "must be a valid timezone name");
         }
+        if self
+            .vapid_subject
+            .as_deref()
+            .is_some_and(|subject| !is_valid_vapid_subject(subject))
+        {
+            errors.add("vapid_subject", "must be a mailto: or HTTPS contact URI");
+        }
         finish_validation(errors)
     }
 }
@@ -86,6 +97,10 @@ impl GeneralSettings {
             .iter()
             .map(|ext| ext.trim().trim_start_matches('.').to_ascii_lowercase())
             .collect();
+        self.vapid_subject = self
+            .vapid_subject
+            .map(|subject| subject.trim().to_owned())
+            .filter(|subject| !subject.is_empty());
         self
     }
 
@@ -102,6 +117,46 @@ impl GeneralSettings {
     pub fn max_message_bytes(&self) -> usize {
         self.max_message_size_mb as usize * 1024 * 1024
     }
+}
+
+/// Whether a string is a usable RFC 8292 contact URI.
+#[must_use]
+pub fn is_valid_vapid_subject(subject: &str) -> bool {
+    let subject = subject.trim();
+    if subject.is_empty()
+        || subject.len() > 500
+        || subject.chars().any(char::is_control)
+        || subject.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    if let Some(address) = subject.strip_prefix("mailto:") {
+        let mut parts = address.split('@');
+        let Some(local) = parts.next() else {
+            return false;
+        };
+        let Some(domain) = parts.next() else {
+            return false;
+        };
+        return !local.is_empty()
+            && !domain.is_empty()
+            && parts.next().is_none()
+            && local.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-')
+            })
+            && domain
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+            && !domain.starts_with('.')
+            && !domain.ends_with('.');
+    }
+    subject.parse::<http::Uri>().is_ok_and(|uri| {
+        uri.scheme_str() == Some("https")
+            && uri.host().is_some_and(|host| !host.is_empty())
+            && uri
+                .authority()
+                .is_some_and(|authority| !authority.as_str().contains('@'))
+    })
 }
 
 /// Loads the persisted policy, falling back to secure workspace defaults.

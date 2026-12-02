@@ -49,6 +49,7 @@ async fn setup() -> (TestApp, Arc<SqliteDatabase>, Arc<AtomicI64>) {
         queue: Arc::new(gol::queue::MemoryQueue::new()),
         transport_resolver: Arc::new(MemoryMailTransport::new()),
         provider_http: Arc::new(gol::http_client::MemoryHttpClient::new()),
+        vapid_subject: None,
         relay_secret: None,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),

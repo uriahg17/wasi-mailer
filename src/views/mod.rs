@@ -5,6 +5,7 @@ use crate::repo::{FolderSummary, MailboxSummary, User};
 
 /// Server-rendered administration views.
 pub mod admin;
+pub mod booking;
 /// Server-rendered calendar views.
 pub mod calendar;
 /// Shared settings and form components.

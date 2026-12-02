@@ -7,6 +7,8 @@ use std::time::{Duration, Instant};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
+use chrono::{NaiveDate, Utc};
+use chrono_tz::Tz;
 use gol::auth::{
     DEFAULT_SESSION_COOKIE, DEFAULT_SESSION_TTL_SECS, DbSessionStore, SessionStore,
     build_session_cookie, clear_session_cookie, extract_session_token, password,
@@ -15,6 +17,7 @@ use gol::db::Database;
 use gol::db::SqlValue;
 use gol::error::{GolError, Result, ValidationErrors};
 use gol::http_client::HttpRequest;
+use gol::mail::OutboundEmail;
 use gol::middleware::{OriginCsrfMiddleware, RequestIdMiddleware, SecurityHeadersMiddleware};
 use gol::queue::QueueProducer;
 use gol::rate_limit::{RateLimiter, enforce_rate_limit};
@@ -35,6 +38,10 @@ use crate::admin::{
 use crate::audit;
 use crate::aws;
 use crate::backup::{BackupDocument, export_backup, import_mbox, restore_backup};
+use crate::booking::{
+    BookingEventInput, compute_slots, delete_booking_event, find_public_booking_event,
+    list_booking_events, load_busy_times, local_day_bounds, public_user_slug, save_booking_event,
+};
 use crate::drive::{delete_drive_file, download_drive_file, list_drive_files, upload_drive_file};
 use crate::general::{GeneralSettings, load_general, save_general};
 #[cfg(all(not(target_arch = "wasm32"), feature = "serve"))]
@@ -71,6 +78,7 @@ use crate::rules::{
 };
 use crate::sanitize::sanitize_email_html;
 use crate::search::search_messages_scoped;
+use crate::views::booking::render_public_booking_page;
 use crate::views::{
     ComposeAlias, ComposePrefill, ShellContext, render_admin_mailbox_detail_page,
     render_admin_section_page, render_calendar_page, render_compose_page, render_contacts_page,
@@ -138,6 +146,8 @@ pub struct AppState {
     pub transport_resolver: Arc<dyn MailTransportResolver>,
     /// Mockable HTTP client for external provider APIs.
     pub provider_http: Arc<dyn gol::http_client::HttpClient>,
+    /// Optional deployment-specific Web Push contact URI.
+    pub vapid_subject: Option<String>,
     /// Optional Workers environment fallback for Cloudflare control-plane operations.
     #[cfg(target_arch = "wasm32")]
     pub cloudflare_api_token: Option<String>,
@@ -173,6 +183,57 @@ struct ComposeSendRequest {
     #[serde(flatten)]
     input: SendInput,
     send_at: Option<i64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct BookingSubmission {
+    name: String,
+    email: String,
+    starts_at: i64,
+    timezone: String,
+    #[serde(default)]
+    website: String,
+}
+
+fn booking_confirmation_email(
+    from: &str,
+    to: &str,
+    subject: &str,
+    icalendar: &str,
+) -> Result<OutboundEmail> {
+    let id = password::generate_opaque_token("bookmail")?;
+    let message_id = format!("<{id}@mail-gol>");
+    let boundary = format!("mailgol-{id}");
+    let body =
+        STANDARD.encode(b"Your appointment is confirmed. The calendar invitation is attached.\n");
+    let icalendar = STANDARD.encode(icalendar.as_bytes());
+    let subject = subject
+        .chars()
+        .filter(|character| !matches!(character, '\r' | '\n'))
+        .collect::<String>();
+    let raw_mime = format!(
+        "From: {from}\r\nTo: {to}\r\nSubject: {subject}\r\nMessage-ID: {message_id}\r\nMIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"{boundary}\"\r\n\r\n--{boundary}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\n{body}\r\n--{boundary}\r\nContent-Type: text/calendar; charset=utf-8; method=REQUEST; name=\"invite.ics\"\r\nContent-Disposition: attachment; filename=\"invite.ics\"\r\nContent-Transfer-Encoding: base64\r\n\r\n{icalendar}\r\n--{boundary}--\r\n"
+    );
+    Ok(OutboundEmail {
+        envelope_from: from.to_owned(),
+        envelope_to: vec![to.to_owned()],
+        message_id,
+        raw_mime: Bytes::from(raw_mime),
+    })
+}
+
+async fn booking_host_timezone(db: &dyn Database, user_id: &str) -> Result<Tz> {
+    let preferences = get_prefs(db, user_id).await?;
+    if let Some(timezone) = preferences.time_zone
+        && let Ok(timezone) = timezone.parse::<Tz>()
+    {
+        return Ok(timezone);
+    }
+    load_general(db)
+        .await?
+        .default_timezone
+        .parse::<Tz>()
+        .map_err(|_| GolError::Internal("workspace default timezone is invalid".to_owned()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -11167,6 +11228,100 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
+    // Booking event type management.
+    let s = Arc::clone(&state);
+    let router = router.get("/api/calendar/booking-events", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            match list_booking_events(s.db.as_ref(), &user.id).await {
+                Ok(events) => Json(serde_json::json!({"events":events})).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/calendar/booking-events", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let input: BookingEventInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            match save_booking_event(s.db.as_ref(), &user.id, None, &input, s.clock.now_unix())
+                .await
+            {
+                Ok(event) => {
+                    let mut response = Json(event).into_response();
+                    *response.status_mut() = StatusCode::CREATED;
+                    response
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.put("/api/calendar/booking-events/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: BookingEventInput = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            match save_booking_event(
+                s.db.as_ref(),
+                &user.id,
+                Some(&id),
+                &input,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(event) => Json(event).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/calendar/booking-events/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match delete_booking_event(s.db.as_ref(), &user.id, &id).await {
+                Ok(true) => Json(serde_json::json!({"deleted":true})).into_response(),
+                Ok(false) => {
+                    GolError::NotFound("booking event not found".to_owned()).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
     // GET /api/calendar/events
     let s = Arc::clone(&state);
     let router = router.get("/api/calendar/events", move |req| {
@@ -12818,6 +12973,261 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
+    // Public appointment booking pages and slot lookup.
+    let s = Arc::clone(&state);
+    let router = router.get("/book/:user_slug/:event_slug", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user_slug = match req.path_params().require("user_slug") {
+                Ok(value) => value.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let event_slug = match req.path_params().require("event_slug") {
+                Ok(value) => value.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let booking = match find_public_booking_event(s.db.as_ref(), &user_slug, &event_slug)
+                .await
+            {
+                Ok(Some(booking)) => booking,
+                Ok(None) => {
+                    return GolError::NotFound("booking page not found".to_owned()).into_response();
+                }
+                Err(error) => return error.into_response(),
+            };
+            Html(render_public_booking_page(&booking, &user_slug)).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/book/:user_slug/:event_slug/slots", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Debug, Default, Deserialize)]
+            struct SlotsQuery {
+                date: Option<String>,
+                timezone: Option<String>,
+            }
+            let user_slug = match req.path_params().require("user_slug") {
+                Ok(value) => value.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let event_slug = match req.path_params().require("event_slug") {
+                Ok(value) => value.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let query: SlotsQuery = req.query().unwrap_or_default();
+            let Some(date) = query
+                .date
+                .and_then(|value| NaiveDate::parse_from_str(&value, "%Y-%m-%d").ok())
+            else {
+                return GolError::BadRequest("date must use YYYY-MM-DD".to_owned()).into_response();
+            };
+            let Some(timezone) = query.timezone.and_then(|value| value.parse::<Tz>().ok()) else {
+                return GolError::BadRequest("timezone must be a valid IANA timezone".to_owned())
+                    .into_response();
+            };
+            let booking = match find_public_booking_event(s.db.as_ref(), &user_slug, &event_slug)
+                .await
+            {
+                Ok(Some(booking)) => booking,
+                Ok(None) => {
+                    return GolError::NotFound("booking page not found".to_owned()).into_response();
+                }
+                Err(error) => return error.into_response(),
+            };
+            let host_timezone =
+                match booking_host_timezone(s.db.as_ref(), &booking.event.user_id).await {
+                    Ok(timezone) => timezone,
+                    Err(error) => return error.into_response(),
+                };
+            let Some((day_start, day_end)) = local_day_bounds(date, timezone) else {
+                return Json(serde_json::json!({"slots":[]})).into_response();
+            };
+            let before = i64::from(booking.event.buffer_minutes) * 60;
+            let after =
+                i64::from(booking.event.duration_minutes + booking.event.buffer_minutes) * 60;
+            let busy = match load_busy_times(
+                s.db.as_ref(),
+                &booking.event.user_id,
+                day_start.saturating_sub(before),
+                day_end.saturating_add(after),
+            )
+            .await
+            {
+                Ok(times) => times,
+                Err(error) => return error.into_response(),
+            };
+            let now = s.clock.now_unix();
+            let slots = compute_slots(
+                &booking.event.availability,
+                date,
+                host_timezone,
+                timezone,
+                booking.event.duration_minutes,
+                booking.event.buffer_minutes,
+                &busy,
+            )
+            .into_iter()
+            .filter(|slot| slot.starts_at > now)
+            .collect::<Vec<_>>();
+            Json(serde_json::json!({"slots":slots})).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/api/book/:user_slug/:event_slug", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user_slug = match req.path_params().require("user_slug") {
+                Ok(value) => value.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let event_slug = match req.path_params().require("event_slug") {
+                Ok(value) => value.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            let input: BookingSubmission = match req.json() {
+                Ok(input) => input,
+                Err(error) => return error.into_response(),
+            };
+            let email = input.email.trim().to_ascii_lowercase();
+            if input.name.trim().is_empty()
+                || input.name.trim().len() > 120
+                || !gol::validation::is_valid_email(&email)
+            {
+                return GolError::BadRequest("enter a name and valid email address".to_owned())
+                    .into_response();
+            }
+            let visitor_ip = request_ip(&req).unwrap_or("unknown");
+            let rate_key = format!("booking:{user_slug}:{visitor_ip}:{email}");
+            if let Err(error) = enforce_rate_limit(
+                s.rate_limiter.as_ref(),
+                &rate_key,
+                5,
+                3_600,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                return error.into_response();
+            }
+            if !input.website.trim().is_empty() {
+                return Json(serde_json::json!({"confirmed":true})).into_response();
+            }
+            let booking = match find_public_booking_event(s.db.as_ref(), &user_slug, &event_slug)
+                .await
+            {
+                Ok(Some(booking)) => booking,
+                Ok(None) => {
+                    return GolError::NotFound("booking page not found".to_owned()).into_response();
+                }
+                Err(error) => return error.into_response(),
+            };
+            let host_timezone =
+                match booking_host_timezone(s.db.as_ref(), &booking.event.user_id).await {
+                    Ok(timezone) => timezone,
+                    Err(error) => return error.into_response(),
+                };
+            let Ok(timezone) = input.timezone.parse::<Tz>() else {
+                return GolError::BadRequest("timezone must be a valid IANA timezone".to_owned())
+                    .into_response();
+            };
+            let Some(instant) = chrono::DateTime::<Utc>::from_timestamp(input.starts_at, 0) else {
+                return GolError::BadRequest("invalid appointment time".to_owned()).into_response();
+            };
+            let date = instant.with_timezone(&timezone).date_naive();
+            let Some((day_start, day_end)) = local_day_bounds(date, timezone) else {
+                return GolError::BadRequest("invalid appointment date".to_owned()).into_response();
+            };
+            let before = i64::from(booking.event.buffer_minutes) * 60;
+            let after =
+                i64::from(booking.event.duration_minutes + booking.event.buffer_minutes) * 60;
+            let busy = match load_busy_times(
+                s.db.as_ref(),
+                &booking.event.user_id,
+                day_start.saturating_sub(before),
+                day_end.saturating_add(after),
+            )
+            .await
+            {
+                Ok(times) => times,
+                Err(error) => return error.into_response(),
+            };
+            let slots = compute_slots(
+                &booking.event.availability,
+                date,
+                host_timezone,
+                timezone,
+                booking.event.duration_minutes,
+                booking.event.buffer_minutes,
+                &busy,
+            );
+            let now = s.clock.now_unix();
+            let Some(slot) = slots
+                .into_iter()
+                .find(|slot| slot.starts_at == input.starts_at && slot.starts_at > now)
+            else {
+                return GolError::BadRequest(
+                    "that appointment time is no longer available".to_owned(),
+                )
+                .into_response();
+            };
+            let event_input = CalendarEventInput {
+                title: format!("{} with {}", booking.event.title, input.name.trim()),
+                description: Some(format!("Booked by {}", email)),
+                location: None,
+                starts_at: slot.starts_at,
+                ends_at: slot.ends_at,
+                all_day: false,
+                reminder_minutes: None,
+            };
+            let calendar_event = match create_calendar_event(
+                s.db.as_ref(),
+                &booking.event.user_id,
+                &event_input,
+                s.clock.now_unix(),
+            )
+            .await
+            {
+                Ok(event) => event,
+                Err(error) => return error.into_response(),
+            };
+            let mut icalendar = render_icalendar(std::slice::from_ref(&calendar_event));
+            icalendar = icalendar.replace(
+                "CALSCALE:GREGORIAN\r\n",
+                "CALSCALE:GREGORIAN\r\nMETHOD:REQUEST\r\n",
+            );
+            let subject = format!("Confirmed: {}", booking.event.title);
+            let sender_domain = booking
+                .host_email
+                .rsplit_once('@')
+                .map(|(_, domain)| domain)
+                .unwrap_or_default();
+            for recipient in [&email, &booking.host_email] {
+                let message = match booking_confirmation_email(
+                    &booking.host_email,
+                    recipient,
+                    &subject,
+                    &icalendar,
+                ) {
+                    Ok(message) => message,
+                    Err(error) => return error.into_response(),
+                };
+                if let Err(error) = s
+                    .transport_resolver
+                    .send_for_domain(sender_domain, message)
+                    .await
+                {
+                    tracing::warn!(%error, "booking confirmation email failed");
+                    return GolError::Internal("could not send booking confirmation".to_owned())
+                        .into_response();
+                }
+            }
+            Json(serde_json::json!({"confirmed":true,"starts_at":slot.starts_at})).into_response()
+        }
+    })?;
+
     // GET /calendar (SSR calendar view)
     let s = Arc::clone(&state);
     let router = router.get("/calendar", move |req| {
@@ -12855,7 +13265,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .map(|preferences| preferences.shortcuts_enabled)
                     .unwrap_or(true),
             };
-            Html(render_calendar_page(&ctx, &events)).into_response()
+            Html(render_calendar_page(
+                &ctx,
+                &events,
+                &public_user_slug(&user.id),
+            ))
+            .into_response()
         }
     })?;
 

@@ -2073,4 +2073,61 @@ CREATE TABLE IF NOT EXISTS push_subscriptions (
 ",
         ),
     },
+    Migration {
+        version: "0029",
+        name: "booking_event_types",
+        sqlite_sql: r"
+CREATE TABLE IF NOT EXISTS booking_events (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    duration_minutes INTEGER NOT NULL,
+    buffer_minutes INTEGER NOT NULL DEFAULT 0,
+    availability TEXT NOT NULL,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    UNIQUE (user_id, slug)
+);
+CREATE INDEX IF NOT EXISTS idx_booking_events_user_enabled ON booking_events(user_id, enabled);
+",
+        postgres_sql: Some(
+            r"
+CREATE TABLE IF NOT EXISTS booking_events (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    title TEXT NOT NULL,
+    slug TEXT NOT NULL,
+    duration_minutes INTEGER NOT NULL,
+    buffer_minutes INTEGER NOT NULL DEFAULT 0,
+    availability TEXT NOT NULL,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    UNIQUE (user_id, slug)
+);
+CREATE INDEX IF NOT EXISTS idx_booking_events_user_enabled ON booking_events(user_id, enabled);
+",
+        ),
+        mysql_sql: Some(
+            r"
+CREATE TABLE IF NOT EXISTS booking_events (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    user_id VARCHAR(64) NOT NULL,
+    title VARCHAR(255) NOT NULL,
+    slug VARCHAR(120) NOT NULL,
+    duration_minutes INT NOT NULL,
+    buffer_minutes INT NOT NULL DEFAULT 0,
+    availability TEXT NOT NULL,
+    enabled BOOLEAN NOT NULL DEFAULT TRUE,
+    created_at BIGINT NOT NULL,
+    updated_at BIGINT NOT NULL,
+    UNIQUE KEY uq_booking_events_user_slug (user_id, slug),
+    INDEX idx_booking_events_user_enabled (user_id, enabled),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+);
+",
+        ),
+    },
 ];
