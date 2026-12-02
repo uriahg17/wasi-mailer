@@ -1298,7 +1298,7 @@
       document.body.classList.remove("crm-inspector-open");
       return;
     }
-    if (window.innerWidth <= 767) document.body.classList.remove("crm-inspector-open");
+    if (window.innerWidth <= 1099) document.body.classList.remove("crm-inspector-open");
 
     const starredSet = new Set(JSON.parse(localStorage.getItem("mg_starred_contacts") || "[]"));
     const saveStarred = () => localStorage.setItem("mg_starred_contacts", JSON.stringify(Array.from(starredSet)));
@@ -1436,7 +1436,7 @@
       if (row) selectContact(row);
     });
     const initialContact = rowsEl.querySelector(".crm-row");
-    if (initialContact && window.innerWidth > 767) selectContact(initialContact);
+    if (initialContact && window.innerWidth > 1099) selectContact(initialContact);
 
     const copyBtn = document.getElementById("crm-det-copy");
     if (copyBtn) {
