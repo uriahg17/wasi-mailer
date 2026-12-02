@@ -380,6 +380,14 @@ fn agent_provider_config(
     })
 }
 
+pub(crate) async fn load_agent_provider_config(
+    db: &dyn Database,
+    secret_key: &[u8; 32],
+) -> Result<crate::agent::ProviderConfig> {
+    let stored = load_stored_agent_config(db).await?;
+    agent_provider_config(&stored, secret_key)
+}
+
 #[derive(Debug, Deserialize)]
 struct ComposeSendRequest {
     #[serde(flatten)]
@@ -2920,7 +2928,12 @@ async fn render_mail_view(
     path_view: Option<MailView>,
 ) -> Response {
     let Ok(user) = authenticate(state, req).await else {
-        return Redirect::found("/").into_response();
+        let destination = if req.cookie(MFA_CHALLENGE_COOKIE).is_some() {
+            "/"
+        } else {
+            "/login"
+        };
+        return Redirect::found(destination).into_response();
     };
     let query: MessageListQuery = req.query().unwrap_or_default();
     let view = path_view.unwrap_or_else(|| mail_view_from_slug(query.folder.as_deref()));
@@ -7688,8 +7701,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 };
                 Redirect::found(target).into_response()
             } else {
-                let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
-                Html(render_login_page(None, branding.as_ref())).into_response()
+                Redirect::found("/login").into_response()
             }
         }
     })?;
@@ -7832,7 +7844,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 images: Option<u8>,
             }
             let Ok(user) = authenticate(&s, &req).await else {
-                return Redirect::found("/").into_response();
+                return Redirect::found("/login").into_response();
             };
             let msg_id = match req.path_params().require("id") {
                 Ok(id) => id.to_owned(),
@@ -8735,7 +8747,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 draft_id: Option<String>,
             }
             let Ok(user) = authenticate(&s, &req).await else {
-                return Redirect::found("/").into_response();
+                return Redirect::found("/login").into_response();
             };
             let cq: ComposeQ = req.query().unwrap_or_default();
             let read_scope =
@@ -16100,6 +16112,9 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         async move {
             let actor = match authenticate_admin(&s, &req).await {
                 Ok(user) => user,
+                Err(GolError::Forbidden(_)) => {
+                    return GolError::Forbidden("admin access required".to_owned()).into_response();
+                }
                 Err(_) => return Redirect::found("/login").into_response(),
             };
             let id = match req.path_params().require("id") {
@@ -17083,8 +17098,15 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     })?;
 
     // GET /settings
-    let router = router.get("/settings", move |_req| async move {
-        Redirect::found("/settings/account").into_response()
+    let s = Arc::clone(&state);
+    let router = router.get("/settings", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if authenticate(&s, &req).await.is_err() {
+                return Redirect::found("/login").into_response();
+            }
+            Redirect::found("/settings/account").into_response()
+        }
     })?;
     let s = Arc::clone(&state);
     let router = router.get("/settings/mailboxes/:id", move |req| {

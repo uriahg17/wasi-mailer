@@ -730,12 +730,65 @@ pub fn calculate_cost_micros(
         / 1_000_000
 }
 
-/// Processes a queued long-running unread-summary job and persists progress and its result.
+struct QueuedJobRuntime<'a> {
+    http: &'a dyn HttpClient,
+    #[cfg(feature = "workers")]
+    workers_ai: Option<&'a worker::Ai>,
+}
+
+/// Processes a queued unread-summary job with the configured HTTP provider.
 pub async fn process_queued_job(
     db: &dyn Database,
     job_id: &str,
     now_unix: i64,
     events: Option<&dyn EventPublisher>,
+    http: &dyn HttpClient,
+    secret_key: &[u8; 32],
+) -> Result<bool> {
+    process_queued_job_inner(
+        db,
+        job_id,
+        now_unix,
+        events,
+        secret_key,
+        QueuedJobRuntime {
+            http,
+            #[cfg(feature = "workers")]
+            workers_ai: None,
+        },
+    )
+    .await
+}
+
+/// Processes a queued unread-summary job, preferring the Workers AI binding when configured.
+#[cfg(feature = "workers")]
+pub async fn process_queued_job_with_binding(
+    db: &dyn Database,
+    job_id: &str,
+    now_unix: i64,
+    events: Option<&dyn EventPublisher>,
+    http: &dyn HttpClient,
+    secret_key: &[u8; 32],
+    workers_ai: Option<&worker::Ai>,
+) -> Result<bool> {
+    process_queued_job_inner(
+        db,
+        job_id,
+        now_unix,
+        events,
+        secret_key,
+        QueuedJobRuntime { http, workers_ai },
+    )
+    .await
+}
+
+async fn process_queued_job_inner(
+    db: &dyn Database,
+    job_id: &str,
+    now_unix: i64,
+    events: Option<&dyn EventPublisher>,
+    secret_key: &[u8; 32],
+    runtime: QueuedJobRuntime<'_>,
 ) -> Result<bool> {
     let Some(job) = db
         .query_one(
@@ -799,7 +852,7 @@ pub async fn process_queued_job(
         .map(|id| SqlValue::from(id.as_str()))
         .collect::<Vec<_>>();
     let rows = db.query(&sql, &params).await?;
-    let result = if rows.is_empty() {
+    let local_summary = if rows.is_empty() {
         "There are no unread messages in the authorized mailboxes.".to_owned()
     } else {
         let lines = rows
@@ -815,8 +868,58 @@ pub async fn process_queued_job(
             .collect::<Vec<_>>();
         format!("Unread messages ({}):\n{}", rows.len(), lines.join("\n"))
     };
-    let input_tokens = u64::try_from(job.text("input_text")?.len().div_ceil(4)).unwrap_or(0);
-    let output_tokens = u64::try_from(result.len().div_ceil(4)).unwrap_or(0);
+    let config = crate::routes::load_agent_provider_config(db, secret_key).await?;
+    let (result, input_tokens, output_tokens) = if config.provider == Provider::Local {
+        let input_tokens = u64::try_from(
+            job.text("input_text")?
+                .len()
+                .saturating_add(local_summary.len())
+                .div_ceil(4),
+        )
+        .unwrap_or(0);
+        let output_tokens = u64::try_from(local_summary.len().div_ceil(4)).unwrap_or(0);
+        (local_summary.clone(), input_tokens, output_tokens)
+    } else {
+        let prompt = format!(
+            "{}\n\nUnread messages available to summarize:\n{}",
+            job.text("input_text")?,
+            local_summary
+        );
+        let messages = [
+            ChatMessage {
+                role: "system".to_owned(),
+                content: "Summarize the supplied unread messages accurately and concisely. Do not invent details or claim to have performed actions.".to_owned(),
+                tool_calls: None,
+                tool_call_id: None,
+            },
+            ChatMessage {
+                role: "user".to_owned(),
+                content: prompt,
+                tool_calls: None,
+                tool_call_id: None,
+            },
+        ];
+        let completion = {
+            #[cfg(feature = "workers")]
+            if config.provider == Provider::WorkersAi
+                && let Some(ai) = runtime.workers_ai.as_ref()
+            {
+                complete_with_binding(ai, &config, &messages, &[]).await?
+            } else {
+                complete(runtime.http, &config, &messages, &[]).await?
+            }
+            #[cfg(not(feature = "workers"))]
+            {
+                complete(runtime.http, &config, &messages, &[]).await?
+            }
+        };
+        let result = if completion.text.trim().is_empty() {
+            local_summary
+        } else {
+            completion.text
+        };
+        (result, completion.input_tokens, completion.output_tokens)
+    };
     let price_sql = match db.dialect() {
         gol::db::SqlDialect::Mysql => {
             "SELECT `value` AS setting_value FROM app_settings WHERE `key` = 'ai_model_prices'"
@@ -831,7 +934,7 @@ pub async fn process_queued_job(
         .and_then(|row| row.text("setting_value").ok())
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
         .unwrap_or_default();
-    let model = "local-deterministic";
+    let model = config.model.as_str();
     let cost = calculate_cost_micros(model, input_tokens, output_tokens, &prices);
     let usage_id = gol::auth::password::generate_opaque_token("aiu")?;
     db.execute(

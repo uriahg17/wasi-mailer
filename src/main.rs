@@ -43,6 +43,8 @@ impl QueueProducer for NativeInboundQueueRouter {
 struct NativeAgentQueueConsumer {
     db: Arc<dyn gol::db::Database>,
     events: Arc<dyn EventPublisher>,
+    provider_http: Arc<dyn gol::http_client::HttpClient>,
+    secret_key: [u8; 32],
 }
 
 #[async_trait::async_trait]
@@ -60,6 +62,8 @@ impl QueueConsumer for NativeAgentQueueConsumer {
             job_id,
             mail_gol::routes::SystemClock.now_unix(),
             Some(self.events.as_ref()),
+            self.provider_http.as_ref(),
+            &self.secret_key,
         )
         .await?;
         Ok(QueueOutcome::Ack)
@@ -129,6 +133,8 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
     let agent_consumer = NativeAgentQueueConsumer {
         db: Arc::clone(&db) as Arc<dyn gol::db::Database>,
         events: Arc::clone(&events) as Arc<dyn EventPublisher>,
+        provider_http: Arc::clone(&provider_http),
+        secret_key,
     };
     let agent_queue_drain = Arc::clone(&agent_queue);
     tokio::spawn(async move {

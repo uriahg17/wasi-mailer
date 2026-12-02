@@ -498,6 +498,7 @@ pub async fn queue(
     let secret_key = crate::secret_box::key_from_secret(app_secret.as_deref());
     let provider_http: Arc<dyn gol::http_client::HttpClient> =
         Arc::new(gol::http_client::WorkersHttpClient);
+    let workers_ai = env.ai("AI").ok();
     let transport_resolver = DomainTransportResolver::with_runtime(
         Arc::clone(&db) as Arc<dyn Database>,
         mail_transport,
@@ -531,7 +532,17 @@ pub async fn queue(
                 continue;
             };
             let now = (worker::Date::now().as_millis() / 1_000) as i64;
-            match crate::agent::process_queued_job(db.as_ref(), &job_id, now, None).await {
+            match crate::agent::process_queued_job_with_binding(
+                db.as_ref(),
+                &job_id,
+                now,
+                None,
+                provider_http.as_ref(),
+                &secret_key,
+                workers_ai.as_ref(),
+            )
+            .await
+            {
                 Ok(_) => msg.ack(),
                 Err(_) => msg.retry(),
             }

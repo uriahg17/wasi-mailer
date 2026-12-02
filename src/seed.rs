@@ -232,11 +232,15 @@ pub async fn seed_demo_data(db: &dyn Database, store: &dyn ObjectStore) -> Resul
 }
 
 async fn seed_mail_view_demo_data(db: &dyn Database, store: &dyn ObjectStore) -> Result<()> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| {
-            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-        });
+    let now = if std::env::var_os("MAIL_GOL_REALISTIC_SEED").is_some() {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |duration| {
+                i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+            })
+    } else {
+        1_764_670_000
+    };
     for mailbox_id in ["mb_alice", "mb_bob", "mb_team"] {
         crate::repo::ensure_system_folders(db, mailbox_id).await?;
     }
@@ -376,6 +380,230 @@ async fn seed_mail_view_demo_data(db: &dyn Database, store: &dyn ObjectStore) ->
         )
         .await?;
     }
+    if std::env::var_os("MAIL_GOL_REALISTIC_SEED").is_some() {
+        for (id, sender, subject, thread, read) in [
+            (
+                "msg_seed_01",
+                "dana@partner.test",
+                "Design review notes",
+                "thread_design",
+                false,
+            ),
+            (
+                "msg_seed_02",
+                "dana@partner.test",
+                "Re: Design review notes",
+                "thread_design",
+                false,
+            ),
+            (
+                "msg_seed_03",
+                "marcus@acme.test",
+                "WASI release checklist",
+                "thread_wasi",
+                false,
+            ),
+            (
+                "msg_seed_04",
+                "marcus@acme.test",
+                "Re: WASI release checklist",
+                "thread_wasi",
+                true,
+            ),
+            (
+                "msg_seed_05",
+                "priya@example.test",
+                "Sprint planning agenda",
+                "thread_sprint",
+                false,
+            ),
+            (
+                "msg_seed_06",
+                "priya@example.test",
+                "Re: Sprint planning agenda",
+                "thread_sprint",
+                true,
+            ),
+            (
+                "msg_seed_07",
+                "billing@cloudhost.test",
+                "Your CloudHost invoice",
+                "thread_invoice",
+                false,
+            ),
+            (
+                "msg_seed_08",
+                "billing@cloudhost.test",
+                "Payment receipt",
+                "thread_receipts",
+                true,
+            ),
+            (
+                "msg_seed_09",
+                "security@partner.test",
+                "Quarterly security review",
+                "thread_security",
+                false,
+            ),
+            (
+                "msg_seed_10",
+                "security@partner.test",
+                "Re: Quarterly security review",
+                "thread_security",
+                false,
+            ),
+            (
+                "msg_seed_11",
+                "news@rustweekly.test",
+                "Rust Weekly: async runtimes",
+                "thread_news",
+                true,
+            ),
+            (
+                "msg_seed_12",
+                "ops@example.test",
+                "Service health report",
+                "thread_ops",
+                false,
+            ),
+            (
+                "msg_seed_13",
+                "ops@example.test",
+                "Re: Service health report",
+                "thread_ops",
+                true,
+            ),
+            (
+                "msg_seed_14",
+                "events@community.test",
+                "Rust meetup next week",
+                "thread_meetup",
+                false,
+            ),
+        ] {
+            db.execute(
+                "INSERT OR IGNORE INTO messages
+                (id, mailbox_id, folder_id, thread_id, rfc_message_id, sender_name,
+                 sender_address, recipient_addresses, subject, snippet, body_text,
+                 is_read, is_starred, received_at)
+             VALUES (?, 'mb_alice', ?, ?, ?, ?, ?, 'alice@example.test', ?, ?, ?, ?, 0, ?)",
+                &[
+                    SqlValue::from(id),
+                    SqlValue::from(inbox.as_str()),
+                    SqlValue::from(thread),
+                    SqlValue::from(format!("<{id}@example.test>")),
+                    SqlValue::from(sender.split('@').next().unwrap_or("Sender")),
+                    SqlValue::from(sender),
+                    SqlValue::from(subject),
+                    SqlValue::from(format!("A note from {sender} about {subject}.")),
+                    SqlValue::from(format!("Hello Alice, here are the details for {subject}.")),
+                    SqlValue::from(read),
+                    SqlValue::from(now - 86_400 + i64::from(id.as_bytes()[9])),
+                ],
+            )
+            .await?;
+        }
+        let sent = db
+            .query_one(
+                "SELECT id FROM folders WHERE mailbox_id = 'mb_alice' AND slug = 'sent'",
+                &[],
+            )
+            .await?
+            .ok_or_else(|| gol::error::GolError::Internal("Alice Sent folder missing".to_owned()))?
+            .text("id")?;
+        let drafts = db
+            .query_one(
+                "SELECT id FROM folders WHERE mailbox_id = 'mb_alice' AND slug = 'drafts'",
+                &[],
+            )
+            .await?
+            .ok_or_else(|| {
+                gol::error::GolError::Internal("Alice Drafts folder missing".to_owned())
+            })?
+            .text("id")?;
+        let scheduled = db
+            .query_one(
+                "SELECT id FROM folders WHERE mailbox_id = 'mb_alice' AND slug = 'scheduled'",
+                &[],
+            )
+            .await?
+            .ok_or_else(|| {
+                gol::error::GolError::Internal("Alice Scheduled folder missing".to_owned())
+            })?
+            .text("id")?;
+        for (id, folder, sender, recipient, subject, body) in [
+            (
+                "msg_seed_draft_1",
+                drafts.as_str(),
+                "alice@example.test",
+                "dana@partner.test",
+                "Design handoff",
+                "Sharing the updated mockups shortly.",
+            ),
+            (
+                "msg_seed_draft_2",
+                drafts.as_str(),
+                "alice@example.test",
+                "marcus@acme.test",
+                "Runtime notes",
+                "A few follow-up notes for the release.",
+            ),
+            (
+                "msg_seed_scheduled",
+                scheduled.as_str(),
+                "alice@example.test",
+                "team@example.test",
+                "Monday project update",
+                "The latest project status and next steps.",
+            ),
+            (
+                "msg_seed_sent_1",
+                sent.as_str(),
+                "alice@example.test",
+                "dana@partner.test",
+                "Re: Design review",
+                "Thanks for the thoughtful feedback.",
+            ),
+            (
+                "msg_seed_sent_2",
+                sent.as_str(),
+                "alice@example.test",
+                "priya@example.test",
+                "Sprint recap",
+                "Here are the action items from today.",
+            ),
+        ] {
+            db.execute(
+            "INSERT OR IGNORE INTO messages
+                (id, mailbox_id, folder_id, thread_id, rfc_message_id, sender_name,
+                 sender_address, recipient_addresses, subject, snippet, body_text, is_read, received_at)
+             VALUES (?, 'mb_alice', ?, ?, ?, 'Alice Chen', ?, ?, ?, ?, ?, 1, ?)",
+            &[
+                SqlValue::from(id),
+                SqlValue::from(folder),
+                SqlValue::from(format!("thread_{id}")),
+                SqlValue::from(format!("<{id}@example.test>")),
+                SqlValue::from(sender),
+                SqlValue::from(recipient),
+                SqlValue::from(subject),
+                SqlValue::from(body),
+                SqlValue::from(body),
+                SqlValue::from(now + 200),
+            ],
+        )
+        .await?;
+        }
+        for (id, token_hash) in [
+            ("msg_seed_sent_1", "seed-tracking-1"),
+            ("msg_seed_sent_2", "seed-tracking-2"),
+        ] {
+            db.execute(
+            "INSERT OR IGNORE INTO message_tracking (message_id, token_hash, created_at) VALUES (?, ?, ?)",
+            &[SqlValue::from(id), SqlValue::from(token_hash), SqlValue::from(now)],
+        )
+        .await?;
+        }
+    }
     db.execute(
         "UPDATE messages SET auth_results = ?
          WHERE id IN ('msg_alice_1', 'msg_alice_2')",
@@ -394,7 +622,11 @@ async fn seed_mail_view_demo_data(db: &dyn Database, store: &dyn ObjectStore) ->
 
 /// Seeds realistic demo data for Contacts, Calendar, and Drive (idempotent, safe to run on startup).
 pub async fn seed_workspace_demo_data(db: &dyn Database, store: &dyn ObjectStore) -> Result<()> {
-    let now: i64 = 1_764_670_000;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |duration| {
+            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
+        });
 
     // Contacts for Alice
     for (id, name, email, phone, org, notes) in [
@@ -604,6 +836,36 @@ pub async fn seed_workspace_demo_data(db: &dyn Database, store: &dyn ObjectStore
         )
         .await?;
     }
+
+    for (id, name) in [
+        ("drv_folder_projects", "Projects"),
+        ("drv_folder_finance", "Finance"),
+        ("drv_folder_brand", "Brand assets"),
+    ] {
+        db.execute(
+            "INSERT OR IGNORE INTO drive_folders (id, user_id, name, created_at, updated_at) VALUES (?, 'usr_alice', ?, ?, ?)",
+            &[SqlValue::from(id), SqlValue::from(name), SqlValue::from(now), SqlValue::from(now)],
+        )
+        .await?;
+    }
+    for (file_id, folder_id) in [
+        ("drv_demo_3", "drv_folder_projects"),
+        ("drv_demo_2", "drv_folder_finance"),
+    ] {
+        db.execute(
+            "UPDATE drive_files SET parent_id = ? WHERE id = ? AND user_id = 'usr_alice'",
+            &[SqlValue::from(folder_id), SqlValue::from(file_id)],
+        )
+        .await?;
+    }
+    let availability = r#"{"monday":[{"start":"09:00","end":"17:00"}],"tuesday":[{"start":"09:00","end":"17:00"}],"wednesday":[{"start":"09:00","end":"17:00"}],"thursday":[{"start":"09:00","end":"17:00"}],"friday":[{"start":"09:00","end":"17:00"}]}"#;
+    db.execute(
+        "INSERT OR IGNORE INTO booking_events
+            (id, user_id, title, slug, duration_minutes, buffer_minutes, availability, enabled, created_at, updated_at)
+         VALUES ('booking_demo_intro', 'usr_alice', 'Introductory call', 'intro', 30, 10, ?, 1, ?, ?)",
+        &[SqlValue::from(availability), SqlValue::from(now), SqlValue::from(now)],
+    )
+    .await?;
 
     Ok(())
 }

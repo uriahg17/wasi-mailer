@@ -476,9 +476,16 @@ async fn queued_unread_summary_persists_progress_result_and_usage() {
     let job_id = body["job_id"].as_str().expect("agent job ID");
     assert_eq!(harness.queue.pending_len().expect("queue size"), 1);
     let events: Option<&dyn EventPublisher> = None;
-    let result = process_queued_job(harness.db.as_ref(), job_id, 1_764_690_001, events)
-        .await
-        .expect("process agent job");
+    let result = process_queued_job(
+        harness.db.as_ref(),
+        job_id,
+        1_764_690_001,
+        events,
+        harness.http.as_ref(),
+        &harness.secret_key,
+    )
+    .await
+    .expect("process agent job");
     assert!(result);
     let job = harness
         .db
@@ -507,6 +514,99 @@ async fn queued_unread_summary_persists_progress_result_and_usage() {
         .expect("usage query")
         .expect("usage");
     assert_eq!(usage.i64("count").unwrap_or_default(), 1);
+    assert!(
+        harness
+            .http
+            .recorded_requests()
+            .expect("local fallback request count")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "queued provider test verifies completion and usage persistence"
+)]
+async fn queued_unread_summary_uses_configured_provider_and_records_usage() {
+    let harness = support::setup().await;
+    set_provider_config(
+        &harness,
+        Provider::OpenAi,
+        "gpt-4o-mini",
+        "agent-job-test-key",
+        100_000,
+        128,
+    )
+    .await;
+    harness
+        .http
+        .push_response(mock_response(
+            r#"{"choices":[{"message":{"content":"The unread mail includes a deployment digest and a reply request."}}],"usage":{"prompt_tokens":112,"completion_tokens":18}}"#,
+        ))
+        .expect("queue provider response");
+    let cookie = login(&harness.app).await;
+    let response = harness
+        .app
+        .post_json(
+            "/api/ai/chat",
+            &serde_json::json!({"mailbox_id":"mb_alice","prompt":"summarize my unread"}),
+            &[("cookie", cookie.as_str()), ("origin", ORIGIN)],
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = serde_json::from_slice(response.body()).expect("chat response");
+    let job_id = body["job_id"].as_str().expect("agent job ID");
+    process_queued_job(
+        harness.db.as_ref(),
+        job_id,
+        1_764_690_001,
+        None,
+        harness.http.as_ref(),
+        &harness.secret_key,
+    )
+    .await
+    .expect("process configured-provider agent job");
+
+    let job = harness
+        .db
+        .query_one(
+            "SELECT status, result FROM agent_jobs WHERE id = ?",
+            &[SqlValue::from(job_id)],
+        )
+        .await
+        .expect("job query")
+        .expect("job");
+    assert_eq!(job.text("status").unwrap_or_default(), "completed");
+    assert_eq!(
+        job.opt_text("result").ok().flatten().as_deref(),
+        Some("The unread mail includes a deployment digest and a reply request.")
+    );
+    let requests = harness.http.recorded_requests().expect("provider request");
+    assert_eq!(requests.len(), 1);
+    let request: Value = serde_json::from_slice(&requests[0].body).expect("provider request body");
+    assert_eq!(request["model"], "gpt-4o-mini");
+    assert!(
+        request["messages"]
+            .as_array()
+            .is_some_and(|messages| messages.iter().any(|message| {
+                message["content"]
+                    .as_str()
+                    .is_some_and(|content| content.contains("Unread messages ("))
+            }))
+    );
+    let usage = harness
+        .db
+        .query_one(
+            "SELECT model, input_tokens, output_tokens FROM ai_usage WHERE request_type = 'agent-job'",
+            &[],
+        )
+        .await
+        .expect("usage query")
+        .expect("usage row");
+    assert_eq!(usage.text("model").unwrap_or_default(), "gpt-4o-mini");
+    assert_eq!(usage.i64("input_tokens").unwrap_or_default(), 112);
+    assert_eq!(usage.i64("output_tokens").unwrap_or_default(), 18);
 }
 
 #[tokio::test]
