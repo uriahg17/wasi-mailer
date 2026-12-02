@@ -140,4 +140,38 @@ CREATE TABLE IF NOT EXISTS inbound_events (
         postgres_sql: None,
         mysql_sql: None,
     },
+    Migration {
+        version: "0004",
+        name: "fts5_search",
+        sqlite_sql: r"
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+    message_id UNINDEXED,
+    mailbox_id UNINDEXED,
+    subject,
+    sender_name,
+    sender_address,
+    body_text
+);
+
+INSERT INTO messages_fts (message_id, mailbox_id, subject, sender_name, sender_address, body_text)
+SELECT id, mailbox_id, subject, sender_name, sender_address, body_text FROM messages;
+
+CREATE TRIGGER IF NOT EXISTS trg_messages_fts_insert AFTER INSERT ON messages BEGIN
+    INSERT INTO messages_fts (message_id, mailbox_id, subject, sender_name, sender_address, body_text)
+    VALUES (new.id, new.mailbox_id, new.subject, new.sender_name, new.sender_address, new.body_text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_messages_fts_delete AFTER DELETE ON messages BEGIN
+    DELETE FROM messages_fts WHERE message_id = old.id;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_messages_fts_update AFTER UPDATE ON messages BEGIN
+    DELETE FROM messages_fts WHERE message_id = old.id;
+    INSERT INTO messages_fts (message_id, mailbox_id, subject, sender_name, sender_address, body_text)
+    VALUES (new.id, new.mailbox_id, new.subject, new.sender_name, new.sender_address, new.body_text);
+END;
+",
+        postgres_sql: None,
+        mysql_sql: None,
+    },
 ];

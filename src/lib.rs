@@ -3,10 +3,12 @@
 pub mod access;
 pub mod inbound;
 pub mod outbound;
+pub mod providers;
 pub mod repo;
 pub mod routes;
 pub mod sanitize;
 pub mod schema;
+pub mod search;
 pub mod seed;
 pub mod threading;
 pub mod views;

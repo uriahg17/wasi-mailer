@@ -8,6 +8,8 @@ use gol::auth::DEFAULT_SESSION_COOKIE;
 use gol::db::run_migrations;
 use gol::db::sqlite::SqliteDatabase;
 use gol::mail::{MailTransport, MemoryMailTransport};
+use gol::rate_limit::MemoryRateLimiter;
+use gol::realtime::MemoryEventBus;
 use gol::storage::{MemoryObjectStore, ObjectStore};
 use gol::testing::TestApp;
 use http::StatusCode;
@@ -39,6 +41,8 @@ async fn setup_app() -> (TestApp, Arc<MemoryMailTransport>, Arc<MemoryObjectStor
         db,
         store: Arc::clone(&store) as Arc<dyn ObjectStore>,
         mail_transport: Arc::clone(&transport) as Arc<dyn MailTransport>,
+        rate_limiter: Arc::new(MemoryRateLimiter::new()),
+        events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(FixedClock(1_764_672_000)),
         secure_cookies: false,
         allowed_origins: vec!["http://localhost:8787".to_owned()],

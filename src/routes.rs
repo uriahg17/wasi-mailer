@@ -10,6 +10,8 @@ use gol::db::Database;
 use gol::error::{GolError, Result};
 use gol::mail::MailTransport;
 use gol::middleware::{OriginCsrfMiddleware, RequestIdMiddleware, SecurityHeadersMiddleware};
+use gol::rate_limit::{RateLimiter, enforce_rate_limit};
+use gol::realtime::{EventPublisher, RealtimeEvent};
 use gol::response::{Binary, Html, IntoResponse, Json, Redirect, Response, append_header};
 use gol::storage::ObjectStore;
 use gol::{PageRequest, Request, Router};
@@ -24,6 +26,7 @@ use crate::repo::{
     User, find_user_by_id, find_user_for_login, get_attachment, get_message_detail, list_folders,
     list_messages,
 };
+use crate::search::search_messages;
 use crate::views::{
     render_compose_page, render_inbox_page, render_login_page, render_message_page,
 };
@@ -61,8 +64,12 @@ pub struct AppState {
     pub db: Arc<dyn Database>,
     /// Object storage backend (R2, local FS, or memory).
     pub store: Arc<dyn ObjectStore>,
-    /// Outbound mail transport (fake/memory in Milestone B; real providers later).
+    /// Outbound mail transport (memory, Resend, or Workers `send_email`).
     pub mail_transport: Arc<dyn MailTransport>,
+    /// Rate limiter for auth and outbound send endpoints.
+    pub rate_limiter: Arc<dyn RateLimiter>,
+    /// Realtime mailbox event publisher.
+    pub events: Arc<dyn EventPublisher>,
     /// Clock for session expiry checks.
     pub clock: Arc<dyn Clock>,
     /// Whether to emit `Secure` on session cookies.
@@ -107,6 +114,15 @@ async fn authenticate(state: &AppState, req: &Request) -> Result<User> {
 }
 
 async fn perform_login(state: &AppState, email: &str, pw: &str) -> Result<(User, String)> {
+    let rl_key = format!("login:{}", email.trim().to_ascii_lowercase());
+    enforce_rate_limit(
+        state.rate_limiter.as_ref(),
+        &rl_key,
+        10,
+        60,
+        state.clock.now_unix(),
+    )
+    .await?;
     let Some(record) = find_user_for_login(state.db.as_ref(), email).await? else {
         return Err(GolError::Unauthorized(
             "invalid email or password".to_owned(),
@@ -575,6 +591,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(u) => u,
                 Err(e) => return e.into_response(),
             };
+            let rl_key = format!("send:{}", user.id);
+            if let Err(e) =
+                enforce_rate_limit(s.rate_limiter.as_ref(), &rl_key, 20, 60, s.clock.now_unix())
+                    .await
+            {
+                return e.into_response();
+            }
             let input: SendInput = match req.json() {
                 Ok(p) => p,
                 Err(e) => return e.into_response(),
@@ -589,21 +612,104 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(sc) => sc,
                 Err(e) => return e.into_response(),
             };
+            let now = s.clock.now_unix();
             match send_message(
                 s.db.as_ref(),
                 s.store.as_ref(),
                 s.mail_transport.as_ref(),
                 &send_scope,
                 &input,
-                s.clock.now_unix(),
+                now,
             )
             .await
             {
                 Ok(res) => {
+                    let _ = s
+                        .events
+                        .publish(RealtimeEvent {
+                            topic: format!("mailbox:{}", input.mailbox_id),
+                            event_type: "message.sent".to_owned(),
+                            payload: serde_json::json!({
+                                "id": res.id,
+                                "thread_id": res.thread_id,
+                                "mailbox_id": input.mailbox_id,
+                            }),
+                            timestamp: now,
+                        })
+                        .await;
                     let mut resp = Json(res).into_response();
                     *resp.status_mut() = StatusCode::CREATED;
                     resp
                 }
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // GET /api/search?q=...&page=1&per_page=25
+    let s = Arc::clone(&state);
+    let router = router.get("/api/search", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Debug, Default, Deserialize)]
+            struct SearchQuery {
+                #[serde(default)]
+                q: String,
+                page: Option<u32>,
+                per_page: Option<u32>,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let sq: SearchQuery = req.query().unwrap_or_default();
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
+                    .await
+                {
+                    Ok(sc) => sc,
+                    Err(e) => return e.into_response(),
+                };
+            let page_req = PageRequest {
+                page: sq.page.unwrap_or(1).max(1),
+                per_page: sq.per_page.unwrap_or(25).clamp(1, 100),
+            };
+            match search_messages(s.db.as_ref(), &scope, &sq.q, page_req).await {
+                Ok(page) => Json(page).into_response(),
+                Err(e) => e.into_response(),
+            }
+        }
+    })?;
+
+    // GET /api/events?since=<unix>
+    let s = Arc::clone(&state);
+    let router = router.get("/api/events", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Debug, Default, Deserialize)]
+            struct EventsQuery {
+                #[serde(default)]
+                since: i64,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(u) => u,
+                Err(e) => return e.into_response(),
+            };
+            let eq: EventsQuery = req.query().unwrap_or_default();
+            let scope =
+                match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
+                    .await
+                {
+                    Ok(sc) => sc,
+                    Err(e) => return e.into_response(),
+                };
+            let topics: Vec<String> = scope
+                .mailbox_ids()
+                .iter()
+                .map(|id| format!("mailbox:{id}"))
+                .collect();
+            match s.events.recent_for_topics(&topics, eq.since).await {
+                Ok(events) => Json(serde_json::json!({ "events": events })).into_response(),
                 Err(e) => e.into_response(),
             }
         }

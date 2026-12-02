@@ -7,6 +7,8 @@ use std::sync::Arc;
 use gol::db::run_migrations;
 use gol::db::sqlite::SqliteDatabase;
 use gol::mail::MemoryMailTransport;
+use gol::rate_limit::MemoryRateLimiter;
+use gol::realtime::MemoryEventBus;
 use gol::storage::fs::FsObjectStore;
 use mail_gol::routes::{AppState, SystemClock, build_router};
 use mail_gol::schema::MIGRATIONS;
@@ -33,6 +35,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         db,
         store,
         mail_transport: Arc::new(MemoryMailTransport::new()),
+        rate_limiter: Arc::new(MemoryRateLimiter::new()),
+        events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(SystemClock),
         secure_cookies: false,
         allowed_origins: vec![format!("http://{addr}")],

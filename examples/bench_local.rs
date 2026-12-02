@@ -13,6 +13,8 @@ use gol::db::sqlite::SqliteDatabase;
 use gol::db::{Database, run_migrations};
 use gol::mail::{MailTransport, MemoryMailTransport};
 use gol::queue::MemoryQueue;
+use gol::rate_limit::MemoryRateLimiter;
+use gol::realtime::MemoryEventBus;
 use gol::storage::{MemoryObjectStore, ObjectStore};
 use gol::testing::TestApp;
 use mail_gol::inbound::{InboundConsumer, ingest_raw_email};
@@ -56,6 +58,8 @@ async fn main() {
         db: Arc::clone(&db) as Arc<dyn Database>,
         store: Arc::clone(&store) as Arc<dyn ObjectStore>,
         mail_transport: Arc::clone(&transport) as Arc<dyn MailTransport>,
+        rate_limiter: Arc::new(MemoryRateLimiter::new()),
+        events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(FixedClock(1_764_680_000)),
         secure_cookies: false,
         allowed_origins: vec!["http://localhost:8787".to_owned()],

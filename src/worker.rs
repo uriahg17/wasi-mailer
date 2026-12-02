@@ -6,6 +6,8 @@ use bytes::Bytes;
 use gol::db::d1::D1Adapter;
 use gol::mail::MemoryMailTransport;
 use gol::queue::{QueueOutcome, WorkersQueueProducer};
+use gol::rate_limit::MemoryRateLimiter;
+use gol::realtime::MemoryEventBus;
 use gol::runtime::workers::handle_worker_request;
 use gol::storage::r2::R2Store;
 use worker::MessageExt;
@@ -34,6 +36,8 @@ pub async fn fetch(
         db: Arc::new(D1Adapter::new(d1)),
         store: Arc::new(R2Store::new(bucket)),
         mail_transport: Arc::new(MemoryMailTransport::new()),
+        rate_limiter: Arc::new(MemoryRateLimiter::new()),
+        events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(WorkersClock),
         secure_cookies: true,
         allowed_origins: Vec::new(),

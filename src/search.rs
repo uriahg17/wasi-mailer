@@ -1,0 +1,103 @@
+//! Mailbox-scoped SQLite FTS5 full-text search.
+
+use gol::db::{Database, SqlValue};
+use gol::error::Result;
+use gol::{Page, PageRequest};
+
+use crate::access::MailboxScope;
+use crate::repo::MessageSummary;
+
+/// Converts untrusted user search text into a safe FTS5 prefix query (`"tok1"* AND "tok2"*`).
+///
+/// Returns `None` if the input contains no searchable alphanumeric tokens.
+#[must_use]
+pub fn sanitize_fts5_query(raw: &str) -> Option<String> {
+    let tokens: Vec<String> = raw
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '@' && c != '.')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .take(12)
+        .map(|t| format!("\"{}\"*", t.replace('"', "")))
+        .collect();
+    if tokens.is_empty() {
+        None
+    } else {
+        Some(tokens.join(" AND "))
+    }
+}
+
+/// Runs a paginated full-text search restricted strictly to `scope`.
+pub async fn search_messages(
+    db: &dyn Database,
+    scope: &MailboxScope,
+    raw_query: &str,
+    page: PageRequest,
+) -> Result<Page<MessageSummary>> {
+    let Some(fts_query) = sanitize_fts5_query(raw_query) else {
+        return Ok(Page::new(Vec::new(), page, 0));
+    };
+    if scope.mailbox_ids().is_empty() {
+        return Ok(Page::new(Vec::new(), page, 0));
+    }
+
+    let placeholders = std::iter::repeat_n("?", scope.mailbox_ids().len())
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let count_sql = format!(
+        "SELECT COUNT(*) AS cnt
+         FROM messages_fts fts
+         JOIN messages m ON m.id = fts.message_id
+         WHERE messages_fts MATCH ? AND m.mailbox_id IN ({placeholders})"
+    );
+    let mut count_params = Vec::with_capacity(scope.mailbox_ids().len() + 1);
+    count_params.push(SqlValue::from(fts_query.as_str()));
+    for id in scope.mailbox_ids() {
+        count_params.push(SqlValue::from(id.as_str()));
+    }
+    let total_i64 = db
+        .query_one(&count_sql, &count_params)
+        .await?
+        .map(|r| r.i64("cnt"))
+        .transpose()?
+        .unwrap_or(0);
+    let total = u64::try_from(total_i64.max(0)).unwrap_or(0);
+
+    let list_sql = format!(
+        "SELECT m.id, m.mailbox_id, m.folder_id, f.slug AS folder_slug, m.thread_id,
+                m.sender_name, m.sender_address, m.subject, m.snippet,
+                m.is_read, m.is_starred, m.received_at,
+                (SELECT COUNT(*) FROM attachments a WHERE a.message_id = m.id) AS attachment_count
+         FROM messages_fts fts
+         JOIN messages m ON m.id = fts.message_id
+         JOIN folders f ON f.id = m.folder_id
+         WHERE messages_fts MATCH ? AND m.mailbox_id IN ({placeholders})
+         ORDER BY m.received_at DESC, m.id DESC
+         LIMIT ? OFFSET ?"
+    );
+    let mut list_params = count_params;
+    list_params.push(SqlValue::from(i64::from(page.per_page)));
+    list_params.push(SqlValue::from(page.offset()));
+
+    let rows = db.query(&list_sql, &list_params).await?;
+    let mut items = Vec::with_capacity(rows.len());
+    for row in rows {
+        items.push(MessageSummary {
+            id: row.text("id")?,
+            mailbox_id: row.text("mailbox_id")?,
+            folder_id: row.text("folder_id")?,
+            folder_slug: row.text("folder_slug")?,
+            thread_id: row.text("thread_id")?,
+            sender_name: row.text("sender_name")?,
+            sender_address: row.text("sender_address")?,
+            subject: row.text("subject")?,
+            snippet: row.text("snippet")?,
+            is_read: row.bool("is_read")?,
+            is_starred: row.bool("is_starred")?,
+            received_at: row.i64("received_at")?,
+            attachment_count: u64::try_from(row.i64("attachment_count")?.max(0)).unwrap_or(0),
+        });
+    }
+
+    Ok(Page::new(items, page, total))
+}
