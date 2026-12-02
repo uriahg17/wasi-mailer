@@ -96,7 +96,14 @@ async fn api_scope_mailbox_and_cursor_pagination() {
     }
     let docs = harness.app.get("/settings/api-docs", &[]).await;
     assert_eq!(docs.status(), StatusCode::OK);
-    assert!(String::from_utf8_lossy(docs.body()).contains("/static/api-docs.js"));
+    let docs_html = String::from_utf8_lossy(docs.body());
+    assert!(docs_html.contains("/static/api-docs.js?v="));
+    let docs_js = harness
+        .app
+        .get("/static/api-docs.js?v=content-hash", &[])
+        .await;
+    assert_eq!(docs_js.status(), StatusCode::OK);
+    assert!(String::from_utf8_lossy(docs_js.body()).contains("api/v1/openapi.json"));
     let no_read_key = issue_key(&harness, "contacts", None).await;
     assert_eq!(
         bearer_get(&harness.app, "/api/v1/messages", &no_read_key)

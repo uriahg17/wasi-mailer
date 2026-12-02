@@ -6,7 +6,7 @@ use std::sync::Arc;
 use gol::auth::password::hash_token_sha256;
 use gol::db::SqlValue;
 use gol::error::{GolError, Result};
-use gol::response::{Binary, Html, IntoResponse, Json, Response};
+use gol::response::{Binary, Html, IntoResponse, Json, Response, append_header};
 use gol::{Request, Router};
 use http::{HeaderValue, StatusCode, header};
 use serde::{Deserialize, Serialize};
@@ -20,6 +20,16 @@ use crate::pim::{
 };
 use crate::repo::{User, find_user_by_id, list_accessible_mailboxes};
 use crate::routes::AppState;
+
+const API_DOCS_JS: &str = include_str!("../static/api-docs.js");
+
+fn api_docs_script_version() -> u64 {
+    include_bytes!("../static/api-docs.js")
+        .iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(*byte)).wrapping_mul(0x0100_0000_01b3)
+        })
+}
 
 struct ApiPrincipal {
     user: User,
@@ -309,16 +319,28 @@ fn openapi_document() -> serde_json::Value {
 }
 
 pub fn register(router: Router, state: Arc<AppState>) -> Result<Router> {
+    let router = router.get("/static/api-docs.js", |_req| async {
+        let mut response = Binary {
+            content_type: "application/javascript; charset=utf-8".to_owned(),
+            body: bytes::Bytes::from_static(API_DOCS_JS.as_bytes()),
+            content_disposition: None,
+        }
+        .into_response();
+        append_header(&mut response, header::CACHE_CONTROL, "no-cache");
+        response
+    })?;
+
     let router = router.get("/api/v1/openapi.json", move |_req| async move {
         Json(openapi_document()).into_response()
     })?;
 
-    let router = router.get("/settings/api-docs", move |_req| async move {
-            Html(
-                r#"<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>API docs — mail-gol</title><link rel="stylesheet" href="/static/app.css"></head><body><main class="login-shell"><section class="login-card"><h1>API documentation</h1><p class="login-sub">REST API v1 · Bearer API keys · OpenAPI 3.1</p><div id="api-docs"><p>Loading API schema…</p></div><p><a href="/api/v1/openapi.json">Open the OpenAPI JSON</a></p></section></main><script src="/static/api-docs.js" defer></script></body></html>"#
-                    .to_owned(),
-            )
-            .into_response()
+    let script_url = format!("/static/api-docs.js?v={}", api_docs_script_version());
+    let html = format!(
+        r#"<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>API docs — mail-gol</title><link rel="stylesheet" href="/static/app.css"></head><body><main class="login-shell"><section class="login-card"><h1>API documentation</h1><p class="login-sub">REST API v1 · Bearer API keys · OpenAPI 3.1</p><div id="api-docs"><p>Loading API schema…</p></div><p><a href="/api/v1/openapi.json">Open the OpenAPI JSON</a></p></section></main><script src="{script_url}" defer></script></body></html>"#
+    );
+    let router = router.get("/settings/api-docs", move |_req| {
+        let html = html.clone();
+        async move { Html(html).into_response() }
     })?;
 
     let s = Arc::clone(&state);
