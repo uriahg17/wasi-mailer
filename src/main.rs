@@ -335,9 +335,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         .parse()?;
 
     let app_secret = std::env::var("WASI_MAILER_APP_SECRET").ok();
-    let secret_is_default = app_secret
-        .as_deref()
-        .is_none_or(|secret| secret.trim().is_empty());
+    let secret_is_default = wasi_mailer::secret_box::is_default_secret(app_secret.as_deref());
     let secret_key = wasi_mailer::secret_box::key_from_secret(app_secret.as_deref());
     let relay_secret = std::env::var("WASI_MAILER_RELAY_SECRET")
         .ok()

@@ -95,7 +95,7 @@ use crate::views::{
     render_drive_page, render_forgot_password_page, render_inbox_page, render_login_page,
     render_mailbox_detail_page, render_message_page, render_onboarding_page, render_register_page,
     render_reset_password_page, render_search_page, render_settings_page, render_setup_domain_page,
-    render_setup_page, render_setup_system_page,
+    render_setup_page, render_setup_page_with_values, render_setup_system_page,
 };
 
 static DNS_STATUS_CACHE: OnceLock<Mutex<HashMap<String, (Instant, serde_json::Value)>>> =
@@ -4201,8 +4201,23 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         .count()
                 });
             let storage_writable = check_setup_storage(&s).await.is_ok();
+            let database_name = match s.db.dialect() {
+                SqlDialect::Sqlite => "SQLite",
+                SqlDialect::Postgres => "PostgreSQL",
+                SqlDialect::Mysql => "MySQL",
+            };
+            let database_connected =
+                s.db.query_one("SELECT 1 AS setup_probe", &[])
+                    .await
+                    .is_ok_and(|row| row.is_some());
+            let database_detail = if database_connected {
+                format!("{database_name} answered a test query.")
+            } else {
+                format!("{database_name} did not answer a test query.")
+            };
             Html(render_setup_system_page(
-                true,
+                database_connected,
+                &database_detail,
                 pending,
                 storage_writable,
                 !s.secret_is_default,
@@ -4362,8 +4377,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 }
                 Err(error) => {
                     release_first_run_setup(&s).await;
-                    let mut response = Html(render_setup_page(
+                    let mut response = Html(render_setup_page_with_values(
                         Some(&error.public_message()),
+                        &input.display_name,
+                        &input.email,
                         branding.as_ref(),
                     ))
                     .into_response();

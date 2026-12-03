@@ -683,30 +683,69 @@ pub fn render_register_page(
 /// Renders the first-run administrator form.
 #[must_use]
 pub fn render_setup_page(error: Option<&str>, branding: Option<&DomainBranding>) -> String {
+    render_setup_page_with_values(error, "", "", branding)
+}
+
+/// Renders the administrator form while retaining safe, non-password fields.
+#[must_use]
+pub fn render_setup_page_with_values(
+    error: Option<&str>,
+    display_name: &str,
+    email: &str,
+    branding: Option<&DomainBranding>,
+) -> String {
     let body = format!(
         r#"{}
 <form method="post" action="/setup" class="form-stack">
-  <div><label class="field-label" for="display-name">Display name</label><input class="input" id="display-name" name="display_name" minlength="2" maxlength="80" autocomplete="name" required></div>
-  <div><label class="field-label" for="email">Administrator email</label><input class="input" id="email" name="email" type="email" autocomplete="username" required></div>
+  <div><label class="field-label" for="display-name">Display name</label><input class="input" id="display-name" name="display_name" value="{}" minlength="2" maxlength="80" autocomplete="name" required></div>
+  <div><label class="field-label" for="email">Administrator email</label><input class="input" id="email" name="email" type="email" value="{}" autocomplete="username" required></div>
   <div><label class="field-label" for="password">Password</label><input class="input" id="password" name="password" type="password" minlength="8" autocomplete="new-password" required></div>
   <button type="submit" class="pill-btn primary" style="justify-content:center;height:36px;width:100%">Create administrator</button>
 </form>"#,
-        render_setup_steps(2)
+        render_setup_steps(2),
+        encode_text(display_name),
+        encode_text(email),
     );
+    let error = error.map(setup_error_message);
     render_public_auth_page_with_class(
         "First-run setup",
         "Create the primary administrator",
         &body,
-        error,
+        error.as_deref(),
         branding,
         "setup-card",
     )
+}
+
+fn setup_error_message(message: &str) -> String {
+    let message = [
+        "bad request: ",
+        "unauthorized: ",
+        "forbidden: ",
+        "not found: ",
+        "conflict: ",
+        "internal error: ",
+    ]
+    .iter()
+    .find_map(|prefix| message.strip_prefix(prefix))
+    .unwrap_or(message)
+    .trim();
+    let mut chars = message.chars();
+    let mut output = chars.next().map_or_else(String::new, |first| {
+        first.to_uppercase().collect::<String>()
+    });
+    output.extend(chars);
+    if !matches!(output.chars().last(), Some('.' | '!' | '?')) {
+        output.push('.');
+    }
+    output
 }
 
 /// Renders the first-run system checks and migration preparation step.
 #[must_use]
 pub fn render_setup_system_page(
     database_connected: bool,
+    database_detail: &str,
     pending_migrations: Option<usize>,
     storage_writable: bool,
     secret_configured: bool,
@@ -763,7 +802,7 @@ pub fn render_setup_system_page(
     let secret_state = if secret_configured {
         "Configured"
     } else {
-        "Review"
+        "Warning"
     };
     let secret_tone = if secret_configured {
         "is-good"
@@ -787,7 +826,7 @@ pub fn render_setup_system_page(
         r#"{}
 <ul class="setup-checks">
   <li class="setup-check">
-    <div class="setup-check-copy"><strong>Database connected</strong><span>{}</span></div>
+    <div class="setup-check-copy"><strong>Database connected</strong><span>{database_detail}</span></div>
     <span class="setup-state {}">{}</span>
   </li>
   <li class="setup-check">
@@ -805,7 +844,6 @@ pub fn render_setup_system_page(
 </ul>
 <div class="setup-actions">{prepare_button}{continue_button}</div>"#,
         render_setup_steps(1),
-        database_state,
         database_tone,
         database_state,
         migration_detail,
@@ -835,7 +873,7 @@ pub fn render_setup_domain_page(
         r#"{}
 <form method="post" action="/setup/domain" class="form-stack">
   <div><label class="field-label" for="setup-hostname">Domain hostname</label><input class="input" id="setup-hostname" name="hostname" value="{}" placeholder="example.com" autocomplete="off" required></div>
-  <div><label class="field-label" for="setup-local-part">Mailbox address — local part</label><input class="input" id="setup-local-part" name="local_part" value="{}" autocomplete="off" required><p class="setup-field-hint">The address will use this domain.</p></div>
+  <div><label class="field-label" for="setup-local-part">Mailbox address</label><div class="setup-address-field"><input class="input setup-address-input" id="setup-local-part" name="local_part" value="{}" autocomplete="off" required><span class="setup-address-domain" id="setup-domain-suffix" aria-hidden="true">@{}</span></div></div>
   <div><label class="field-label" for="setup-display-name">Mailbox display name</label><input class="input" id="setup-display-name" name="display_name" value="{}" minlength="2" maxlength="80" autocomplete="name" required></div>
   <p class="setup-provider-note">Providers and DNS can be configured later in Admin → Domains.</p>
   <button type="submit" class="pill-btn primary setup-submit">Create domain &amp; mailbox</button>
@@ -844,13 +882,19 @@ pub fn render_setup_domain_page(
         render_setup_steps(3),
         encode_text(hostname),
         encode_text(local_part),
+        encode_text(if hostname.trim().is_empty() {
+            "example.com"
+        } else {
+            hostname.trim()
+        }),
         encode_text(display_name),
     );
+    let error = error.map(setup_error_message);
     render_public_auth_page_with_class(
         "Domain & mailbox",
         "Create your first domain and the mailbox you’ll use to receive mail.",
         &body,
-        error,
+        error.as_deref(),
         branding,
         "setup-card",
     )

@@ -354,9 +354,7 @@ pub async fn fetch(
     let db = Arc::new(D1Adapter::new(d1));
     let provider_http: Arc<dyn wasi_forge::http_client::HttpClient> =
         Arc::new(wasi_forge::http_client::WorkersHttpClient);
-    let secret_is_default = app_secret
-        .as_deref()
-        .is_none_or(|secret| secret.trim().is_empty());
+    let secret_is_default = crate::secret_box::is_default_secret(app_secret.as_deref());
     let secret_key = crate::secret_box::key_from_secret(app_secret.as_deref());
     let relay_secret = env
         .secret("RELAY_SECRET")
@@ -770,9 +768,7 @@ async fn scheduled_inner(event: worker::ScheduledEvent, env: worker::Env) -> wor
     let db = Arc::new(D1Adapter::new(env.d1("DB")?));
     let store = configured_store(&env)?;
     let app_secret = worker_env_value(&env, "APP_SECRET");
-    let secret_is_default = app_secret
-        .as_deref()
-        .is_none_or(|secret| secret.trim().is_empty());
+    let secret_is_default = crate::secret_box::is_default_secret(app_secret.as_deref());
     let secret_key = crate::secret_box::key_from_secret(app_secret.as_deref());
     let provider_http: Arc<dyn wasi_forge::http_client::HttpClient> =
         Arc::new(wasi_forge::http_client::WorkersHttpClient);

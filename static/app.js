@@ -200,6 +200,15 @@
     });
   }
   applyTheme();
+  const setupHostname = document.getElementById("setup-hostname");
+  const setupDomainSuffix = document.getElementById("setup-domain-suffix");
+  if (setupHostname && setupDomainSuffix) {
+    const updateSetupDomainSuffix = () => {
+      setupDomainSuffix.textContent = `@${setupHostname.value.trim() || "example.com"}`;
+    };
+    setupHostname.addEventListener("input", updateSetupDomainSuffix);
+    updateSetupDomainSuffix();
+  }
   const onboardingForm = document.querySelector('form[action="/onboarding"]');
   if (onboardingForm) {
     onboardingForm.addEventListener("submit", () => {

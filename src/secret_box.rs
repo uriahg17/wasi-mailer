@@ -13,6 +13,12 @@ use wasi_forge::error::{ForgeError, Result};
 const DEVELOPMENT_SECRET: &str = "mail-gol-development-secret-change-before-deployment";
 static DEVELOPMENT_KEY_WARNING: Once = Once::new();
 
+/// Returns whether this secret selects the fixed development encryption key.
+#[must_use]
+pub fn is_default_secret(secret: Option<&str>) -> bool {
+    secret.is_none_or(|value| value.trim().is_empty() || value == DEVELOPMENT_SECRET)
+}
+
 /// Derives a 256-bit encryption key from the configured application secret.
 pub fn key_from_secret(secret: Option<&str>) -> [u8; 32] {
     let Some(secret) = secret.filter(|value| !value.is_empty()) else {
@@ -75,7 +81,15 @@ pub fn decrypt(key: &[u8; 32], value: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decrypt, encrypt};
+    use super::{DEVELOPMENT_SECRET, decrypt, encrypt, is_default_secret};
+
+    #[test]
+    fn development_secret_is_flagged_as_default() {
+        assert!(is_default_secret(None));
+        assert!(is_default_secret(Some("  ")));
+        assert!(is_default_secret(Some(DEVELOPMENT_SECRET)));
+        assert!(!is_default_secret(Some("a-private-application-secret")));
+    }
 
     #[test]
     fn secret_box_round_trips() {

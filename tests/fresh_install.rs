@@ -127,15 +127,40 @@ async fn empty_install_redirects_public_entry_points_and_shows_system_checks() {
     let body = String::from_utf8_lossy(response.body());
     for check in [
         "Database connected",
+        "SQLite answered a test query.",
         "Migrations up to date",
         "0 migrations pending",
         "Storage writable",
         "App secret configured",
+        "Warning",
         "WASI_MAILER_APP_SECRET is unset or empty",
         "href=\"/setup/admin\"",
     ] {
         assert!(body.contains(check), "missing setup check: {check}");
     }
+}
+
+#[tokio::test]
+async fn setup_errors_are_human_and_preserve_non_password_fields() {
+    let harness = support::setup_empty().await;
+    let response = post_form(
+        &harness.app,
+        "/setup",
+        &[
+            ("display_name", "Setup Owner"),
+            ("email", "owner@example.test"),
+            ("password", "short"),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = String::from_utf8_lossy(response.body());
+    assert!(body.contains("Password must be between 8 and 256 characters."));
+    assert!(!body.contains("bad request:"));
+    assert!(body.contains("value=\"Setup Owner\""));
+    assert!(body.contains("value=\"owner@example.test\""));
+    assert!(!body.contains("value=\"short\""));
 }
 
 #[tokio::test]
@@ -217,6 +242,10 @@ async fn setup_creates_primary_admin_session_and_redirects_to_domain_step() {
     assert_eq!(domain_step.status(), StatusCode::OK);
     let body = String::from_utf8_lossy(domain_step.body());
     assert!(body.contains("value=\"owner\""));
+    assert!(body.contains("Mailbox address"));
+    assert!(body.contains("@example.com"));
+    assert!(body.contains("id=\"setup-domain-suffix\""));
+    assert!(body.contains("/static/app.js"));
     assert!(body.contains("Providers and DNS can be configured later in Admin"));
 }
 
