@@ -134,7 +134,7 @@ pub fn render_compose_page(
       <div><label class="field-label" for="mailbox_id">From</label><select class="select" id="mailbox_id" name="mailbox_id">{from_opts}</select></div>
       <div class="compose-recipient-row">
         <div class="compose-recipient-heading"><label class="field-label" for="to">To</label><div class="compose-recipient-toggles"><button type="button" class="text-link-btn" data-recipient-toggle="cc">Cc</button><button type="button" class="text-link-btn" data-recipient-toggle="bcc">Bcc</button></div></div>
-        <div class="compose-recipient-entry"><div id="to-chips" class="compose-chips"></div><input class="input" id="to-entry" type="email" list="contact-suggestions" placeholder="Name or email, then Enter"></div><input type="hidden" id="to" name="to" value="{to}" required><datalist id="contact-suggestions"></datalist>
+        <div class="compose-recipient-entry"><div id="to-chips" class="compose-chips"></div><input class="input" id="to-entry" type="email" list="contact-suggestions" placeholder="Name or email, then Enter" aria-label="To"></div><input type="hidden" id="to" name="to" value="{to}" required><datalist id="contact-suggestions"></datalist>
       </div>
       <div class="compose-recipient-fields">
         <div id="cc-row"{cc_hidden}><label class="field-label" for="cc">Cc</label><input class="input" id="cc" name="cc" type="text" value="{cc}"></div>

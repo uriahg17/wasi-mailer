@@ -77,7 +77,7 @@ pub fn render_calendar_page(
     <form class="fan-nl-bar" id="fan-nl-form">
       <div class="fan-nl-input-row">
         {ICO_CALENDAR}
-        <input class="fan-nl-input" id="fan-nl-input" type="text" placeholder='Try "Lunch with Dana tomorrow 12pm at Cafe" and press Enter…' autocomplete="off">
+        <input class="fan-nl-input" id="fan-nl-input" type="text" placeholder='Try "Lunch with Dana tomorrow 12pm at Cafe" and press Enter…' autocomplete="off" aria-label="Quick add event">
         <div class="calendar-reminder-picker" data-reminder-picker data-reminder-value="0">
           <input type="hidden" id="cal-reminder-picker" value="0">
           <button type="button" class="ico-btn sm reminder-trigger" data-reminder-open aria-haspopup="menu" aria-expanded="false" aria-label="Set event reminder" title="Set event reminder">{ICO_BELL}</button>

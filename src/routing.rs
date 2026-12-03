@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 use wasi_forge::db::{Database, SqlValue};
-use wasi_forge::error::{ForgeError, Result};
+use wasi_forge::error::Result;
 
 /// Result of applying the ordered domain routing phases to an envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -206,9 +206,4 @@ fn unmatched() -> RoutingDecision {
         matched_by: None,
         forward_to: None,
     }
-}
-
-/// Converts a routing decision into the error used when no domain route is configured.
-pub fn unmatched_error(recipient: &str) -> ForgeError {
-    ForgeError::NotFound(format!("unknown recipient mailbox `{recipient}`"))
 }

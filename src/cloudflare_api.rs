@@ -349,24 +349,6 @@ impl CloudflareApi {
         Ok(())
     }
 
-    /// Gets the zone's catch-all Email Routing rule.
-    pub async fn catch_all_rule(
-        &self,
-        zone_id: &str,
-    ) -> Result<EmailRoutingRule, CloudflareApiError> {
-        let value = self
-            .request(
-                "GET",
-                &format!(
-                    "/zones/{}/email/routing/rules/catch_all",
-                    path_segment(zone_id)
-                ),
-                None,
-            )
-            .await?;
-        decode_result(value)
-    }
-
     /// Replaces the zone's catch-all Email Routing action.
     pub async fn set_catch_all_worker(
         &self,

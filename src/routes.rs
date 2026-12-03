@@ -34,9 +34,10 @@ use wasi_forge::{PageRequest, Request, Router};
 
 use crate::access::{MailboxPermission, UserRole, resolve_mailbox_scope};
 use crate::admin::{
-    BrandingInput, CreateUserInput, ForwardingInput, GrantAccessInput, create_forwarding_rule,
-    create_user_with_mailbox, delete_forwarding_rule, get_domain_branding, grant_mailbox_access,
-    list_forwarding_rules, list_users, revoke_mailbox_access, upsert_domain_branding,
+    BrandingInput, CreateUserInput, ForwardingInput, GrantAccessInput, MIN_PASSWORD_LEN,
+    create_forwarding_rule, create_user_with_mailbox, delete_forwarding_rule, get_domain_branding,
+    get_workspace_branding, grant_mailbox_access, list_forwarding_rules, list_users,
+    revoke_mailbox_access, upsert_domain_branding,
 };
 use crate::audit;
 use crate::aws;
@@ -94,8 +95,9 @@ use crate::views::{
     render_admin_section_page, render_calendar_page, render_compose_page, render_contacts_page,
     render_drive_page, render_forgot_password_page, render_inbox_page, render_login_page,
     render_mailbox_detail_page, render_message_page, render_onboarding_page, render_register_page,
-    render_reset_password_page, render_search_page, render_settings_page, render_setup_domain_page,
-    render_setup_page, render_setup_page_with_values, render_setup_system_page,
+    render_registration_closed_page, render_reset_password_page, render_search_page,
+    render_settings_page, render_setup_domain_page, render_setup_page,
+    render_setup_page_with_values, render_setup_system_page,
 };
 
 static DNS_STATUS_CACHE: OnceLock<Mutex<HashMap<String, (Instant, serde_json::Value)>>> =
@@ -2078,6 +2080,13 @@ async fn dispatch_import_job(state: Arc<AppState>, job_id: String) -> Result<()>
     Ok(())
 }
 
+/// Returns whether visitors may request an account (open or invite-only sign-up).
+async fn signup_open(state: &AppState) -> bool {
+    load_general(state.db.as_ref())
+        .await
+        .is_ok_and(|general| general.signup_mode != "closed")
+}
+
 fn qr_svg(data: &str) -> Result<String> {
     let qr = qrcodegen::QrCode::encode_text(data, qrcodegen::QrCodeEcc::Medium)
         .map_err(|error| ForgeError::BadRequest(format!("could not encode QR data: {error:?}")))?;
@@ -3284,9 +3293,7 @@ async fn render_mail_view(
         Ok(folders) => folders,
         Err(error) => return error.into_response(),
     };
-    let branding = get_domain_branding(state.db.as_ref(), "dom_demo")
-        .await
-        .ok();
+    let branding = get_workspace_branding(state.db.as_ref()).await.ok();
     let mut page = match list_messages(
         state.db.as_ref(),
         &scope,
@@ -3572,9 +3579,9 @@ async fn create_auth_account(
             "display name must be between 2 and 80 characters".to_owned(),
         ));
     }
-    if pw.len() < 8 || pw.len() > 256 {
+    if pw.len() < MIN_PASSWORD_LEN || pw.len() > 256 {
         return Err(ForgeError::BadRequest(
-            "password must be between 8 and 256 characters".to_owned(),
+            "password must be between 12 and 256 characters".to_owned(),
         ));
     }
     if state
@@ -4018,16 +4025,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(general) => general,
                 Err(error) => return error.into_response(),
             };
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let branding = get_workspace_branding(s.db.as_ref()).await.ok();
             let query = req.query::<RegistrationQuery>().unwrap_or_default();
             if general.signup_mode == "closed" {
-                let mut response = Html(render_register_page(
-                    Some("Registration is closed"),
-                    false,
-                    None,
-                    branding.as_ref(),
-                ))
-                .into_response();
+                let mut response =
+                    Html(render_registration_closed_page(branding.as_ref())).into_response();
                 *response.status_mut() = StatusCode::NOT_FOUND;
                 return response;
             }
@@ -4049,7 +4051,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(general) => general,
                 Err(error) => return error.into_response(),
             };
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let branding = get_workspace_branding(s.db.as_ref()).await.ok();
             let input: RegistrationPayload = match req.form() {
                 Ok(input) => input,
                 Err(_) => {
@@ -4065,24 +4067,19 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 }
             };
             if general.signup_mode == "closed" {
-                let mut response = Html(render_register_page(
-                    Some("Registration is closed"),
-                    false,
-                    None,
-                    branding.as_ref(),
-                ))
-                .into_response();
+                let mut response =
+                    Html(render_registration_closed_page(branding.as_ref())).into_response();
                 *response.status_mut() = StatusCode::NOT_FOUND;
                 return response;
             }
             let email = input.email.trim().to_ascii_lowercase();
             if !wasi_forge::validation::is_valid_email(&email)
                 || !(2..=80).contains(&input.display_name.trim().chars().count())
-                || input.password.len() < 8
+                || input.password.len() < MIN_PASSWORD_LEN
                 || input.password.len() > 256
             {
                 let mut response = Html(render_register_page(
-                    Some("Enter a valid email, a display name, and a password of at least 8 characters"),
+                    Some("Enter a valid email, a display name, and a password of at least 12 characters"),
                     general.signup_mode == "invite",
                     input.invite_token.as_deref(),
                     branding.as_ref(),
@@ -4183,14 +4180,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             if !available {
-                let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+                let branding = get_workspace_branding(s.db.as_ref()).await.ok();
                 let mut response =
                     Html(render_setup_page(Some("Page not found"), branding.as_ref()))
                         .into_response();
                 *response.status_mut() = StatusCode::NOT_FOUND;
                 return response;
             }
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let branding = get_workspace_branding(s.db.as_ref()).await.ok();
             let pending = migration_status(s.db.as_ref(), crate::schema::MIGRATIONS)
                 .await
                 .ok()
@@ -4271,7 +4268,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(false) => return Redirect::see_other("/setup").into_response(),
                 Err(error) => return error.into_response(),
             }
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let branding = get_workspace_branding(s.db.as_ref()).await.ok();
             Html(render_setup_page(None, branding.as_ref())).into_response()
         }
     })?;
@@ -4280,7 +4277,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     let router = router.post("/setup", move |req| {
         let s = Arc::clone(&s);
         async move {
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let branding = get_workspace_branding(s.db.as_ref()).await.ok();
             let available = match first_run_setup_available(&s).await {
                 Ok(available) => available,
                 Err(error) => return error.into_response(),
@@ -4405,7 +4402,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             }
             let local_part = actor.email.split_once('@').map_or("", |(local, _)| local);
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let branding = get_workspace_branding(s.db.as_ref()).await.ok();
             Html(render_setup_domain_page(
                 "",
                 local_part,
@@ -4431,7 +4428,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Ok(false) => return Redirect::see_other("/inbox").into_response(),
                     Err(error) => return error.into_response(),
                 }
-                let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+                let branding = get_workspace_branding(s.db.as_ref()).await.ok();
                 let input: SetupDomainPayload = match req.form() {
                     Ok(input) => input,
                     Err(_) => {
@@ -4733,7 +4730,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let preferences = crate::prefs::get_prefs(s.db.as_ref(), &user.id)
                 .await
                 .unwrap_or_default();
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let branding = get_workspace_branding(s.db.as_ref()).await.ok();
             Html(render_onboarding_page(
                 &user.display_name,
                 preferences.time_zone.as_deref().unwrap_or("UTC"),
@@ -4764,7 +4761,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 || !valid_timezone(input.time_zone.trim())
                 || !matches!(input.theme.as_str(), "system" | "light" | "dark")
             {
-                let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+                let branding = get_workspace_branding(s.db.as_ref()).await.ok();
                 let mut response = Html(render_onboarding_page(
                     name,
                     input.time_zone.trim(),
@@ -4820,7 +4817,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         let s = Arc::clone(&s);
         async move {
             let query = req.query::<ForgotPasswordQuery>().unwrap_or_default();
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let branding = get_workspace_branding(s.db.as_ref()).await.ok();
             Html(render_forgot_password_page(
                 query.sent.as_deref() == Some("1"),
                 None,
@@ -4862,7 +4859,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .err()
             };
             if let Some(error) = rate_result {
-                let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+                let branding = get_workspace_branding(s.db.as_ref()).await.ok();
                 let mut response = Html(render_forgot_password_page(true, None, branding.as_ref()))
                     .into_response();
                 *response.status_mut() = error.status_code();
@@ -4881,7 +4878,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         async move {
             let query = req.query::<ResetPasswordQuery>().unwrap_or_default();
             let token = query.token.unwrap_or_default();
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let branding = get_workspace_branding(s.db.as_ref()).await.ok();
             let valid = if token.is_empty() {
                 false
             } else {
@@ -4915,7 +4912,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     let router = router.post("/reset-password", move |req| {
         let s = Arc::clone(&s);
         async move {
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let branding = get_workspace_branding(s.db.as_ref()).await.ok();
             let input: ResetPasswordPayload = match req.form() {
                 Ok(input) => input,
                 Err(_) => {
@@ -4929,13 +4926,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     return response;
                 }
             };
-            if input.password.len() < 8
+            if input.password.len() < MIN_PASSWORD_LEN
                 || input.password.len() > 256
                 || input.password != input.confirm_password
             {
                 let mut response = Html(render_reset_password_page(
                     &input.token,
-                    Some("Passwords must match and contain at least 8 characters"),
+                    Some("Passwords must match and contain at least 12 characters"),
                     branding.as_ref(),
                 ))
                 .into_response();
@@ -8495,12 +8492,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     let router = router.post("/login", move |req| {
         let s = Arc::clone(&s);
         async move {
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let branding = get_workspace_branding(s.db.as_ref()).await.ok();
             let payload: LoginPayload = match req.form() {
                 Ok(p) => p,
                 Err(_) => {
                     let mut resp: Response = Html(render_login_page(
                         Some("Invalid login form"),
+                        signup_open(&s).await,
                         branding.as_ref(),
                     ))
                     .into_response();
@@ -8554,6 +8552,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .await;
                     let mut resp: Response = Html(render_login_page(
                         Some("Invalid email or password"),
+                        signup_open(&s).await,
                         branding.as_ref(),
                     ))
                     .into_response();
@@ -8649,7 +8648,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(f) => f,
                 Err(e) => return e.into_response(),
             };
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let branding = get_workspace_branding(s.db.as_ref()).await.ok();
             match get_message_detail_with_options(s.db.as_ref(), &scope, &msg_id, allow_images)
                 .await
             {
@@ -9566,7 +9565,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let folders = list_folders(s.db.as_ref(), &read_scope)
                 .await
                 .unwrap_or_default();
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let branding = get_workspace_branding(s.db.as_ref()).await.ok();
 
             let mut prefill = ComposePrefill {
                 mailbox_id: cq
@@ -9755,7 +9754,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     let folders = list_folders(s.db.as_ref(), &send_scope)
                         .await
                         .unwrap_or_default();
-                    let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+                    let branding = get_workspace_branding(s.db.as_ref()).await.ok();
                     let prefill = ComposePrefill {
                         mailbox_id: mailbox_id.clone(),
                         alias_id,
@@ -10056,7 +10055,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(input) => input,
                 Err(_) => return settings_validation_response("password", "invalid password"),
             };
-            if input.password.len() < 12 {
+            if input.password.len() < MIN_PASSWORD_LEN {
                 return settings_validation_response(
                     "password",
                     "must contain at least 12 characters",
@@ -10771,11 +10770,18 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             if let Err(error) = authenticate_admin(&s, &req).await {
                 return error.into_response();
             }
-            let domain_id = req
+            let requested = req
                 .query::<HashMap<String, String>>()
                 .ok()
                 .and_then(|query| query.get("domain_id").cloned())
-                .unwrap_or_else(|| "dom_demo".to_owned());
+                .filter(|id| !id.is_empty());
+            let domain_id = match requested {
+                Some(id) => id,
+                None => match crate::admin::primary_domain_id(s.db.as_ref()).await {
+                    Ok(id) => id.unwrap_or_default(),
+                    Err(error) => return error.into_response(),
+                },
+            };
             match s
                 .db
                 .query(
@@ -15842,7 +15848,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let folders = list_folders(s.db.as_ref(), &scope)
                 .await
                 .unwrap_or_default();
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let branding = get_workspace_branding(s.db.as_ref()).await.ok();
             let parsed = req.query::<Q>().unwrap_or_default();
             let q = parsed.q.unwrap_or_default();
             let (results, total) = if q.trim().is_empty() {
@@ -15906,7 +15912,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let folders = list_folders(s.db.as_ref(), &scope)
                 .await
                 .unwrap_or_default();
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let branding = get_workspace_branding(s.db.as_ref()).await.ok();
             let contacts = list_contacts(s.db.as_ref(), &user.id)
                 .await
                 .unwrap_or_default();
@@ -16242,7 +16248,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let folders = list_folders(s.db.as_ref(), &scope)
                 .await
                 .unwrap_or_default();
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let branding = get_workspace_branding(s.db.as_ref()).await.ok();
             let events = list_calendar_events(s.db.as_ref(), &user.id, None, None)
                 .await
                 .unwrap_or_default();
@@ -16293,7 +16299,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let folders = list_folders(s.db.as_ref(), &scope)
                 .await
                 .unwrap_or_default();
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let branding = get_workspace_branding(s.db.as_ref()).await.ok();
             let files = list_drive_files_in_folder(s.db.as_ref(), &user.id, query.folder_id.as_deref())
                 .await
                 .unwrap_or_default();
@@ -17011,7 +17017,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let folders = list_folders(s.db.as_ref(), &scope)
                 .await
                 .unwrap_or_default();
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let branding = get_workspace_branding(s.db.as_ref()).await.ok();
             let ctx = ShellContext {
                 user: &actor,
                 mailboxes: &mailboxes,
@@ -17103,7 +17109,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 let folders = list_folders(s.db.as_ref(), &scope)
                     .await
                     .unwrap_or_default();
-                let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+                let branding = get_workspace_branding(s.db.as_ref()).await.ok();
                 let ctx = ShellContext {
                     user: &actor,
                     mailboxes: &mailboxes,
@@ -17494,7 +17500,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 let folders = list_folders(s.db.as_ref(), &scope)
                     .await
                     .unwrap_or_default();
-                let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+                let branding = get_workspace_branding(s.db.as_ref()).await.ok();
                 let general = if section_slug == "general" {
                     match load_general(s.db.as_ref()).await {
                         Ok(settings) => Some(settings),
@@ -18028,7 +18034,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let folders = list_folders(s.db.as_ref(), &scope)
                 .await
                 .unwrap_or_default();
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let branding = get_workspace_branding(s.db.as_ref()).await.ok();
             let active_nav = "settings:mailboxes";
             let ctx = ShellContext {
                 user: &user,
@@ -18091,7 +18097,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let folders = list_folders(s.db.as_ref(), &scope)
                 .await
                 .unwrap_or_default();
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let branding = get_workspace_branding(s.db.as_ref()).await.ok();
             let passkeys = list_passkeys(s.db.as_ref(), &user.id)
                 .await
                 .unwrap_or_default();
@@ -18193,8 +18199,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 };
                 return Redirect::found(target).into_response();
             }
-            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
-            Html(render_login_page(None, branding.as_ref())).into_response()
+            let branding = get_workspace_branding(s.db.as_ref()).await.ok();
+            Html(render_login_page(
+                None,
+                signup_open(&s).await,
+                branding.as_ref(),
+            ))
+            .into_response()
         }
     })?;
 

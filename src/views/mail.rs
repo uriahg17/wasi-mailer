@@ -525,7 +525,7 @@ pub fn render_search_page(
       <span class="count-pill">{total}</span>
     </div>
     <form method="get" action="/search" style="display:flex;gap:8px;flex:1;max-width:460px">
-      <input class="input" name="q" type="search" value="{q}" placeholder="Search messages…">
+      <input class="input" name="q" type="search" value="{q}" placeholder="Search messages…" aria-label="Search messages">
       <button type="submit" class="ico-btn accent-pill" title="Search">{ICO_SEARCH}</button>
     </form>
   </div>

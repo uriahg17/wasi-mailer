@@ -6,7 +6,7 @@ use crate::access::UserRole;
 use crate::admin::DomainBranding;
 use crate::general::GeneralSettings;
 use crate::repo::User;
-use html_escape::encode_text;
+use html_escape::{encode_double_quoted_attribute, encode_text};
 
 /// Counts and health summaries rendered on the administrator overview.
 #[derive(Debug, Clone, Default)]
@@ -146,7 +146,7 @@ pub fn render_admin_section_page(
 <section id="admin-pending-invites" class="settings-section" hidden><h2>Pending invites</h2><div id="admin-pending-invite-list"></div></section>
 <dialog class="app-modal" id="admin-create-user-modal"><form id="admin-create-user-form">
   <header class="app-modal-header"><h2>New account</h2><button class="ico-btn sm" type="button" data-modal-close aria-label="Close" title="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"></path></svg></button></header>
-  <div class="app-modal-body"><input type="hidden" name="domain_id" value="dom_demo"><label>Display name<input class="input" name="display_name" required></label><label>Email<input class="input" name="email" type="email" required></label><label>Role<select class="input" name="role"><option value="member">Member</option><option value="admin">Admin</option></select></label><label>Initial password<input class="input" name="password" type="password" autocomplete="new-password"><small>Leave blank for passkey-only sign-in</small></label><p class="admin-modal-error" role="alert" hidden></p></div>
+  <div class="app-modal-body"><input type="hidden" name="domain_id" value="__PRIMARY_DOMAIN_ID__"><label>Display name<input class="input" name="display_name" required></label><label>Email<input class="input" name="email" type="email" required></label><label>Role<select class="input" name="role"><option value="member">Member</option><option value="admin">Admin</option></select></label><label>Initial password<input class="input" name="password" type="password" autocomplete="new-password"><small>Leave blank for passkey-only sign-in</small></label><p class="admin-modal-error" role="alert" hidden></p></div>
   <footer><button class="pill-btn" type="button" data-modal-close>Cancel</button><button class="pill-btn primary" type="submit">Create account</button></footer>
 </form></dialog>
 <dialog class="app-modal" id="admin-invite-modal"><form id="admin-invite-form">
@@ -184,9 +184,9 @@ pub fn render_admin_section_page(
   <header><h2>Mailboxes</h2><p>Create and manage addresses, aliases, catch-all delivery and sharing.</p></header>
   <form id="admin-mailbox-create-form" class="settings-inline">
     <input class="input" name="local_part" placeholder="address local part" aria-label="Mailbox local part" required>
-    <input type="hidden" name="domain_id" value="dom_demo">
+    <input type="hidden" name="domain_id" value="__PRIMARY_DOMAIN_ID__">
     <select class="input" name="owner_id" aria-label="Mailbox owner" required>{account_options}</select>
-    <input class="input" name="display_name" placeholder="Display name" required>
+    <input class="input" name="display_name" placeholder="Display name" required aria-label="Display name">
     <button class="pill-btn primary" type="submit">Create mailbox</button>
   </form>
   <div id="admin-mailbox-list" class="settings-list"><p class="settings-empty">Loading mailboxes…</p></div>
@@ -199,15 +199,22 @@ pub fn render_admin_section_page(
             r#"<section class="card settings-section">
   <header><h2>Domain routing</h2><p>Reject rules run first, followed by exact mailbox and alias delivery, then fallback catch-all or forwarding.</p></header>
   <form id="admin-routing-rule-form" class="settings-stack">
-    <input type="hidden" name="domain_id" value="dom_demo">
-    <div class="settings-inline"><select class="input" name="phase"><option value="reject">Reject phase</option><option value="fallback">Fallback phase</option></select><select class="input" name="match_field"><option value="recipient">Recipient pattern</option><option value="sender">Sender pattern</option></select><input class="input" name="match_value" placeholder="*@example.test" required></div>
-    <div class="settings-inline"><select class="input" name="action"><option value="reject">Reject</option><option value="store">Store in mailbox</option><option value="forward">Forward intent</option></select><input class="input" name="action_value" placeholder="Forward address (optional)"><input class="input" name="mailbox_id" placeholder="Store mailbox ID (optional)"><input class="input" name="priority" type="number" value="100"></div>
-    <div><button class="pill-btn primary" type="submit">Add routing rule</button></div>
+    <input type="hidden" name="domain_id" value="__PRIMARY_DOMAIN_ID__">
+    <div class="field-grid">
+      <label>Phase<select class="input" name="phase"><option value="reject">Reject</option><option value="fallback">Fallback</option></select></label>
+      <label>Match on<select class="input" name="match_field"><option value="recipient">Recipient</option><option value="sender">Sender</option></select></label>
+      <label>Pattern<input class="input" name="match_value" placeholder="*@example.test" required></label>
+      <label>Action<select class="input" name="action"><option value="reject">Reject</option><option value="store">Store in mailbox</option><option value="forward">Forward</option></select></label>
+      <label data-routing-field="forward">Forward to<input class="input" name="action_value" type="email" placeholder="name@example.com"></label>
+      <label data-routing-field="store">Mailbox<select class="input" name="mailbox_id"><option value="">Choose a mailbox</option></select></label>
+      <label>Priority<input class="input" name="priority" type="number" value="100" min="0"><small>Higher runs first.</small></label>
+    </div>
+    <div class="settings-actions"><button class="pill-btn primary" type="submit">Add routing rule</button></div>
   </form>
   <div id="admin-routing-rule-list" class="settings-list"><p class="settings-empty">Loading routing rules…</p></div>
 </section>
 <section class="card settings-section"><header><h2>Test an address</h2><p>Preview the same ordered phases used for inbound delivery.</p></header>
-  <form id="admin-routing-test-form" class="settings-inline"><input class="input" name="from" type="email" placeholder="sender@outside.test" required><input class="input" name="to" type="email" placeholder="recipient@example.test" required><button class="pill-btn" type="submit">Test routing</button></form>
+  <form id="admin-routing-test-form" class="settings-inline"><input class="input" name="from" type="email" placeholder="sender@outside.test" aria-label="Sender address" required><input class="input" name="to" type="email" placeholder="recipient@example.test" aria-label="Recipient address" required><button class="pill-btn" type="submit">Test routing</button></form>
   <pre id="admin-routing-test-result" class="settings-list" aria-live="polite"></pre>
 </section>"#
                 .to_owned(),
@@ -218,7 +225,7 @@ pub fn render_admin_section_page(
   <form id="admin-webhook-form" class="settings-stack">
     <div class="settings-form-row"><label for="webhook-name">Name</label><input class="input" id="webhook-name" name="name" required maxlength="120" placeholder="Production notifications"></div>
     <div class="settings-form-row"><label for="webhook-url">Endpoint URL</label><input class="input" id="webhook-url" name="target_url" type="url" required placeholder="https://hooks.example.test/mailer"></div>
-    <fieldset class="settings-stack"><legend>Events</legend>
+    <fieldset class="settings-stack settings-fieldset"><legend>Events</legend>
       <label><input type="checkbox" name="event" value="message.received" checked> Message received</label>
       <label><input type="checkbox" name="event" value="message.sent" checked> Message sent</label>
       <label><input type="checkbox" name="event" value="message.bounced"> Message bounced</label>
@@ -240,7 +247,7 @@ pub fn render_admin_section_page(
   <form id="admin-spam-settings-form" class="settings-stack">
     <div class="settings-form-row"><label for="spam-threshold">Spam threshold</label><input class="input" id="spam-threshold" name="threshold" type="number" min="0" max="100" step="0.5" value="5"></div>
     <div class="settings-form-row"><label for="spam-reject">Reject threshold (optional)</label><input class="input" id="spam-reject" name="reject_threshold" type="number" min="0" max="1000" step="0.5" placeholder="Off"></div>
-    <fieldset class="settings-stack"><legend>Analyzers</legend>
+    <fieldset class="settings-stack settings-fieldset"><legend>Analyzers</legend>
       <div class="settings-form-row settings-toggle-row"><div><label id="analyzer-auth-label" for="analyzer-auth">SPF / DKIM / DMARC results</label><p>Score messages using authentication results.</p></div><label class="toggle"><input id="analyzer-auth" type="checkbox" name="analyzer_auth_results" checked role="switch" aria-labelledby="analyzer-auth-label"><span class="toggle-track" aria-hidden="true"></span></label></div>
       <div class="settings-form-row settings-toggle-row"><div><label id="analyzer-headers-label" for="analyzer-headers">Header and subject heuristics</label><p>Check message headers and subject patterns.</p></div><label class="toggle"><input id="analyzer-headers" type="checkbox" name="analyzer_headers" checked role="switch" aria-labelledby="analyzer-headers-label"><span class="toggle-track" aria-hidden="true"></span></label></div>
       <div class="settings-form-row settings-toggle-row"><div><label id="analyzer-content-label" for="analyzer-content">Content and URL signals</label><p>Inspect message content and linked destinations.</p></div><label class="toggle"><input id="analyzer-content" type="checkbox" name="analyzer_content" checked role="switch" aria-labelledby="analyzer-content-label"><span class="toggle-track" aria-hidden="true"></span></label></div>
@@ -251,7 +258,7 @@ pub fn render_admin_section_page(
   </form>
 </section>
 <section class="card settings-section"><header><h2>Sender lists</h2><p>Match a complete sender address. Allow-list entries override all scoring signals.</p></header>
-  <form id="admin-spam-list-form" class="settings-inline"><select class="input" name="kind"><option value="allow_sender">Allow sender</option><option value="block_sender">Block sender</option></select><input class="input" type="email" name="pattern" placeholder="sender@example.test" required><button class="pill-btn primary" type="submit">Add sender</button></form>
+  <form id="admin-spam-list-form" class="settings-inline"><select class="input" name="kind" aria-label="List type"><option value="allow_sender">Allow sender</option><option value="block_sender">Block sender</option></select><input class="input" type="email" name="pattern" placeholder="sender@example.test" required aria-label="Sender address or pattern"><button class="pill-btn primary" type="submit">Add sender</button></form>
   <div id="admin-spam-lists" class="settings-list"></div>
 </section>
 <section class="card settings-section"><header><h2>Bayesian training</h2><p id="admin-spam-training">Feedback from Report spam and Not spam trains the message corpus.</p></header><button class="pill-btn" id="admin-spam-reset" type="button">Reset training</button></section>"#
@@ -268,7 +275,7 @@ pub fn render_admin_section_page(
 </section>
 <section class="card settings-section"><header><h2>Backup history</h2><p>Download or remove stored snapshots.</p></header><div id="admin-backup-list" class="settings-list"><p class="settings-empty">Loading backups…</p></div></section>
 <section class="card settings-section"><header><h2>Restore a backup</h2><p>Upload a JSON backup, review the per-table dry-run preview, then explicitly confirm restore.</p></header>
-  <div class="settings-stack"><input id="admin-backup-file" type="file" accept="application/json,.json"><button class="pill-btn" id="admin-backup-preview" type="button">Preview restore</button><div id="admin-backup-preview-result" class="settings-list" aria-live="polite">Choose a backup file to preview.</div><button class="pill-btn primary" id="admin-backup-confirm" type="button" disabled>Confirm restore</button></div>
+  <div class="settings-stack"><input id="admin-backup-file" type="file" accept="application/json,.json" aria-label="Backup file"><button class="pill-btn" id="admin-backup-preview" type="button">Preview restore</button><div id="admin-backup-preview-result" class="settings-list" aria-live="polite">Choose a backup file to preview.</div><button class="pill-btn primary" id="admin-backup-confirm" type="button" disabled>Confirm restore</button></div>
 </section>"#
                 .to_owned(),
         ),
@@ -278,11 +285,11 @@ pub fn render_admin_section_page(
                 r#"<div class="card">
   <h2>Domain Branding</h2>
   <form id="branding-form" class="form-stack">
-    <div><label class="field-label">Application Name</label><input class="input" name="app_name" value="{app}"></div>
-    <div><label class="field-label">Accent Color</label><input class="input" name="accent_color" type="color" value="{accent}" style="width:72px;height:34px;padding:3px"></div>
+    <div><label class="field-label">Application Name</label><input class="input" name="app_name" value="{app}" aria-label="App name"></div>
+    <div><label class="field-label">Accent Color</label><input class="input" name="accent_color" type="color" value="{accent}" style="width:72px;height:34px;padding:3px" aria-label="Accent color"></div>
     <div>
       <label class="field-label">Logo Image (PNG / JPG / WebP / GIF)</label>
-      <input type="file" id="logo-file-input" accept="image/png,image/jpeg,image/webp,image/gif" class="input">
+      <input type="file" id="logo-file-input" accept="image/png,image/jpeg,image/webp,image/gif" class="input" aria-label="Logo image">
     </div>
     <div><button type="submit" class="pill-btn primary">Save Branding</button></div>
   </form>
@@ -294,7 +301,7 @@ pub fn render_admin_section_page(
         "activity" => (
             "Activity",
             r#"<section class="card settings-section"><header><h2>Workspace activity</h2><p>Audit events, inbound mail, webhook deliveries and sent messages in one timeline.</p></header>
-  <form id="admin-activity-filter" class="settings-inline"><select class="input" name="kind"><option value="">All activity</option><option value="audit">Security / audit</option><option value="inbound">Inbound</option><option value="webhook">Webhooks</option><option value="send">Sent messages</option></select><input class="input" name="from" type="date" aria-label="From date"><input class="input" name="to" type="date" aria-label="To date"><button class="pill-btn" type="submit">Filter</button></form>
+  <form id="admin-activity-filter" class="settings-inline"><select class="input" name="kind" aria-label="Activity type"><option value="">All activity</option><option value="audit">Security / audit</option><option value="inbound">Inbound</option><option value="webhook">Webhooks</option><option value="send">Sent messages</option></select><input class="input" name="from" type="date" aria-label="From date"><input class="input" name="to" type="date" aria-label="To date"><button class="pill-btn" type="submit">Filter</button></form>
   <div id="admin-activity-list" class="settings-list"><p class="settings-empty">Loading activity…</p></div><div class="settings-actions"><button class="pill-btn" id="admin-activity-prev" type="button">Previous</button><span id="admin-activity-page">Page 1</span><button class="pill-btn" id="admin-activity-next" type="button">Next</button></div>
 </section>"#
                 .to_owned(),
@@ -302,7 +309,7 @@ pub fn render_admin_section_page(
         "audit-logs" => (
             "Audit Logs",
             r#"<section class="card settings-section"><header><h2>Security audit events</h2><p>Actor, source IP, target and timestamp for administrative and account-security changes.</p></header>
-  <form id="admin-audit-filter" class="settings-inline"><input class="input" name="action" placeholder="Filter by action"><input class="input" name="from" type="date" aria-label="From date"><input class="input" name="to" type="date" aria-label="To date"><button class="pill-btn" type="submit">Filter</button></form>
+  <form id="admin-audit-filter" class="settings-inline"><input class="input" name="action" placeholder="Filter by action" aria-label="Filter by action"><input class="input" name="from" type="date" aria-label="From date"><input class="input" name="to" type="date" aria-label="To date"><button class="pill-btn" type="submit">Filter</button></form>
   <div id="admin-audit-list" class="settings-list"><p class="settings-empty">Loading audit log…</p></div><div class="settings-actions"><button class="pill-btn" id="admin-audit-prev" type="button">Previous</button><span id="admin-audit-page">Page 1</span><button class="pill-btn" id="admin-audit-next" type="button">Next</button></div>
 </section>"#
                 .to_owned(),
@@ -353,7 +360,7 @@ pub fn render_admin_section_page(
             r#"<section class="card settings-section"><header><h2>Create admin API key</h2><p>Keys use Bearer authentication and are restricted to the scopes selected below. The token is shown once.</p></header>
   <form id="admin-api-key-form" class="settings-stack">
     <div class="settings-form-row"><label for="admin-key-name">Name</label><input class="input" id="admin-key-name" name="name" required maxlength="120" placeholder="Deployment automation"></div>
-    <fieldset class="settings-stack"><legend>Scopes</legend>
+    <fieldset class="settings-stack settings-fieldset"><legend>Scopes</legend>
       <label><input type="checkbox" name="scope" value="accounts"> Accounts</label>
       <label><input type="checkbox" name="scope" value="domains"> Domains</label>
       <label><input type="checkbox" name="scope" value="mailboxes"> Mailboxes</label>
@@ -392,7 +399,7 @@ pub fn render_admin_section_page(
     <div class="settings-form-row"><label for="agent-mailbox-select">Mailbox</label><select class="input" id="agent-mailbox-select" name="mailbox_id" required></select></div>
     <div class="settings-form-row settings-toggle-row"><div><label id="agent-mailbox-enabled-label" for="agent-mailbox-enabled">Enable assistant for this mailbox</label><p>Allow the assistant to use this mailbox’s tools.</p></div><label class="toggle"><input id="agent-mailbox-enabled" type="checkbox" name="enabled" checked role="switch" aria-labelledby="agent-mailbox-enabled-label"><span class="toggle-track" aria-hidden="true"></span></label></div>
     <div class="settings-form-row"><label for="agent-mailbox-instructions">Instructions</label><textarea class="input" id="agent-mailbox-instructions" name="instructions" rows="4" maxlength="4000" placeholder="Additional guidance for this mailbox"></textarea></div>
-    <fieldset class="settings-stack"><legend>Allowed tools</legend>
+    <fieldset class="settings-stack settings-fieldset"><legend>Allowed tools</legend>
       <label><input type="checkbox" name="allowed_tools" value="search_messages" checked> Search messages</label>
       <label><input type="checkbox" name="allowed_tools" value="read_message" checked> Read messages</label>
       <label><input type="checkbox" name="allowed_tools" value="list_threads" checked> List threads</label>
@@ -459,7 +466,7 @@ pub fn render_admin_section_page(
   <div class="stat-card"><div class="stat-label">Mailboxes</div><div class="stat-value">{}</div></div>
   <div class="stat-card"><div class="stat-label">Domains</div><div class="stat-value">{}</div></div>
   <div class="stat-card"><div class="stat-label">Messages</div><div class="stat-value">{}</div></div>
-  <div class="stat-card"><div class="stat-label">Storage</div><div class="stat-value">{}</div><small>bytes · drive files and attachments</small></div>
+  <div class="stat-card"><div class="stat-label">Storage</div><div class="stat-value">{}</div><small>Drive files and attachments</small></div>
 </div>
 <section class="card settings-section"><header><h2>System health</h2></header><div class="settings-list">
   <div class="settings-list-row"><strong>Database</strong><span class="status-pill ok">{}</span></div>
@@ -467,40 +474,50 @@ pub fn render_admin_section_page(
   <div class="settings-list-row"><strong>Queue</strong><span class="status-pill ok">{}</span></div>
 </div></section>
 <section class="card settings-section"><header><h2>Mail transport by domain</h2><p>Transport adapter availability for each configured domain.</p></header><div class="settings-list">{}</div></section>
-<section class="card settings-section"><header><h2>Pending migrations</h2><p>Database changes are applied only by the native administrator endpoint.</p><button class="pill-btn" type="button" id="admin-apply-migrations" {}>Apply pending migrations</button></header><div class="settings-list">{}</div><p id="admin-migration-status" role="status"></p></section>
+<section class="card settings-section"><header><h2>Pending migrations</h2><p>Database updates that have not been applied yet.</p></header><div class="settings-list">{}</div><div class="settings-actions"><span id="admin-migration-status" role="status"></span><button class="pill-btn" type="button" id="admin-apply-migrations" {}>Apply pending migrations</button></div></section>
 <section class="card settings-section"><header><h2>Recent audit events</h2><a href="/audit-logs">View audit log</a></header><div class="settings-list">{}</div></section>"#,
                     overview.users,
                     overview.mailboxes,
                     overview.domains,
                     overview.messages,
-                    overview.storage_bytes,
+                    super::format_bytes(u64::try_from(overview.storage_bytes).unwrap_or(0)),
                     encode_text(&overview.database),
                     encode_text(&overview.storage_health),
                     encode_text(&overview.queue_health),
                     if domain_transports.is_empty() { "<p class=\"settings-empty\">No domains configured.</p>" } else { &domain_transports },
-                    if overview.pending_migrations.is_empty() || !overview.migration_apply_available {
-                        "disabled"
-                    } else {
-                        ""
-                    },
                     if migrations.is_empty() { "<p class=\"settings-empty\">No pending migrations.</p>" } else { &migrations },
+                    if overview.pending_migrations.is_empty() {
+                        "hidden"
+                    } else if overview.migration_apply_available {
+                        ""
+                    } else {
+                        "disabled"
+                    },
                     if recent_audit.is_empty() { "<p class=\"settings-empty\">No audit events yet.</p>" } else { &recent_audit },
                 ),
             )
         }
     };
 
+    let domain_id =
+        encode_double_quoted_attribute(branding.map(|b| b.domain_id.as_str()).unwrap_or_default());
+    let section_body = section_body.replace("__PRIMARY_DOMAIN_ID__", &domain_id);
+    let head_actions = if section == "backups" {
+        format!(
+            r#"<a class="ico-btn" href="/api/admin/backup/export" title="Export JSON backup" aria-label="Export JSON backup">{ICO_DOWNLOAD}</a>"#
+        )
+    } else {
+        String::new()
+    };
     let content = format!(
         r#"<main class="pane page-pane">
   <div class="page-head">
     <div class="page-head-left">
       <h1 class="page-title">{page_title}</h1>
     </div>
-    <div class="page-head-right">
-      <a class="ico-btn" href="/api/admin/backup/export" title="Export JSON backup">{ICO_DOWNLOAD}</a>
-    </div>
+    <div class="page-head-right">{head_actions}</div>
   </div>
-  <div class="admin-main">{section_body}</div>
+  <div class="admin-main" data-domain-id="{domain_id}">{section_body}</div>
 </main>"#
     );
     let admin_nav_key = format!("admin:{section}");
@@ -666,7 +683,7 @@ pub fn render_admin_mailbox_detail_page(
 <div class="page-scroll"><section class="card settings-section"><header><h2>{display_name}</h2><p>{address}</p></header>
 <div id="admin-mailbox-detail" data-mailbox-id="{id}">
 <section class="settings-block"><h3>Catch-all</h3><div class="settings-form-row settings-toggle-row"><div><label id="admin-mailbox-catchall-label" for="admin-mailbox-catchall">Deliver unmatched domain mail to this mailbox</label><p>Accept messages that do not match a named mailbox.</p></div><label class="toggle"><input id="admin-mailbox-catchall" type="checkbox" {checked} role="switch" aria-labelledby="admin-mailbox-catchall-label"><span class="toggle-track" aria-hidden="true"></span></label></div><button class="pill-btn" id="admin-mailbox-catchall-save" type="button">Save catch-all</button></section>
-<section class="settings-block"><h3>Aliases</h3><form id="admin-mailbox-alias-form" class="settings-inline"><input class="input" name="address" type="email" placeholder="alias@example.test" required><input class="input" name="display_name" placeholder="Display name"><button class="pill-btn primary" type="submit">Add alias</button></form><div id="admin-mailbox-alias-list" class="settings-list"></div></section>
+<section class="settings-block"><h3>Aliases</h3><form id="admin-mailbox-alias-form" class="settings-inline"><input class="input" name="address" type="email" placeholder="alias@example.test" required><input class="input" name="display_name" placeholder="Display name" aria-label="Display name"><button class="pill-btn primary" type="submit">Add alias</button></form><div id="admin-mailbox-alias-list" class="settings-list"></div></section>
 <section class="settings-block"><h3>Sharing access</h3><form id="admin-mailbox-acl-form" class="settings-inline"><select class="input" name="user_id" required>{options}</select><select class="input" name="permission"><option value="read_only">Read only</option><option value="send_on_behalf">Send on behalf</option><option value="send_as">Send as</option><option value="full_access">Full access</option></select><button class="pill-btn primary" type="submit">Grant</button></form><div id="admin-mailbox-acl-list" class="settings-list"></div></section>
 <section class="settings-block danger-zone"><h3>Delete mailbox</h3><p>Type <code>{address}</code> to permanently delete this mailbox and its contents.</p><form id="admin-mailbox-delete-form"><input class="input" name="confirm_address" autocomplete="off" placeholder="Type the mailbox address" required><button class="pill-btn danger" type="submit">Delete mailbox</button></form></section>
 </div></section></div></main>"#,

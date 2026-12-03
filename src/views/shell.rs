@@ -103,7 +103,7 @@ fn render_ai_sidebar() -> String {
         <button type="button" class="ico-btn sm" id="ai-ctx-clear" style="width:18px;height:18px" aria-label="Clear email context">{ICO_X}</button>
       </div>
       <form class="ai-input-wrap" id="ai-chat-form">
-        <input class="ai-input" id="ai-prompt-input" type="text" placeholder="Enter a prompt here" autocomplete="off">
+        <input class="ai-input" id="ai-prompt-input" type="text" placeholder="Enter a prompt here" autocomplete="off" aria-label="Message the assistant">
         <button type="submit" class="ico-btn sm" title="Send" aria-label="Send prompt">{ICO_SEND}</button>
       </form>
     </div>
@@ -457,7 +457,7 @@ pub(super) fn render_shell_page(
   <title>{title} — {brand}</title>
   <link rel="stylesheet" href="/static/app.css?v={ver}">
 </head>
-<body data-user-id="{user_id}" data-user-email="{user_email}" data-user-name="{user_name}" data-mailbox-id="{mb_id}" data-mailbox-address="{mb_label}" data-shortcuts="{shortcuts}">
+<body data-user-id="{user_id}" data-user-email="{user_email}" data-user-name="{user_name}" data-mailbox-id="{mb_id}" data-mailbox-address="{mb_label}" data-shortcuts="{shortcuts}" data-realtime="{realtime}">
   <div id="nav-progress" class="nav-progress" aria-hidden="true"></div>
   <div class="app-frame">
     <header class="topbar">
@@ -523,13 +523,27 @@ pub(super) fn render_shell_page(
         mb_label = encode_text(active_mb_label),
         sidebar_mode = sidebar_mode,
         shortcuts = if ctx.shortcuts_enabled { "on" } else { "off" },
+        realtime = if cfg!(feature = "workers") {
+            "ws"
+        } else {
+            "poll"
+        },
         modals = render_modals(),
     )
 }
 
 /// Renders the minimal centered sign-in page.
 #[must_use]
-pub fn render_login_page(error: Option<&str>, branding: Option<&DomainBranding>) -> String {
+pub fn render_login_page(
+    error: Option<&str>,
+    signup_open: bool,
+    branding: Option<&DomainBranding>,
+) -> String {
+    let register_link = if signup_open {
+        r#"<a href="/register">Create an account</a>"#
+    } else {
+        ""
+    };
     let brand = app_name(branding);
     let brand_mark = brand_mark_html(branding);
     let err_html = match error {
@@ -570,11 +584,13 @@ pub fn render_login_page(error: Option<&str>, branding: Option<&DomainBranding>)
           <label class="field-label" for="password">Password</label>
           <input class="input" id="password" name="password" type="password" autocomplete="current-password" placeholder="Enter your password" required>
         </div>
-        <button type="submit" class="pill-btn primary" style="justify-content:center;height:36px;width:100%">Sign in</button>
+        <div class="auth-actions">
+          <button type="submit" class="pill-btn primary">Sign in</button>
+          <button type="button" class="pill-btn" id="login-passkey">Sign in with a passkey</button>
+        </div>
       </form>
-      <button type="button" class="pill-btn" id="login-passkey" style="justify-content:center;width:100%">Sign in with a passkey</button>
       <p class="login-sub" id="passkey-login-status" role="status" aria-live="polite"></p>
-      <div class="auth-links"><a href="/forgot-password">Forgot password?</a><a href="/register">Create an account</a></div>
+      <div class="auth-links"><a href="/forgot-password">Forgot password?</a>{register_link}</div>
     </div>
   </main>
   <script src="/static/app.js?v={ver}" defer></script>
@@ -666,7 +682,7 @@ pub fn render_register_page(
   <div><label class="field-label" for="display-name">Display name</label><input class="input" id="display-name" name="display_name" minlength="2" maxlength="80" autocomplete="name" required></div>
   <div><label class="field-label" for="email">Email address</label><input class="input" id="email" name="email" type="email" autocomplete="username" required></div>
   {invite_field}
-  <div><label class="field-label" for="password">Password</label><input class="input" id="password" name="password" type="password" minlength="8" autocomplete="new-password" required></div>
+  <div><label class="field-label" for="password">Password</label><input class="input" id="password" name="password" type="password" minlength="12" autocomplete="new-password" required></div>
   <button type="submit" class="pill-btn primary" style="justify-content:center;height:36px;width:100%">Create account</button>
 </form>
 <div class="auth-links"><a href="/login">Back to sign in</a></div>"#
@@ -676,6 +692,18 @@ pub fn render_register_page(
         "Set up your mailbox",
         &body,
         error,
+        branding,
+    )
+}
+
+/// Renders the notice shown when self-service registration is disabled.
+#[must_use]
+pub fn render_registration_closed_page(branding: Option<&DomainBranding>) -> String {
+    render_public_auth_page(
+        "Registration is closed",
+        "Ask your administrator for an account or an invitation.",
+        r#"<div class="auth-links"><a href="/login">Back to sign in</a></div>"#,
+        None,
         branding,
     )
 }
@@ -699,7 +727,7 @@ pub fn render_setup_page_with_values(
 <form method="post" action="/setup" class="form-stack">
   <div><label class="field-label" for="display-name">Display name</label><input class="input" id="display-name" name="display_name" value="{}" minlength="2" maxlength="80" autocomplete="name" required></div>
   <div><label class="field-label" for="email">Administrator email</label><input class="input" id="email" name="email" type="email" value="{}" autocomplete="username" required></div>
-  <div><label class="field-label" for="password">Password</label><input class="input" id="password" name="password" type="password" minlength="8" autocomplete="new-password" required></div>
+  <div><label class="field-label" for="password">Password</label><input class="input" id="password" name="password" type="password" minlength="12" autocomplete="new-password" required></div>
   <button type="submit" class="pill-btn primary" style="justify-content:center;height:36px;width:100%">Create administrator</button>
 </form>"#,
         render_setup_steps(2),
@@ -1022,8 +1050,8 @@ pub fn render_reset_password_page(
     let body = format!(
         r#"<form method="post" action="/reset-password" class="form-stack">
   <input type="hidden" name="token" value="{}">
-  <div><label class="field-label" for="password">New password</label><input class="input" id="password" name="password" type="password" minlength="8" autocomplete="new-password" required></div>
-  <div><label class="field-label" for="confirm-password">Confirm password</label><input class="input" id="confirm-password" name="confirm_password" type="password" minlength="8" autocomplete="new-password" required></div>
+  <div><label class="field-label" for="password">New password</label><input class="input" id="password" name="password" type="password" minlength="12" autocomplete="new-password" required></div>
+  <div><label class="field-label" for="confirm-password">Confirm password</label><input class="input" id="confirm-password" name="confirm_password" type="password" minlength="12" autocomplete="new-password" required></div>
   <button type="submit" class="pill-btn primary" style="justify-content:center;height:36px;width:100%">Set new password</button>
 </form>"#,
         encode_text(token)

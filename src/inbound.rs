@@ -1118,24 +1118,6 @@ impl InboundConsumer {
         }
     }
 
-    /// Creates a consumer that dispatches eligible automatic replies through `mail_transport`.
-    #[must_use]
-    pub fn with_transport(
-        db: Arc<dyn Database>,
-        store: Arc<dyn ObjectStore>,
-        mail_transport: Arc<dyn MailTransport>,
-    ) -> Self {
-        Self {
-            db,
-            store,
-            mail_transport: Some(mail_transport),
-            resolver: None,
-            push_http: None,
-            secret_key: crate::secret_box::key_from_secret(None),
-            push_subject: None,
-        }
-    }
-
     /// Creates a native consumer sharing the Workers post-delivery push hook.
     #[must_use]
     pub fn with_push(

@@ -2218,6 +2218,11 @@
     refresh();
   }
 
+  function adminDomainId() {
+    const main = document.querySelector(".admin-main");
+    return encodeURIComponent((main && main.dataset.domainId) || "");
+  }
+
   function initAdmin() {
     initAdminDomains();
     const form = document.getElementById("branding-form");
@@ -2225,7 +2230,7 @@
       form.onsubmit = async (e) => {
         e.preventDefault();
         const fd = new FormData(form);
-        const r = await fetch("/api/admin/domains/dom_demo/branding", {
+        const r = await fetch("/api/admin/domains/" + adminDomainId() + "/branding", {
           method: "PUT",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
@@ -3211,7 +3216,7 @@
     const routingRuleList = document.getElementById("admin-routing-rule-list");
     if (routingRuleList) {
       const loadRoutingRules = async () => {
-        const response = await fetch("/api/admin/routing/rules?domain_id=dom_demo");
+        const response = await fetch("/api/admin/routing/rules?domain_id=" + adminDomainId());
         if (!response.ok) {
           routingRuleList.innerHTML = '<p class="settings-empty">Could not load routing rules.</p>';
           return;
@@ -3241,15 +3246,29 @@
           option.hidden = phase.value === "reject" ? option.value !== "reject" : option.value === "reject";
         });
         action.value = phase.value === "reject" ? "reject" : "store";
+        updateFields();
+      };
+      const updateFields = () => {
+        form.querySelectorAll("[data-routing-field]").forEach((field) => {
+          field.hidden = field.dataset.routingField !== action.value;
+        });
       };
       phase.addEventListener("change", updateActions);
+      action.addEventListener("change", updateFields);
       updateActions();
+      fetch("/api/admin/mailboxes")
+        .then((response) => response.ok ? response.json() : { mailboxes: [] })
+        .then(({ mailboxes }) => {
+          const select = form.querySelector('[name="mailbox_id"]');
+          (mailboxes || []).forEach((mailbox) => select.add(new Option(mailbox.address, mailbox.id)));
+        })
+        .catch(() => {});
       form.onsubmit = async (event) => {
         event.preventDefault();
         const input = Object.fromEntries(new FormData(form));
         input.priority = Number(input.priority);
-        input.action_value = input.action_value || null;
-        input.mailbox_id = input.mailbox_id || null;
+        input.action_value = input.action === "forward" ? input.action_value || null : null;
+        input.mailbox_id = input.action === "store" ? input.mailbox_id || null : null;
         const response = await fetch("/api/admin/routing/rules", {
           method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input),
         });
@@ -3281,7 +3300,7 @@
       logoInput.onchange = async () => {
         const f = logoInput.files[0];
         if (!f) return;
-        const r = await fetch("/api/admin/domains/dom_demo/logo", {
+        const r = await fetch("/api/admin/domains/" + adminDomainId() + "/logo", {
           method: "POST",
           headers: { "Content-Type": f.type || "image/png" },
           body: await f.arrayBuffer(),
@@ -3698,8 +3717,10 @@
   function initPage() {
     formatTimestamps();
     syncBulkToolbar();
-    updateMailBadges();
-    initUserAvatar();
+    if (document.body.dataset.userId) {
+      updateMailBadges();
+      initUserAvatar();
+    }
     initConversationReader();
     initFantasticalCalendar();
     initBookingCalendar();
@@ -4356,21 +4377,6 @@
   let desktopNotificationsEnabled = false;
   const seenDesktopEvents = new Set();
 
-  function stopDesktopNotifications() {
-    if (desktopNotificationTimer !== null) {
-      clearInterval(desktopNotificationTimer);
-      desktopNotificationTimer = null;
-    }
-    if (desktopNotificationFallbackTimer !== null) {
-      clearTimeout(desktopNotificationFallbackTimer);
-      desktopNotificationFallbackTimer = null;
-    }
-    if (desktopNotificationSocket !== null) {
-      desktopNotificationSocket.close();
-      desktopNotificationSocket = null;
-    }
-  }
-
   function startDesktopNotifications(enabled = true) {
     if (document.body.classList.contains("public-booking-body")) return;
     desktopNotificationsEnabled = Boolean(enabled);
@@ -4408,7 +4414,7 @@
       poll();
       desktopNotificationTimer = setInterval(poll, 10000);
     };
-    if (!("WebSocket" in window)) {
+    if (!("WebSocket" in window) || document.body.dataset.realtime !== "ws") {
       startPolling();
       return;
     }
@@ -4652,7 +4658,12 @@
   async function loadMfaStatus() {
     const data = await settingsJson("/api/mfa/status").catch(() => null);
     const label = document.getElementById("settings-totp-status");
-    if (label && data) label.textContent = data.enabled ? "Enabled" : "Not enabled";
+    if (!label || !data) return;
+    label.textContent = data.enabled ? "Enabled" : "Not enabled";
+    const toggle = (id, show) => { const node = document.getElementById(id); if (node) node.hidden = !show; };
+    toggle("settings-totp-enroll", !data.enabled);
+    toggle("settings-totp-recovery", data.enabled);
+    toggle("settings-totp-disable", data.enabled);
   }
 
   document.addEventListener("submit", async (event) => {
@@ -5947,7 +5958,8 @@
   if (localStorage.getItem("mg_shortcuts_enabled") === "0") {
     document.body.dataset.shortcuts = "off";
   }
-  fetch("/api/settings/preferences")
+  const signedIn = Boolean(document.body.dataset.userId);
+  (signedIn ? fetch("/api/settings/preferences") : Promise.resolve({ ok: false }))
     .then((response) => response.ok ? response.json() : null)
     .then((preferences) => {
       const enabled = preferences?.shortcuts_enabled;
@@ -5955,7 +5967,7 @@
         document.body.dataset.shortcuts = enabled ? "on" : "off";
         localStorage.setItem("mg_shortcuts_enabled", enabled ? "1" : "0");
       }
-      startDesktopNotifications(Boolean(preferences?.notifications_enabled));
+      if (signedIn) startDesktopNotifications(Boolean(preferences?.notifications_enabled));
     })
     .catch(() => {});
 })();

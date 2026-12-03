@@ -156,7 +156,7 @@ async fn setup_errors_are_human_and_preserve_non_password_fields() {
     .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     let body = String::from_utf8_lossy(response.body());
-    assert!(body.contains("Password must be between 8 and 256 characters."));
+    assert!(body.contains("Password must be between 12 and 256 characters."));
     assert!(!body.contains("bad request:"));
     assert!(body.contains("value=\"Setup Owner\""));
     assert!(body.contains("value=\"owner@example.test\""));

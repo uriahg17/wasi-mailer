@@ -76,7 +76,7 @@ pub fn render_settings_page(
   </form>
 </section>
 <section class="card settings-section"><header><h2>Recipient aliases</h2><p>Addresses that deliver mail to this mailbox.</p></header>
-  <form id="settings-alias-form" class="settings-inline"><input name="address" class="input" type="email" placeholder="alias@example.com" required><input name="display_name" class="input" placeholder="Display name"><button class="pill-btn" type="submit">Add alias</button></form>
+  <form id="settings-alias-form" class="settings-inline"><input name="address" class="input" type="email" placeholder="alias@example.com" required aria-label="Alias address"><input name="display_name" class="input" placeholder="Display name" aria-label="Display name"><button class="pill-btn" type="submit">Add alias</button></form>
   <div id="settings-alias-list" class="settings-list"></div>
 </section>"#,
                 mailboxes = ctx.mailboxes.iter().map(|mailbox| format!(
@@ -91,14 +91,14 @@ pub fn render_settings_page(
             format!(
                 r#"<section class="card settings-section"><header><h2>Password</h2><p>Choose a unique password with at least 12 characters.</p></header>
   <form id="settings-password-form" class="settings-stack">
-    <input class="input" type="password" name="current_password" autocomplete="current-password" placeholder="Current password" required>
-    <input class="input" type="password" name="new_password" autocomplete="new-password" placeholder="New password" minlength="12" required>
-    <input class="input" type="password" name="confirm_password" autocomplete="new-password" placeholder="Confirm new password" minlength="12" required>
+    <input class="input" type="password" name="current_password" autocomplete="current-password" placeholder="Current password" required aria-label="Current password">
+    <input class="input" type="password" name="new_password" autocomplete="new-password" placeholder="New password" minlength="12" required aria-label="New password">
+    <input class="input" type="password" name="confirm_password" autocomplete="new-password" placeholder="Confirm new password" minlength="12" required aria-label="Confirm new password">
     <div class="settings-actions"><span id="settings-password-status" role="status"></span><button class="pill-btn primary" type="submit">Update password</button></div>
   </form>
 </section>
 <section class="card settings-section"><header><h2>Authenticator</h2><p>Use a time-based code and single-use recovery codes.</p></header>
-  <div class="settings-actions settings-totp-actions"><span id="settings-totp-status">Not enabled</span><button class="pill-btn" id="settings-totp-enroll" type="button">Set up authenticator</button><button class="pill-btn" id="settings-totp-recovery" type="button">Regenerate recovery codes</button><button class="pill-btn danger" id="settings-totp-disable" type="button">Disable</button></div>
+  <div class="settings-actions settings-totp-actions"><span id="settings-totp-status">Not enabled</span><button class="pill-btn" id="settings-totp-enroll" type="button">Set up authenticator</button><button class="pill-btn" id="settings-totp-recovery" type="button" hidden>Regenerate recovery codes</button><button class="pill-btn danger" id="settings-totp-disable" type="button" hidden>Disable</button></div>
 </section>
 <section class="card settings-section"><header><h2>Passkeys</h2><p>Sign in securely without a password.</p></header>{pk_html}<div class="settings-actions"><button class="pill-btn" id="settings-passkey-add" type="button">Add passkey</button></div></section>
 <section class="card settings-section"><header><h2>Sessions and devices</h2><p>Review recent sign-ins and revoke sessions you no longer use.</p></header>
@@ -112,10 +112,10 @@ pub fn render_settings_page(
         "api-keys" => (
             "API keys",
             format!(r#"<section class="card settings-section"><header><h2>Create an API key</h2><p>Use a unique key with only the access your integration needs. The secret is shown once. <a href="/settings/api-docs">API docs</a></p></header>
-  <form id="settings-api-key-form" class="settings-stack"><input class="input" name="name" placeholder="Key name" maxlength="80" required>
+  <form id="settings-api-key-form" class="settings-stack"><input class="input" name="name" placeholder="Key name" maxlength="80" required aria-label="Key name">
     <div class="settings-scopes"><label><input type="checkbox" name="scope" value="messages:read"> Read mail</label><label><input type="checkbox" name="scope" value="messages:write"> Manage mail</label><label><input type="checkbox" name="scope" value="send"> Send mail</label><label><input type="checkbox" name="scope" value="contacts"> Contacts</label><label><input type="checkbox" name="scope" value="calendar"> Calendar</label><label><input type="checkbox" name="scope" value="drive"> Drive</label><label><input type="checkbox" name="scope" value="jmap"> JMAP</label><label><input type="checkbox" name="scope" value="mcp"> MCP tools</label></div>
     <label for="settings-api-mailboxes">Limit to mailboxes (optional)</label><select id="settings-api-mailboxes" class="input" name="mailbox_ids" multiple>{mailboxes}</select>
-    <select name="expires_in_days" class="input"><option value="">No expiration</option><option value="30">30 days</option><option value="90">90 days</option><option value="365">1 year</option></select>
+    <select name="expires_in_days" class="input" aria-label="Expiration"><option value="">No expiration</option><option value="30">30 days</option><option value="90">90 days</option><option value="365">1 year</option></select>
     <div class="settings-actions"><span id="settings-api-key-status" role="status"></span><button class="pill-btn primary" type="submit">Create key</button></div>
   </form></section>
 <section class="card settings-section"><header><h2>Your API keys</h2><p>Revoke keys you no longer use.</p></header><div id="settings-api-key-list" class="settings-list"></div></section>
@@ -126,7 +126,7 @@ pub fn render_settings_page(
         "app-passwords" => (
             "App passwords",
             r#"<section class="card settings-section"><header><h2>App passwords</h2><p>Use a separate password for JMAP clients. Each password is a device key and can be revoked independently.</p></header>
-  <form id="settings-app-password-form" class="settings-inline"><input class="input" name="label" placeholder="Device name" maxlength="80" required><button class="pill-btn primary" type="submit">Create app password</button></form></section>
+  <form id="settings-app-password-form" class="settings-inline"><input class="input" name="label" placeholder="Device name" maxlength="80" required aria-label="Device name"><button class="pill-btn primary" type="submit">Create app password</button></form></section>
 <section class="card settings-section"><header><h2>Connected devices</h2><p>Revoke access for devices you no longer use.</p></header><div id="settings-app-password-list" class="settings-list"></div></section>
 <div id="app-password-modal" class="modal-backdrop"><div class="modal-card"><header><h2>Save your app password</h2><button class="icon-btn" data-close-modal="app-password-modal" aria-label="Close">×</button></header><p>This password is shown once. Scan the QR code to configure your JMAP client.</p><div id="app-password-qr"></div><p>Server: <code id="app-password-server"></code></p><p>Username: <code id="app-password-username"></code></p><p>Password: <code id="app-password-once"></code></p><button class="pill-btn" id="app-password-copy" type="button">Copy password</button></div></div>"#.to_owned(),
         ),
@@ -186,7 +186,7 @@ pub fn render_settings_page(
         "export" => (
             "Export",
             format!(
-                r#"<section class="card settings-section"><header><h2>Export data</h2><p>Download a mailbox archive or your contacts and calendar.</p></header><div class="settings-stack"><label>Mailbox<select class="input" id="settings-export-mailbox">{mailboxes}</select></label><a class="pill-btn primary" id="settings-export-mbox" href="/api/export/messages?format=mbox&mailbox_id={first}">Download MBOX</a><div class="settings-actions"><a class="pill-btn" href="/api/contacts.vcf">Export contacts (.vcf)</a><a class="pill-btn" href="/api/calendar.ics">Export calendar (.ics)</a></div></div></section>"#,
+                r#"<section class="card settings-section"><header><h2>Export data</h2><p>Download a mailbox archive or your contacts and calendar.</p></header><div class="settings-stack"><label>Mailbox<select class="input" id="settings-export-mailbox">{mailboxes}</select></label><a class="pill-btn primary" id="settings-export-mbox" href="/api/export/messages?format=mbox&mailbox_id={first}">Download MBOX</a><div class="settings-actions settings-actions-wrap"><a class="pill-btn" href="/api/contacts.vcf">Export contacts (.vcf)</a><a class="pill-btn" href="/api/calendar.ics">Export calendar (.ics)</a></div></div></section>"#,
                 mailboxes = ctx.mailboxes.iter().map(|mailbox| format!(
                     r#"<option value="{}">{}</option>"#, encode_text(&mailbox.id), encode_text(&mailbox.address)
                 )).collect::<String>(),
@@ -234,7 +234,7 @@ pub fn render_mailbox_detail_page(
 <div class="signature-toolbar"><button class="pill-btn" type="button" data-signature-command="bold"><strong>B</strong></button><button class="pill-btn" type="button" data-signature-command="italic"><em>I</em></button><button class="pill-btn" type="button" data-signature-command="createLink">Link</button></div>
 <div id="mailbox-signature" class="signature-editor" contenteditable="true" role="textbox" aria-label="Mailbox signature"></div><div class="settings-actions"><span id="mailbox-signature-status" role="status"></span><button class="pill-btn primary" id="mailbox-signature-save" type="button">Save signature</button></div></section>
 <section class="card settings-section"><header><h2>Aliases</h2><p>Additional addresses that deliver to this mailbox and can be used when sending.</p></header>
-<form id="mailbox-alias-form" class="settings-inline"><input class="input" name="address" type="email" placeholder="alias@example.com" required><input class="input" name="display_name" placeholder="Display name"><button class="pill-btn" type="submit">Add alias</button></form><div id="mailbox-alias-list" class="settings-list"></div></section>
+<form id="mailbox-alias-form" class="settings-inline"><input class="input" name="address" type="email" placeholder="alias@example.com" required aria-label="Alias address"><input class="input" name="display_name" placeholder="Display name" aria-label="Display name"><button class="pill-btn" type="submit">Add alias</button></form><div id="mailbox-alias-list" class="settings-list"></div></section>
 {management}</div></div></main>"#,
         id = encode_text(mailbox_id),
         address = encode_text(address),

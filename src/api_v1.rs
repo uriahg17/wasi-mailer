@@ -336,7 +336,7 @@ pub fn register(router: Router, state: Arc<AppState>) -> Result<Router> {
 
     let script_url = format!("/static/api-docs.js?v={}", api_docs_script_version());
     let html = format!(
-        r#"<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>API docs — WASI Mailer</title><link rel="stylesheet" href="/static/app.css"></head><body><main class="login-shell"><section class="login-card"><h1>API documentation</h1><p class="login-sub">REST API v1 · Bearer API keys · OpenAPI 3.1</p><div id="api-docs"><p>Loading API schema…</p></div><p><a href="/api/v1/openapi.json">Open the OpenAPI JSON</a></p></section></main><script src="{script_url}" defer></script></body></html>"#
+        r#"<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>API docs — WASI Mailer</title><link rel="stylesheet" href="/static/app.css"></head><body><main class="login-shell"><section class="login-card api-docs-card"><div class="auth-links"><a href="/settings/api-keys">Back to API keys</a></div><h1>API documentation</h1><p class="login-sub">REST API v1 · Bearer API keys · OpenAPI 3.1</p><div id="api-docs"><p>Loading API schema…</p></div><p><a class="pill-btn" href="/api/v1/openapi.json">Open the OpenAPI JSON</a></p></section></main><script src="{script_url}" defer></script></body></html>"#
     );
     let router = router.get("/settings/api-docs", move |_req| {
         let html = html.clone();

@@ -12,6 +12,9 @@ use wasi_forge::validation::{Validate, finish_validation, is_valid_email};
 use crate::access::{MailboxPermission, MailboxScope, UserRole};
 use crate::repo::{User, ensure_system_folders};
 
+/// Minimum length accepted for account passwords.
+pub const MIN_PASSWORD_LEN: usize = 12;
+
 /// Fail-closed policy requiring `UserRole::Admin`.
 pub struct AdminOnlyPolicy;
 
@@ -62,9 +65,9 @@ impl Validate for CreateUserInput {
             errors.add("domain_id", "domain_id is required");
         }
         if let Some(ref pw) = self.password
-            && pw.len() < 8
+            && pw.len() < MIN_PASSWORD_LEN
         {
-            errors.add("password", "password must be at least 8 characters");
+            errors.add("password", "password must be at least 12 characters");
         }
         finish_validation(errors)
     }
@@ -407,6 +410,23 @@ pub async fn get_domain_branding(db: &dyn Database, domain_id: &str) -> Result<D
         logo_url: None,
         accent_color: default_accent(),
     })
+}
+
+/// Returns the ID of the workspace's primary (oldest) domain, if any exists.
+pub async fn primary_domain_id(db: &dyn Database) -> Result<Option<String>> {
+    db.query_one(
+        "SELECT id FROM domains ORDER BY created_at, id LIMIT 1",
+        &[],
+    )
+    .await?
+    .map(|row| row.text("id"))
+    .transpose()
+}
+
+/// Fetches branding for the primary domain; `domain_id` is empty when no domain exists yet.
+pub async fn get_workspace_branding(db: &dyn Database) -> Result<DomainBranding> {
+    let domain_id = primary_domain_id(db).await?.unwrap_or_default();
+    get_domain_branding(db, &domain_id).await
 }
 
 /// Forwarding rule record.

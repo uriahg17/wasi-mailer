@@ -94,11 +94,11 @@ pub fn render_contacts_page(ctx: &ShellContext<'_>, contacts: &[Contact]) -> Str
   </div>
   <input id="crm-avatar-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
   <form id="crm-edit-form" class="crm-field-group" style="margin-top:14px">
-    <div><label class="crm-field-label">Full name</label><input class="crm-inline-input" id="crm-ed-name" value="{name}"></div>
-    <div><label class="crm-field-label">Email</label><input class="crm-inline-input" id="crm-ed-email" type="email" value="{email}"></div>
-    <div><label class="crm-field-label">Phone</label><input class="crm-inline-input" id="crm-ed-phone" value="{phone}"></div>
-    <div><label class="crm-field-label">Organization</label><input class="crm-inline-input" id="crm-ed-org" value="{org}"></div>
-    <div><label class="crm-field-label">Notes</label><textarea class="crm-notes-area" id="crm-ed-notes" placeholder="Add private notes…">{notes}</textarea></div>
+    <div><label class="crm-field-label">Full name</label><input class="crm-inline-input" id="crm-ed-name" value="{name}" aria-label="Full name"></div>
+    <div><label class="crm-field-label">Email</label><input class="crm-inline-input" id="crm-ed-email" type="email" value="{email}" aria-label="Email"></div>
+    <div><label class="crm-field-label">Phone</label><input class="crm-inline-input" id="crm-ed-phone" value="{phone}" aria-label="Phone"></div>
+    <div><label class="crm-field-label">Organization</label><input class="crm-inline-input" id="crm-ed-org" value="{org}" aria-label="Organization"></div>
+    <div><label class="crm-field-label">Notes</label><textarea class="crm-notes-area" id="crm-ed-notes" placeholder="Add private notes…" aria-label="Notes">{notes}</textarea></div>
     <div style="display:flex;align-items:center;justify-content:space-between">
       <span class="crm-save-status" id="crm-save-status"></span>
       <button type="submit" class="ico-btn accent-pill" title="Save" aria-label="Save">{ICO_CHECK}</button>
@@ -149,7 +149,7 @@ pub fn render_contacts_page(ctx: &ShellContext<'_>, contacts: &[Contact]) -> Str
     <section class="crm-list-col">
       <div class="crm-search-bar">
         {ICO_SEARCH}
-        <input class="crm-search-input" id="crm-search-input" type="search" placeholder="Filter by name, email, or company…">
+        <input class="crm-search-input" id="crm-search-input" type="search" placeholder="Filter by name, email, or company…" aria-label="Filter contacts">
       </div>
       <div class="crm-bulk-bar" id="crm-bulk-bar">
         <span id="crm-bulk-count">0 selected</span>

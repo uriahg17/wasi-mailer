@@ -67,18 +67,6 @@ impl DomainTransportResolver {
         }
     }
 
-    /// Creates a database-backed resolver that reads each domain's sending provider.
-    #[must_use]
-    pub fn with_database(db: Arc<dyn Database>, fallback: Arc<dyn MailTransport>) -> Self {
-        Self {
-            db: Some(db),
-            fallback,
-            providers: RwLock::new(HashMap::new()),
-            http: None,
-            secret_key: crate::secret_box::key_from_secret(None),
-        }
-    }
-
     /// Creates a resolver that decrypts per-domain provider state and uses `http`.
     #[must_use]
     pub fn with_runtime(

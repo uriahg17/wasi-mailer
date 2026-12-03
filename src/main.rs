@@ -438,9 +438,7 @@ async fn main() -> std::result::Result<(), Box<dyn std::error::Error>> {
         });
     }
     let router = Arc::new(build_router(state)?);
-    eprintln!(
-        "WASI Mailer listening on http://{addr} (demo login: alice@example.test / demo-password-123)"
-    );
+    eprintln!("WASI Mailer listening on http://{addr}");
     wasi_forge::runtime::serve::serve(addr, router).await?;
     Ok(())
 }
