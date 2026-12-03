@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use gol::error::GolError;
-use gol::http_client::{HttpResponse, MemoryHttpClient};
-use gol::storage::ObjectStore;
-use mail_gol::storage_s3::{S3Config, S3Store};
+use mailer::storage_s3::{S3Config, S3Store};
+use rush::error::RushError;
+use rush::http_client::{HttpResponse, MemoryHttpClient};
+use rush::storage::ObjectStore;
 
 #[expect(
     clippy::expect_used,
@@ -119,7 +119,7 @@ async fn s3_maps_missing_objects_and_access_errors() {
     );
     assert!(matches!(
         store.get("denied.eml").await,
-        Err(GolError::Forbidden(_))
+        Err(RushError::Forbidden(_))
     ));
     let requests = http.recorded_requests().expect("recorded S3 requests");
     assert_eq!(

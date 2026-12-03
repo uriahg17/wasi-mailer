@@ -3,12 +3,12 @@
 #![allow(missing_docs)]
 
 use bytes::Bytes;
-use gol::db::Database;
-use gol::http_client::HttpResponse;
-use gol::mail::OutboundEmail;
 use http::StatusCode;
-use mail_gol::providers::MailTransportResolver;
-use mail_gol::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
+use mailer::providers::MailTransportResolver;
+use mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
+use rush::db::Database;
+use rush::http_client::HttpResponse;
+use rush::mail::OutboundEmail;
 
 #[path = "support/phase5.rs"]
 mod support;
@@ -80,8 +80,7 @@ async fn provider_config_is_encrypted_masked_audited_and_used_by_resolver() {
         .expect("provider state row");
     let encrypted = saved.text("state_box").expect("encrypted state");
     assert!(!encrypted.contains("resend-api-key-secret"));
-    let decrypted =
-        mail_gol::secret_box::decrypt(&harness.secret_key, &encrypted).expect("decrypt");
+    let decrypted = mailer::secret_box::decrypt(&harness.secret_key, &encrypted).expect("decrypt");
     assert!(decrypted.contains("resend-api-key-secret"));
     let audit = harness
         .db
@@ -125,7 +124,7 @@ async fn provider_config_is_encrypted_masked_audited_and_used_by_resolver() {
     assert_eq!(requests.len(), 1);
     assert_eq!(
         requests[0].url,
-        mail_gol::providers::ResendMailTransport::DEFAULT_ENDPOINT
+        mailer::providers::ResendMailTransport::DEFAULT_ENDPOINT
     );
     assert!(
         requests[0]

@@ -1,4 +1,4 @@
-//! HTTP API and server-rendered HTML route registration for `mail-gol` Milestone A.
+//! HTTP API and server-rendered HTML route registration for `mailer` Milestone A.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -9,26 +9,26 @@ use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use chrono::{Datelike, NaiveDate, Utc};
 use chrono_tz::Tz;
-use gol::auth::{
+use http::{StatusCode, header};
+use rush::auth::{
     DEFAULT_SESSION_COOKIE, DEFAULT_SESSION_TTL_SECS, DbSessionStore, SessionStore,
     build_session_cookie, clear_session_cookie, extract_session_token, password,
 };
-use gol::db::SqlValue;
-use gol::db::{Database, SqlDialect};
-use gol::error::{GolError, Result, ValidationErrors};
-use gol::http_client::HttpRequest;
-use gol::mail::OutboundEmail;
-use gol::middleware::{
+use rush::db::SqlValue;
+use rush::db::{Database, SqlDialect};
+use rush::error::{Result, RushError, ValidationErrors};
+use rush::http_client::HttpRequest;
+use rush::mail::OutboundEmail;
+use rush::middleware::{
     BoxFuture, Middleware, Next, OriginCsrfMiddleware, RequestIdMiddleware,
     SecurityHeadersMiddleware,
 };
-use gol::queue::QueueProducer;
-use gol::rate_limit::{RateLimiter, enforce_rate_limit};
-use gol::realtime::{EventPublisher, RealtimeEvent};
-use gol::response::{Binary, Html, IntoResponse, Json, Redirect, Response, append_header};
-use gol::storage::ObjectStore;
-use gol::{PageRequest, Request, Router};
-use http::{StatusCode, header};
+use rush::queue::QueueProducer;
+use rush::rate_limit::{RateLimiter, enforce_rate_limit};
+use rush::realtime::{EventPublisher, RealtimeEvent};
+use rush::response::{Binary, Html, IntoResponse, Json, Redirect, Response, append_header};
+use rush::storage::ObjectStore;
+use rush::{PageRequest, Request, Router};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
 
@@ -108,7 +108,7 @@ fn invalidate_dns_status(state: &AppState, domain_id: &str) -> Result<()> {
     DNS_STATUS_CACHE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
-        .map_err(|_| GolError::Internal("DNS cache lock poisoned".to_owned()))?
+        .map_err(|_| RushError::Internal("DNS cache lock poisoned".to_owned()))?
         .remove(&dns_status_cache_key(state, domain_id));
     Ok(())
 }
@@ -144,7 +144,7 @@ impl Clock for SystemClock {
     }
 }
 
-/// Shared application dependencies injected into `mail-gol` route handlers.
+/// Shared application dependencies injected into `mailer` route handlers.
 pub struct AppState {
     /// Database backend (D1 or SQLite).
     pub db: Arc<dyn Database>,
@@ -155,7 +155,7 @@ pub struct AppState {
     /// Resolves outbound transports for each sender domain.
     pub transport_resolver: Arc<dyn MailTransportResolver>,
     /// Mockable HTTP client for external provider APIs.
-    pub provider_http: Arc<dyn gol::http_client::HttpClient>,
+    pub provider_http: Arc<dyn rush::http_client::HttpClient>,
     /// Cloudflare Workers AI binding, when running inside Workers.
     #[cfg(feature = "workers")]
     pub workers_ai: Option<worker::Ai>,
@@ -174,7 +174,7 @@ pub struct AppState {
     pub secure_cookies: bool,
     /// SHA-256-derived key used to encrypt application-managed secrets.
     pub secret_key: [u8; 32],
-    /// Raw HMAC key from `MAIL_GOL_RELAY_SECRET` for signed inbound relay requests.
+    /// Raw HMAC key from `MAILER_RELAY_SECRET` for signed inbound relay requests.
     pub relay_secret: Option<Vec<u8>>,
     /// Allowed origins for cookie-authenticated mutations.
     pub allowed_origins: Vec<String>,
@@ -295,7 +295,7 @@ async fn load_stored_agent_config(db: &dyn Database) -> Result<StoredAgentConfig
         return Ok(StoredAgentConfig::default());
     };
     serde_json::from_str(&row.text("setting_value")?)
-        .map_err(|error| GolError::Internal(format!("parse AI agent settings failed: {error}")))
+        .map_err(|error| RushError::Internal(format!("parse AI agent settings failed: {error}")))
 }
 
 async fn agent_month_start(db_timestamp: i64) -> i64 {
@@ -319,7 +319,7 @@ async fn agent_price_table(db: &dyn Database) -> Result<serde_json::Value> {
         return Ok(serde_json::json!({}));
     };
     serde_json::from_str(&row.text("setting_value")?)
-        .map_err(|error| GolError::Internal(format!("parse AI model prices failed: {error}")))
+        .map_err(|error| RushError::Internal(format!("parse AI model prices failed: {error}")))
 }
 
 async fn record_agent_usage(
@@ -414,7 +414,7 @@ async fn run_agent_connection_test(state: &AppState, req: Request) -> Response {
             !temperature.is_finite() || !(0.0..=2.0).contains(&temperature)
         })
     {
-        return GolError::BadRequest("invalid AI agent test configuration".to_owned())
+        return RushError::BadRequest("invalid AI agent test configuration".to_owned())
             .into_response();
     }
     let stored = match load_stored_agent_config(state.db.as_ref()).await {
@@ -587,8 +587,8 @@ fn booking_confirmation_email(
     icalendar: &str,
 ) -> Result<OutboundEmail> {
     let id = password::generate_opaque_token("bookmail")?;
-    let message_id = format!("<{id}@mail-gol>");
-    let boundary = format!("mailgol-{id}");
+    let message_id = format!("<{id}@mailer>");
+    let boundary = format!("mailer-{id}");
     let body =
         STANDARD.encode(b"Your appointment is confirmed. The calendar invitation is attached.\n");
     let icalendar = STANDARD.encode(icalendar.as_bytes());
@@ -618,7 +618,7 @@ async fn booking_host_timezone(db: &dyn Database, user_id: &str) -> Result<Tz> {
         .await?
         .default_timezone
         .parse::<Tz>()
-        .map_err(|_| GolError::Internal("workspace default timezone is invalid".to_owned()))
+        .map_err(|_| RushError::Internal("workspace default timezone is invalid".to_owned()))
 }
 
 #[derive(Debug, Deserialize)]
@@ -807,24 +807,24 @@ async fn domain_provider_settings(state: &AppState, domain_id: &str) -> Result<s
         .db
         .query_one(
             "SELECT id, sending_provider, receiving_provider FROM domains WHERE id = ?",
-            &[gol::db::SqlValue::from(domain_id)],
+            &[rush::db::SqlValue::from(domain_id)],
         )
         .await?
     else {
-        return Err(GolError::NotFound("domain not found".to_owned()));
+        return Err(RushError::NotFound("domain not found".to_owned()));
     };
     let mut credentials = serde_json::Map::new();
     for row in state
         .db
         .query(
             "SELECT provider, state_box FROM domain_provider_state WHERE domain_id = ? ORDER BY provider",
-            &[gol::db::SqlValue::from(domain_id)],
+            &[rush::db::SqlValue::from(domain_id)],
         )
         .await?
     {
         let clear = crate::secret_box::decrypt(&state.secret_key, &row.text("state_box")?)?;
         let value: serde_json::Value = serde_json::from_str(&clear)
-            .map_err(|_| GolError::Internal("stored provider configuration is invalid".to_owned()))?;
+            .map_err(|_| RushError::Internal("stored provider configuration is invalid".to_owned()))?;
         credentials.insert(row.text("provider")?, mask_provider_secrets(&value));
     }
     Ok(serde_json::json!({
@@ -849,7 +849,7 @@ fn validate_domain_name(value: &str) -> Result<String> {
                     .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
         })
     {
-        return Err(GolError::BadRequest("invalid domain name".to_owned()));
+        return Err(RushError::BadRequest("invalid domain name".to_owned()));
     }
     Ok(name)
 }
@@ -864,8 +864,8 @@ async fn load_provider_credentials(
         .query_one(
             "SELECT state_box FROM domain_provider_state WHERE domain_id = ? AND provider = ?",
             &[
-                gol::db::SqlValue::from(domain_id),
-                gol::db::SqlValue::from(provider),
+                rush::db::SqlValue::from(domain_id),
+                rush::db::SqlValue::from(provider),
             ],
         )
         .await?
@@ -874,7 +874,7 @@ async fn load_provider_credentials(
     };
     let clear = crate::secret_box::decrypt(&state.secret_key, &row.text("state_box")?)?;
     serde_json::from_str(&clear)
-        .map_err(|_| GolError::Internal("stored provider configuration is invalid".to_owned()))
+        .map_err(|_| RushError::Internal("stored provider configuration is invalid".to_owned()))
 }
 
 fn merge_masked_credentials(
@@ -920,7 +920,7 @@ async fn update_domain_provider_settings(
         )
     };
     if !valid_provider(&sending_provider) || !valid_provider(&receiving_provider) {
-        return Err(GolError::BadRequest(
+        return Err(RushError::BadRequest(
             "provider must be one of none, memory, resend, ses, smtp, or cloudflare".to_owned(),
         ));
     }
@@ -928,12 +928,12 @@ async fn update_domain_provider_settings(
         .db
         .query_one(
             "SELECT id FROM domains WHERE id = ?",
-            &[gol::db::SqlValue::from(domain_id)],
+            &[rush::db::SqlValue::from(domain_id)],
         )
         .await?
         .is_none()
     {
-        return Err(GolError::NotFound("domain not found".to_owned()));
+        return Err(RushError::NotFound("domain not found".to_owned()));
     }
     let mut selected = Vec::new();
     for provider in [&sending_provider, &receiving_provider] {
@@ -965,12 +965,12 @@ async fn update_domain_provider_settings(
                 .as_object()
                 .is_some_and(serde_json::Map::is_empty)
         {
-            return Err(GolError::BadRequest(format!(
+            return Err(RushError::BadRequest(format!(
                 "{provider} credentials are required"
             )));
         }
         if !credentials.is_object() {
-            return Err(GolError::BadRequest(format!(
+            return Err(RushError::BadRequest(format!(
                 "{provider} credentials are required"
             )));
         }
@@ -981,7 +981,7 @@ async fn update_domain_provider_settings(
                     .and_then(serde_json::Value::as_str)
                     .is_none_or(|value| value.trim().is_empty())
                 {
-                    return Err(GolError::BadRequest(
+                    return Err(RushError::BadRequest(
                         "Resend API key is required".to_owned(),
                     ));
                 }
@@ -991,7 +991,7 @@ async fn update_domain_provider_settings(
                         .and_then(serde_json::Value::as_str)
                         .is_none_or(|value| value.trim().is_empty())
                 {
-                    return Err(GolError::BadRequest(
+                    return Err(RushError::BadRequest(
                         "Resend webhook secret is required for inbound mail".to_owned(),
                     ));
                 }
@@ -1037,7 +1037,7 @@ async fn update_domain_provider_settings(
                     || username.is_some_and(str::is_empty)
                     || password.is_some_and(str::is_empty)
                 {
-                    return Err(GolError::BadRequest(
+                    return Err(RushError::BadRequest(
                         "SMTP requires a host, port, TLS mode, and paired authentication credentials"
                             .to_owned(),
                     ));
@@ -1053,7 +1053,7 @@ async fn update_domain_provider_settings(
                     .and_then(serde_json::Value::as_str)
                     .filter(|api_token| !api_token.trim().is_empty());
                 let (Some(_account_id), Some(api_token)) = (account_id, api_token) else {
-                    return Err(GolError::BadRequest(
+                    return Err(RushError::BadRequest(
                         "Cloudflare account ID and API token are required".to_owned(),
                     ));
                 };
@@ -1066,7 +1066,7 @@ async fn update_domain_provider_settings(
             _ => {}
         }
         let clear = serde_json::to_string(&credentials).map_err(|error| {
-            GolError::Internal(format!("serialize provider credentials: {error}"))
+            RushError::Internal(format!("serialize provider credentials: {error}"))
         })?;
         let state_box = crate::secret_box::encrypt(&state.secret_key, &clear)?;
         let existing = state
@@ -1074,8 +1074,8 @@ async fn update_domain_provider_settings(
             .query_one(
                 "SELECT domain_id FROM domain_provider_state WHERE domain_id = ? AND provider = ?",
                 &[
-                    gol::db::SqlValue::from(domain_id),
-                    gol::db::SqlValue::from(*provider),
+                    rush::db::SqlValue::from(domain_id),
+                    rush::db::SqlValue::from(*provider),
                 ],
             )
             .await?;
@@ -1085,10 +1085,10 @@ async fn update_domain_provider_settings(
                 .execute(
                     "UPDATE domain_provider_state SET state_box = ?, updated_at = ? WHERE domain_id = ? AND provider = ?",
                     &[
-                        gol::db::SqlValue::from(state_box.as_str()),
-                        gol::db::SqlValue::from(state.clock.now_unix()),
-                        gol::db::SqlValue::from(domain_id),
-                        gol::db::SqlValue::from(*provider),
+                        rush::db::SqlValue::from(state_box.as_str()),
+                        rush::db::SqlValue::from(state.clock.now_unix()),
+                        rush::db::SqlValue::from(domain_id),
+                        rush::db::SqlValue::from(*provider),
                     ],
                 )
                 .await?;
@@ -1098,10 +1098,10 @@ async fn update_domain_provider_settings(
                 .execute(
                     "INSERT INTO domain_provider_state (domain_id, provider, state_box, updated_at) VALUES (?, ?, ?, ?)",
                     &[
-                        gol::db::SqlValue::from(domain_id),
-                        gol::db::SqlValue::from(*provider),
-                        gol::db::SqlValue::from(state_box.as_str()),
-                        gol::db::SqlValue::from(state.clock.now_unix()),
+                        rush::db::SqlValue::from(domain_id),
+                        rush::db::SqlValue::from(*provider),
+                        rush::db::SqlValue::from(state_box.as_str()),
+                        rush::db::SqlValue::from(state.clock.now_unix()),
                     ],
                 )
                 .await?;
@@ -1114,8 +1114,8 @@ async fn update_domain_provider_settings(
                 .execute(
                     "DELETE FROM domain_provider_state WHERE domain_id = ? AND provider = ?",
                     &[
-                        gol::db::SqlValue::from(domain_id),
-                        gol::db::SqlValue::from(provider),
+                        rush::db::SqlValue::from(domain_id),
+                        rush::db::SqlValue::from(provider),
                     ],
                 )
                 .await?;
@@ -1126,9 +1126,9 @@ async fn update_domain_provider_settings(
         .execute(
             "UPDATE domains SET sending_provider = ?, receiving_provider = ? WHERE id = ?",
             &[
-                gol::db::SqlValue::from(sending_provider.as_str()),
-                gol::db::SqlValue::from(receiving_provider.as_str()),
-                gol::db::SqlValue::from(domain_id),
+                rush::db::SqlValue::from(sending_provider.as_str()),
+                rush::db::SqlValue::from(receiving_provider.as_str()),
+                rush::db::SqlValue::from(domain_id),
             ],
         )
         .await?;
@@ -1154,11 +1154,15 @@ async fn dns_values(state: &AppState, name: &str, record_type: u16) -> Result<Ve
         5 => "CNAME",
         15 => "MX",
         16 => "TXT",
-        _ => return Err(GolError::Internal("unsupported DNS record type".to_owned())),
+        _ => {
+            return Err(RushError::Internal(
+                "unsupported DNS record type".to_owned(),
+            ));
+        }
     };
     let response = state
         .provider_http
-        .send(gol::http_client::HttpRequest {
+        .send(rush::http_client::HttpRequest {
             method: "GET".to_owned(),
             url: format!(
                 "https://cloudflare-dns.com/dns-query?name={}&type={type_name}",
@@ -1169,15 +1173,15 @@ async fn dns_values(state: &AppState, name: &str, record_type: u16) -> Result<Ve
         })
         .await?;
     if !(200..300).contains(&response.status) {
-        return Err(GolError::Internal(format!(
+        return Err(RushError::Internal(format!(
             "DNS-over-HTTPS lookup failed with HTTP {}",
             response.status
         )));
     }
     let result: DohResponse = serde_json::from_slice(&response.body)
-        .map_err(|_| GolError::Internal("invalid DNS-over-HTTPS response".to_owned()))?;
+        .map_err(|_| RushError::Internal("invalid DNS-over-HTTPS response".to_owned()))?;
     if result.status != 0 && result.status != 3 {
-        return Err(GolError::Internal(format!(
+        return Err(RushError::Internal(format!(
             "DNS-over-HTTPS returned DNS status {}",
             result.status
         )));
@@ -1227,7 +1231,7 @@ async fn domain_dns_status(state: &AppState, domain_id: &str) -> Result<serde_js
     let cache_key = dns_status_cache_key(state, domain_id);
     if let Some((saved_at, value)) = cache
         .lock()
-        .map_err(|_| GolError::Internal("DNS cache lock poisoned".to_owned()))?
+        .map_err(|_| RushError::Internal("DNS cache lock poisoned".to_owned()))?
         .get(&cache_key)
         .cloned()
         && saved_at.elapsed() < Duration::from_secs(5 * 60)
@@ -1238,10 +1242,10 @@ async fn domain_dns_status(state: &AppState, domain_id: &str) -> Result<serde_js
         .db
         .query_one(
             "SELECT name, sending_provider, receiving_provider FROM domains WHERE id = ?",
-            &[gol::db::SqlValue::from(domain_id)],
+            &[rush::db::SqlValue::from(domain_id)],
         )
         .await?
-        .ok_or_else(|| GolError::NotFound("domain not found".to_owned()))?;
+        .ok_or_else(|| RushError::NotFound("domain not found".to_owned()))?;
     let name = domain.text("name")?;
     let sending = domain.text("sending_provider")?;
     let receiving = domain.text("receiving_provider")?;
@@ -1359,22 +1363,22 @@ async fn domain_dns_status(state: &AppState, domain_id: &str) -> Result<serde_js
     });
     cache
         .lock()
-        .map_err(|_| GolError::Internal("DNS cache lock poisoned".to_owned()))?
+        .map_err(|_| RushError::Internal("DNS cache lock poisoned".to_owned()))?
         .insert(cache_key, (Instant::now(), result.clone()));
     Ok(result)
 }
 
-fn cloudflare_api_error(error: crate::cloudflare_api::CloudflareApiError) -> GolError {
+fn cloudflare_api_error(error: crate::cloudflare_api::CloudflareApiError) -> RushError {
     use crate::cloudflare_api::CloudflareApiError as Error;
     let message = error.to_string();
     match error {
-        Error::MissingToken => GolError::BadRequest(message),
-        Error::Unauthorized | Error::Forbidden => GolError::Forbidden(message),
-        Error::NotFound => GolError::NotFound(message),
-        Error::RateLimited => GolError::TooManyRequests {
+        Error::MissingToken => RushError::BadRequest(message),
+        Error::Unauthorized | Error::Forbidden => RushError::Forbidden(message),
+        Error::NotFound => RushError::NotFound(message),
+        Error::RateLimited => RushError::TooManyRequests {
             retry_after_secs: 60,
         },
-        Error::Api { .. } | Error::Transport | Error::Decode => GolError::Internal(message),
+        Error::Api { .. } | Error::Transport | Error::Decode => RushError::Internal(message),
     }
 }
 
@@ -1389,12 +1393,12 @@ async fn cloudflare_api_for_domain(
         .db
         .query_one(
             "SELECT name, receiving_provider FROM domains WHERE id = ?",
-            &[gol::db::SqlValue::from(domain_id)],
+            &[rush::db::SqlValue::from(domain_id)],
         )
         .await?
-        .ok_or_else(|| GolError::NotFound("domain not found".to_owned()))?;
+        .ok_or_else(|| RushError::NotFound("domain not found".to_owned()))?;
     if domain.text("receiving_provider")? != "cloudflare" {
-        return Err(GolError::BadRequest(
+        return Err(RushError::BadRequest(
             "Cloudflare DNS and Email Routing require Cloudflare as the receiving provider"
                 .to_owned(),
         ));
@@ -1421,14 +1425,16 @@ async fn cloudflare_api_for_domain(
                     .filter(|token| !token.trim().is_empty())
             }
         })
-        .ok_or_else(|| GolError::BadRequest("Cloudflare API token is not configured".to_owned()))?;
+        .ok_or_else(|| {
+            RushError::BadRequest("Cloudflare API token is not configured".to_owned())
+        })?;
     let api = crate::cloudflare_api::CloudflareApi::new(Arc::clone(&state.provider_http), token)
         .map_err(cloudflare_api_error)?;
     let zone = api
         .zone_by_name(&name)
         .await
         .map_err(cloudflare_api_error)?
-        .ok_or_else(|| GolError::NotFound("Cloudflare zone not found".to_owned()))?;
+        .ok_or_else(|| RushError::NotFound("Cloudflare zone not found".to_owned()))?;
     Ok((api, zone))
 }
 
@@ -1440,7 +1446,7 @@ async fn sync_cloudflare_address(state: &AppState, address: &str, enabled: bool)
         .db
         .query_one(
             "SELECT id, receiving_provider FROM domains WHERE lower(name) = ?",
-            &[gol::db::SqlValue::from(domain_name.to_ascii_lowercase())],
+            &[rush::db::SqlValue::from(domain_name.to_ascii_lowercase())],
         )
         .await?
     else {
@@ -1486,10 +1492,10 @@ async fn sync_cloudflare_catch_all(state: &AppState, domain_id: &str, enabled: b
         .db
         .query_one(
             "SELECT receiving_provider FROM domains WHERE id = ?",
-            &[gol::db::SqlValue::from(domain_id)],
+            &[rush::db::SqlValue::from(domain_id)],
         )
         .await?
-        .ok_or_else(|| GolError::NotFound("domain not found".to_owned()))?;
+        .ok_or_else(|| RushError::NotFound("domain not found".to_owned()))?;
     if provider.text("receiving_provider")? != "cloudflare" {
         return Ok(());
     }
@@ -1504,11 +1510,11 @@ async fn sync_cloudflare_catch_all(state: &AppState, domain_id: &str, enabled: b
 fn cloudflare_worker_name() -> String {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::env::var("MAIL_GOL_EMAIL_WORKER").unwrap_or_else(|_| "mail-gol".to_owned())
+        std::env::var("MAILER_EMAIL_WORKER").unwrap_or_else(|_| "mailer".to_owned())
     }
     #[cfg(target_arch = "wasm32")]
     {
-        "mail-gol".to_owned()
+        "mailer".to_owned()
     }
 }
 
@@ -1805,10 +1811,10 @@ fn folder_slug(name: &str) -> String {
     slug.trim_end_matches('-').chars().take(64).collect()
 }
 
-fn validation_error(field: &str, message: &str) -> GolError {
+fn validation_error(field: &str, message: &str) -> RushError {
     let mut errors = ValidationErrors::new();
     errors.add(field, message);
-    GolError::Validation(errors)
+    RushError::Validation(errors)
 }
 
 fn settings_validation_response(field: &str, message: &str) -> Response {
@@ -1818,7 +1824,7 @@ fn settings_validation_response(field: &str, message: &str) -> Response {
     response
 }
 
-fn decode_inbox_rule(row: &gol::db::Row) -> Result<InboxRule> {
+fn decode_inbox_rule(row: &rush::db::Row) -> Result<InboxRule> {
     Ok(InboxRule {
         id: row.text("id")?,
         mailbox_id: row.text("mailbox_id")?,
@@ -1827,10 +1833,10 @@ fn decode_inbox_rule(row: &gol::db::Row) -> Result<InboxRule> {
         priority: row.i64("priority")?,
         match_mode: serde_json::from_str(&row.text("match_mode")?).unwrap_or_default(),
         conditions: serde_json::from_str(&row.text("conditions_json")?).map_err(|error| {
-            GolError::Internal(format!("stored rule conditions are invalid: {error}"))
+            RushError::Internal(format!("stored rule conditions are invalid: {error}"))
         })?,
         actions: serde_json::from_str(&row.text("actions_json")?).map_err(|error| {
-            GolError::Internal(format!("stored rule actions are invalid: {error}"))
+            RushError::Internal(format!("stored rule actions are invalid: {error}"))
         })?,
     })
 }
@@ -1877,8 +1883,9 @@ async fn dispatch_import_job(state: Arc<AppState>, job_id: String) -> Result<()>
     #[cfg(all(target_arch = "wasm32", feature = "workers"))]
     {
         let payload = serde_json::json!({ "kind": "import", "job_id": job_id });
-        let bytes = serde_json::to_vec(&payload)
-            .map_err(|error| GolError::Internal(format!("serialize import job failed: {error}")))?;
+        let bytes = serde_json::to_vec(&payload).map_err(|error| {
+            RushError::Internal(format!("serialize import job failed: {error}"))
+        })?;
         state
             .queue
             .enqueue("outbound", Bytes::from(bytes), None)
@@ -1899,9 +1906,9 @@ async fn dispatch_import_job(state: Arc<AppState>, job_id: String) -> Result<()>
                             .execute(
                                 "UPDATE import_jobs SET status = 'failed', error = ?, updated_at = ? WHERE id = ? AND status != 'cancelled'",
                                 &[
-                                    gol::db::SqlValue::from(error.to_string()),
-                                    gol::db::SqlValue::from(clock.now_unix()),
-                                    gol::db::SqlValue::from(job_id.as_str()),
+                                    rush::db::SqlValue::from(error.to_string()),
+                                    rush::db::SqlValue::from(clock.now_unix()),
+                                    rush::db::SqlValue::from(job_id.as_str()),
                                 ],
                             )
                             .await;
@@ -1917,8 +1924,9 @@ async fn dispatch_import_job(state: Arc<AppState>, job_id: String) -> Result<()>
     )))]
     {
         let payload = serde_json::json!({ "kind": "import", "job_id": job_id });
-        let bytes = serde_json::to_vec(&payload)
-            .map_err(|error| GolError::Internal(format!("serialize import job failed: {error}")))?;
+        let bytes = serde_json::to_vec(&payload).map_err(|error| {
+            RushError::Internal(format!("serialize import job failed: {error}"))
+        })?;
         state
             .queue
             .enqueue("outbound", Bytes::from(bytes), None)
@@ -1929,7 +1937,7 @@ async fn dispatch_import_job(state: Arc<AppState>, job_id: String) -> Result<()>
 
 fn qr_svg(data: &str) -> Result<String> {
     let qr = qrcodegen::QrCode::encode_text(data, qrcodegen::QrCodeEcc::Medium)
-        .map_err(|error| GolError::BadRequest(format!("could not encode QR data: {error:?}")))?;
+        .map_err(|error| RushError::BadRequest(format!("could not encode QR data: {error:?}")))?;
     let size = qr.size();
     let mut svg = format!(
         r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {size} {size}" role="img" aria-label="QR code"><rect width="100%" height="100%" fill="white"/><path fill="black" d=""#
@@ -1953,7 +1961,7 @@ async fn authenticate(state: &AppState, req: &Request) -> Result<User> {
             }
             return authenticate_api_key(state, req, token, None, None).await;
         }
-        return Err(GolError::Unauthorized(
+        return Err(RushError::Unauthorized(
             "bearer credentials are only accepted for API routes".to_owned(),
         ));
     }
@@ -1963,34 +1971,34 @@ async fn authenticate(state: &AppState, req: &Request) -> Result<User> {
     {
         let decoded = STANDARD
             .decode(encoded)
-            .map_err(|_| GolError::Unauthorized("invalid basic credentials".to_owned()))?;
+            .map_err(|_| RushError::Unauthorized("invalid basic credentials".to_owned()))?;
         let decoded = String::from_utf8(decoded)
-            .map_err(|_| GolError::Unauthorized("invalid basic credentials".to_owned()))?;
+            .map_err(|_| RushError::Unauthorized("invalid basic credentials".to_owned()))?;
         let (email, token) = decoded
             .split_once(':')
-            .ok_or_else(|| GolError::Unauthorized("invalid basic credentials".to_owned()))?;
+            .ok_or_else(|| RushError::Unauthorized("invalid basic credentials".to_owned()))?;
         let user = authenticate_api_key(state, req, token, Some("device"), Some(email)).await?;
         if !user.email.eq_ignore_ascii_case(email) {
-            return Err(GolError::Unauthorized(
+            return Err(RushError::Unauthorized(
                 "invalid basic credentials".to_owned(),
             ));
         }
         return Ok(user);
     }
     let Some(token) = extract_session_token(req, DEFAULT_SESSION_COOKIE) else {
-        return Err(GolError::Unauthorized("missing session".to_owned()));
+        return Err(RushError::Unauthorized("missing session".to_owned()));
     };
     let sessions = DbSessionStore::new(state.db.as_ref());
     let Some(verified) = sessions.verify(&token, state.clock.now_unix()).await? else {
-        return Err(GolError::Unauthorized(
+        return Err(RushError::Unauthorized(
             "invalid or expired session".to_owned(),
         ));
     };
     let Some(user) = find_user_by_id(state.db.as_ref(), &verified.user_id).await? else {
-        return Err(GolError::Unauthorized("user not found".to_owned()));
+        return Err(RushError::Unauthorized("user not found".to_owned()));
     };
     if user.disabled {
-        return Err(GolError::Unauthorized("account disabled".to_owned()));
+        return Err(RushError::Unauthorized("account disabled".to_owned()));
     }
     let now = state.clock.now_unix();
     state
@@ -2000,13 +2008,13 @@ async fn authenticate(state: &AppState, req: &Request) -> Result<User> {
              SET user_agent = ?, ip = ?, last_seen_at = ?
              WHERE id = ? AND (last_seen_at IS NULL OR last_seen_at <= ?)",
             &[
-                gol::db::SqlValue::from(
+                rush::db::SqlValue::from(
                     req.header_str(&http::HeaderName::from_static("user-agent")),
                 ),
-                gol::db::SqlValue::from(request_ip(req)),
-                gol::db::SqlValue::from(now),
-                gol::db::SqlValue::from(verified.session_id.as_str()),
-                gol::db::SqlValue::from(now.saturating_sub(60)),
+                rush::db::SqlValue::from(request_ip(req)),
+                rush::db::SqlValue::from(now),
+                rush::db::SqlValue::from(verified.session_id.as_str()),
+                rush::db::SqlValue::from(now.saturating_sub(60)),
             ],
         )
         .await?;
@@ -2019,7 +2027,7 @@ async fn authenticate(state: &AppState, req: &Request) -> Result<User> {
 async fn authenticate_admin(state: &AppState, req: &Request) -> Result<User> {
     let user = authenticate(state, req).await?;
     if user.role != UserRole::Admin {
-        return Err(GolError::Forbidden("admin role required".to_owned()));
+        return Err(RushError::Forbidden("admin role required".to_owned()));
     }
     Ok(user)
 }
@@ -2037,8 +2045,8 @@ async fn authenticate_admin_api_key(
              WHERE key_hash = ? AND revoked_at IS NULL
                AND (expires_at IS NULL OR expires_at > ?)",
             &[
-                gol::db::SqlValue::from(token_hash.as_str()),
-                gol::db::SqlValue::from(state.clock.now_unix()),
+                rush::db::SqlValue::from(token_hash.as_str()),
+                rush::db::SqlValue::from(state.clock.now_unix()),
             ],
         )
         .await?
@@ -2046,10 +2054,12 @@ async fn authenticate_admin_api_key(
         return Ok(None);
     };
     let scope = required_admin_api_scope(req)
-        .ok_or_else(|| GolError::Forbidden("admin API key cannot access this route".to_owned()))?;
+        .ok_or_else(|| RushError::Forbidden("admin API key cannot access this route".to_owned()))?;
     let scopes: Vec<String> = serde_json::from_str(&row.text("scopes_json")?).unwrap_or_default();
     if !scopes.iter().any(|granted| granted == scope) {
-        return Err(GolError::Forbidden("admin API key scope denied".to_owned()));
+        return Err(RushError::Forbidden(
+            "admin API key scope denied".to_owned(),
+        ));
     }
     let now = state.clock.now_unix();
     state
@@ -2058,9 +2068,9 @@ async fn authenticate_admin_api_key(
             "UPDATE admin_api_keys SET last_used_at = ?
              WHERE id = ? AND (last_used_at IS NULL OR last_used_at <= ?)",
             &[
-                gol::db::SqlValue::from(now),
-                gol::db::SqlValue::from(row.text("id")?),
-                gol::db::SqlValue::from(now.saturating_sub(60)),
+                rush::db::SqlValue::from(now),
+                rush::db::SqlValue::from(row.text("id")?),
+                rush::db::SqlValue::from(now.saturating_sub(60)),
             ],
         )
         .await?;
@@ -2072,14 +2082,14 @@ async fn authenticate_admin_api_key(
         )
         .await?
     else {
-        return Err(GolError::Unauthorized(
+        return Err(RushError::Unauthorized(
             "no active administrator is available".to_owned(),
         ));
     };
     find_user_by_id(state.db.as_ref(), &admin.text("id")?)
         .await?
         .map(Some)
-        .ok_or_else(|| GolError::Unauthorized("admin API key owner not found".to_owned()))
+        .ok_or_else(|| RushError::Unauthorized("admin API key owner not found".to_owned()))
 }
 
 fn required_admin_api_scope(req: &Request) -> Option<&'static str> {
@@ -2126,32 +2136,32 @@ async fn authenticate_api_key(
              WHERE k.key_hash = ? AND k.revoked_at IS NULL
                AND (k.expires_at IS NULL OR k.expires_at > ?)",
             &[
-                gol::db::SqlValue::from(token_hash.as_str()),
-                gol::db::SqlValue::from(state.clock.now_unix()),
+                rush::db::SqlValue::from(token_hash.as_str()),
+                rush::db::SqlValue::from(state.clock.now_unix()),
             ],
         )
         .await?
     else {
-        return Err(GolError::Unauthorized("invalid API key".to_owned()));
+        return Err(RushError::Unauthorized("invalid API key".to_owned()));
     };
     if let Some(email) = expected_email
         && !row.text("email")?.eq_ignore_ascii_case(email)
     {
-        return Err(GolError::Unauthorized("invalid API key".to_owned()));
+        return Err(RushError::Unauthorized("invalid API key".to_owned()));
     }
     if let Some(kind) = required_kind
         && row.text("kind")? != kind
     {
-        return Err(GolError::Unauthorized("invalid API key".to_owned()));
+        return Err(RushError::Unauthorized("invalid API key".to_owned()));
     }
     if row.bool("disabled")? {
-        return Err(GolError::Unauthorized("invalid API key".to_owned()));
+        return Err(RushError::Unauthorized("invalid API key".to_owned()));
     }
     let scope = required_api_scope(req)
-        .ok_or_else(|| GolError::Forbidden("API key cannot access this route".to_owned()))?;
+        .ok_or_else(|| RushError::Forbidden("API key cannot access this route".to_owned()))?;
     let scopes = row.text("scopes")?;
     if !scopes.split(',').any(|granted| granted == scope) {
-        return Err(GolError::Forbidden("API key scope denied".to_owned()));
+        return Err(RushError::Forbidden("API key scope denied".to_owned()));
     }
     if let Some(mailbox_ids) = row.opt_text("mailbox_ids")?
         && !mailbox_ids.is_empty()
@@ -2164,7 +2174,7 @@ async fn authenticate_api_key(
                 .find_map(|(key, value)| (key == "mailbox_id").then_some(value))
             && !allowed.contains(mailbox_id)
         {
-            return Err(GolError::Forbidden(
+            return Err(RushError::Forbidden(
                 "API key mailbox restriction denied".to_owned(),
             ));
         }
@@ -2172,7 +2182,7 @@ async fn authenticate_api_key(
             && let Some(mailbox_id) = body.get("mailbox_id").and_then(serde_json::Value::as_str)
             && !allowed.contains(mailbox_id)
         {
-            return Err(GolError::Forbidden(
+            return Err(RushError::Forbidden(
                 "API key mailbox restriction denied".to_owned(),
             ));
         }
@@ -2184,15 +2194,15 @@ async fn authenticate_api_key(
             "UPDATE api_keys SET last_used_at = ?
              WHERE id = ? AND (last_used_at IS NULL OR last_used_at <= ?)",
             &[
-                gol::db::SqlValue::from(now),
-                gol::db::SqlValue::from(row.text("id")?),
-                gol::db::SqlValue::from(now.saturating_sub(60)),
+                rush::db::SqlValue::from(now),
+                rush::db::SqlValue::from(row.text("id")?),
+                rush::db::SqlValue::from(now.saturating_sub(60)),
             ],
         )
         .await?;
     find_user_by_id(state.db.as_ref(), &row.text("user_id")?)
         .await?
-        .ok_or_else(|| GolError::Unauthorized("API key account not found".to_owned()))
+        .ok_or_else(|| RushError::Unauthorized("API key account not found".to_owned()))
 }
 
 fn required_api_scope(req: &Request) -> Option<&'static str> {
@@ -2283,8 +2293,8 @@ async fn message_has_unsubscribe(
             .query_one(
                 "SELECT raw_storage_key FROM messages WHERE id = ? AND mailbox_id = ?",
                 &[
-                    gol::db::SqlValue::from(message_id),
-                    gol::db::SqlValue::from(mailbox_id.as_str()),
+                    rush::db::SqlValue::from(message_id),
+                    rush::db::SqlValue::from(mailbox_id.as_str()),
                 ],
             )
             .await?
@@ -2309,57 +2319,57 @@ fn envelope_address(value: &str) -> Option<String> {
         .and_then(|(_, value)| value.split_once('>').map(|(address, _)| address))
         .unwrap_or(first)
         .trim_matches([' ', '"', '\'']);
-    gol::validation::is_valid_email(address).then(|| address.to_owned())
+    rush::validation::is_valid_email(address).then(|| address.to_owned())
 }
 
 async fn handle_resend_inbound(state: &AppState, req: &Request) -> Result<Response> {
     let svix_id = req
         .header_str(&http::HeaderName::from_static("svix-id"))
-        .ok_or_else(|| GolError::Unauthorized("missing Svix message ID".to_owned()))?;
+        .ok_or_else(|| RushError::Unauthorized("missing Svix message ID".to_owned()))?;
     let timestamp = req
         .header_str(&http::HeaderName::from_static("svix-timestamp"))
-        .ok_or_else(|| GolError::Unauthorized("missing Svix timestamp".to_owned()))?;
+        .ok_or_else(|| RushError::Unauthorized("missing Svix timestamp".to_owned()))?;
     let signature = req
         .header_str(&http::HeaderName::from_static("svix-signature"))
-        .ok_or_else(|| GolError::Unauthorized("missing Svix signature".to_owned()))?;
+        .ok_or_else(|| RushError::Unauthorized("missing Svix signature".to_owned()))?;
     let event: serde_json::Value = serde_json::from_slice(req.body())
-        .map_err(|_| GolError::BadRequest("invalid Resend webhook JSON".to_owned()))?;
+        .map_err(|_| RushError::BadRequest("invalid Resend webhook JSON".to_owned()))?;
     let data = event
         .get("data")
-        .ok_or_else(|| GolError::BadRequest("Resend webhook data is missing".to_owned()))?;
+        .ok_or_else(|| RushError::BadRequest("Resend webhook data is missing".to_owned()))?;
     let recipient = data
         .get("to")
         .and_then(first_json_string)
-        .ok_or_else(|| GolError::BadRequest("Resend recipient is missing".to_owned()))?;
+        .ok_or_else(|| RushError::BadRequest("Resend recipient is missing".to_owned()))?;
     let domain = recipient
         .rsplit_once('@')
         .map(|(_, domain)| domain.to_ascii_lowercase())
-        .ok_or_else(|| GolError::BadRequest("Resend recipient is invalid".to_owned()))?;
+        .ok_or_else(|| RushError::BadRequest("Resend recipient is invalid".to_owned()))?;
     let domain_row = state
         .db
         .query_one(
             "SELECT id FROM domains WHERE lower(name) = lower(?) AND receiving_provider = 'resend'",
-            &[gol::db::SqlValue::from(domain.as_str())],
+            &[rush::db::SqlValue::from(domain.as_str())],
         )
         .await?
-        .ok_or_else(|| GolError::Unauthorized("Resend inbound is not configured".to_owned()))?;
+        .ok_or_else(|| RushError::Unauthorized("Resend inbound is not configured".to_owned()))?;
     let provider_state = state
         .db
         .query_one(
             "SELECT state_box FROM domain_provider_state WHERE domain_id = ? AND provider = 'resend'",
-            &[gol::db::SqlValue::from(domain_row.text("id")?.as_str())],
+            &[rush::db::SqlValue::from(domain_row.text("id")?.as_str())],
         )
         .await?
-        .ok_or_else(|| GolError::Unauthorized("Resend inbound is not configured".to_owned()))?;
+        .ok_or_else(|| RushError::Unauthorized("Resend inbound is not configured".to_owned()))?;
     let state_json =
         crate::secret_box::decrypt(&state.secret_key, &provider_state.text("state_box")?)?;
     let credentials: serde_json::Value = serde_json::from_str(&state_json)
-        .map_err(|_| GolError::Internal("stored Resend credentials are invalid".to_owned()))?;
+        .map_err(|_| RushError::Internal("stored Resend credentials are invalid".to_owned()))?;
     let webhook_secret = credentials
         .get("webhook_secret")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| {
-            GolError::Unauthorized("Resend webhook secret is not configured".to_owned())
+            RushError::Unauthorized("Resend webhook secret is not configured".to_owned())
         })?;
     verify_svix_signature(
         webhook_secret,
@@ -2372,7 +2382,7 @@ async fn handle_resend_inbound(state: &AppState, req: &Request) -> Result<Respon
     let api_key = credentials
         .get("api_key")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| GolError::Unauthorized("Resend API key is not configured".to_owned()))?;
+        .ok_or_else(|| RushError::Unauthorized("Resend API key is not configured".to_owned()))?;
     let email_id = data
         .get("email_id")
         .or_else(|| data.get("id"))
@@ -2383,10 +2393,10 @@ async fn handle_resend_inbound(state: &AppState, req: &Request) -> Result<Respon
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
         })
-        .ok_or_else(|| GolError::BadRequest("invalid Resend email ID".to_owned()))?;
+        .ok_or_else(|| RushError::BadRequest("invalid Resend email ID".to_owned()))?;
     let response = state
         .provider_http
-        .send(gol::http_client::HttpRequest {
+        .send(rush::http_client::HttpRequest {
             method: "GET".to_owned(),
             url: format!("https://api.resend.com/emails/receiving/{email_id}"),
             headers: vec![("authorization".to_owned(), format!("Bearer {api_key}"))],
@@ -2394,23 +2404,23 @@ async fn handle_resend_inbound(state: &AppState, req: &Request) -> Result<Respon
         })
         .await?;
     if !(200..300).contains(&response.status) {
-        return Err(GolError::Internal(format!(
+        return Err(RushError::Internal(format!(
             "Resend inbound fetch returned HTTP {}",
             response.status
         )));
     }
     let fetched: serde_json::Value = serde_json::from_slice(&response.body)
-        .map_err(|_| GolError::Internal("invalid Resend inbound response".to_owned()))?;
+        .map_err(|_| RushError::Internal("invalid Resend inbound response".to_owned()))?;
     let raw = fetched
         .get("raw")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| GolError::Internal("Resend response omitted raw MIME".to_owned()))?;
+        .ok_or_else(|| RushError::Internal("Resend response omitted raw MIME".to_owned()))?;
     let sender = fetched
         .get("from")
         .and_then(serde_json::Value::as_str)
         .or_else(|| data.get("from").and_then(serde_json::Value::as_str))
         .and_then(envelope_address)
-        .ok_or_else(|| GolError::BadRequest("Resend sender is invalid".to_owned()))?;
+        .ok_or_else(|| RushError::BadRequest("Resend sender is invalid".to_owned()))?;
     let recipient = fetched
         .get("to")
         .and_then(first_json_string)
@@ -2433,16 +2443,16 @@ async fn handle_resend_inbound(state: &AppState, req: &Request) -> Result<Respon
 
 async fn handle_ses_inbound(state: &AppState, req: &Request) -> Result<Response> {
     let notification: serde_json::Value = serde_json::from_slice(req.body())
-        .map_err(|_| GolError::BadRequest("invalid SNS notification JSON".to_owned()))?;
+        .map_err(|_| RushError::BadRequest("invalid SNS notification JSON".to_owned()))?;
     let message_type = notification
         .get("Type")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| GolError::BadRequest("SNS message type is missing".to_owned()))?;
+        .ok_or_else(|| RushError::BadRequest("SNS message type is missing".to_owned()))?;
     let certificate_url = notification
         .get("SigningCertURL")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| {
-            GolError::Unauthorized("SNS signing certificate URL is missing".to_owned())
+            RushError::Unauthorized("SNS signing certificate URL is missing".to_owned())
         })?;
 
     if message_type == "SubscriptionConfirmation" {
@@ -2450,7 +2460,7 @@ async fn handle_ses_inbound(state: &AppState, req: &Request) -> Result<Response>
         aws::validate_sns_certificate_url(certificate_url, &region)?;
         let certificate = state
             .provider_http
-            .send(gol::http_client::HttpRequest {
+            .send(rush::http_client::HttpRequest {
                 method: "GET".to_owned(),
                 url: certificate_url.to_owned(),
                 headers: Vec::new(),
@@ -2458,7 +2468,7 @@ async fn handle_ses_inbound(state: &AppState, req: &Request) -> Result<Response>
             })
             .await?;
         if !(200..300).contains(&certificate.status) {
-            return Err(GolError::Unauthorized(
+            return Err(RushError::Unauthorized(
                 "could not fetch SNS signing certificate".to_owned(),
             ));
         }
@@ -2466,11 +2476,11 @@ async fn handle_ses_inbound(state: &AppState, req: &Request) -> Result<Response>
         let subscribe_url = notification
             .get("SubscribeURL")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| GolError::BadRequest("SNS subscription URL is missing".to_owned()))?;
+            .ok_or_else(|| RushError::BadRequest("SNS subscription URL is missing".to_owned()))?;
         aws::validate_sns_url(subscribe_url, &region)?;
         let confirmation = state
             .provider_http
-            .send(gol::http_client::HttpRequest {
+            .send(rush::http_client::HttpRequest {
                 method: "GET".to_owned(),
                 url: subscribe_url.to_owned(),
                 headers: Vec::new(),
@@ -2478,7 +2488,7 @@ async fn handle_ses_inbound(state: &AppState, req: &Request) -> Result<Response>
             })
             .await?;
         if !(200..300).contains(&confirmation.status) {
-            return Err(GolError::Internal(format!(
+            return Err(RushError::Internal(format!(
                 "SNS subscription confirmation returned HTTP {}",
                 confirmation.status
             )));
@@ -2486,51 +2496,51 @@ async fn handle_ses_inbound(state: &AppState, req: &Request) -> Result<Response>
         return Ok(Json(serde_json::json!({ "confirmed": true })).into_response());
     }
     if message_type != "Notification" {
-        return Err(GolError::BadRequest(
+        return Err(RushError::BadRequest(
             "unsupported SNS message type".to_owned(),
         ));
     }
     let nested_message = notification
         .get("Message")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| GolError::BadRequest("SNS message body is missing".to_owned()))?;
+        .ok_or_else(|| RushError::BadRequest("SNS message body is missing".to_owned()))?;
     let ses_message: serde_json::Value = serde_json::from_str(nested_message)
-        .map_err(|_| GolError::BadRequest("invalid SES notification body".to_owned()))?;
+        .map_err(|_| RushError::BadRequest("invalid SES notification body".to_owned()))?;
     let mail = ses_message
         .get("mail")
-        .ok_or_else(|| GolError::BadRequest("SES mail metadata is missing".to_owned()))?;
+        .ok_or_else(|| RushError::BadRequest("SES mail metadata is missing".to_owned()))?;
     let recipient = mail
         .get("destination")
         .and_then(first_json_string)
-        .ok_or_else(|| GolError::BadRequest("SES destination is missing".to_owned()))?;
+        .ok_or_else(|| RushError::BadRequest("SES destination is missing".to_owned()))?;
     let domain = recipient
         .rsplit_once('@')
         .map(|(_, domain)| domain.to_ascii_lowercase())
-        .ok_or_else(|| GolError::BadRequest("SES recipient is invalid".to_owned()))?;
+        .ok_or_else(|| RushError::BadRequest("SES recipient is invalid".to_owned()))?;
     let domain_row = state
         .db
         .query_one(
             "SELECT id FROM domains WHERE lower(name) = lower(?) AND receiving_provider = 'ses'",
-            &[gol::db::SqlValue::from(domain.as_str())],
+            &[rush::db::SqlValue::from(domain.as_str())],
         )
         .await?
-        .ok_or_else(|| GolError::Unauthorized("SES inbound is not configured".to_owned()))?;
+        .ok_or_else(|| RushError::Unauthorized("SES inbound is not configured".to_owned()))?;
     let provider_state = state
         .db
         .query_one(
             "SELECT state_box FROM domain_provider_state WHERE domain_id = ? AND provider = 'ses'",
-            &[gol::db::SqlValue::from(domain_row.text("id")?.as_str())],
+            &[rush::db::SqlValue::from(domain_row.text("id")?.as_str())],
         )
         .await?
-        .ok_or_else(|| GolError::Unauthorized("SES inbound is not configured".to_owned()))?;
+        .ok_or_else(|| RushError::Unauthorized("SES inbound is not configured".to_owned()))?;
     let clear = crate::secret_box::decrypt(&state.secret_key, &provider_state.text("state_box")?)?;
     let value: serde_json::Value = serde_json::from_str(&clear)
-        .map_err(|_| GolError::Internal("stored SES credentials are invalid".to_owned()))?;
+        .map_err(|_| RushError::Internal("stored SES credentials are invalid".to_owned()))?;
     let credentials = aws::AwsCredentials::from_value(&value)?;
     aws::validate_sns_certificate_url(certificate_url, &credentials.region)?;
     let certificate = state
         .provider_http
-        .send(gol::http_client::HttpRequest {
+        .send(rush::http_client::HttpRequest {
             method: "GET".to_owned(),
             url: certificate_url.to_owned(),
             headers: Vec::new(),
@@ -2538,7 +2548,7 @@ async fn handle_ses_inbound(state: &AppState, req: &Request) -> Result<Response>
         })
         .await?;
     if !(200..300).contains(&certificate.status) {
-        return Err(GolError::Unauthorized(
+        return Err(RushError::Unauthorized(
             "could not fetch SNS signing certificate".to_owned(),
         ));
     }
@@ -2557,22 +2567,22 @@ async fn handle_ses_inbound(state: &AppState, req: &Request) -> Result<Response>
         Bytes::from(
             STANDARD
                 .decode(encoded)
-                .map_err(|_| GolError::BadRequest("invalid inline SES MIME".to_owned()))?,
+                .map_err(|_| RushError::BadRequest("invalid inline SES MIME".to_owned()))?,
         )
     } else {
         let action = ses_message
             .get("receipt")
             .and_then(|receipt| receipt.get("action"))
-            .ok_or_else(|| GolError::BadRequest("SES S3 receipt action is missing".to_owned()))?;
+            .ok_or_else(|| RushError::BadRequest("SES S3 receipt action is missing".to_owned()))?;
         let bucket = action
             .get("bucketName")
             .and_then(serde_json::Value::as_str)
             .or(credentials.inbound_bucket.as_deref())
-            .ok_or_else(|| GolError::BadRequest("SES S3 bucket is missing".to_owned()))?;
+            .ok_or_else(|| RushError::BadRequest("SES S3 bucket is missing".to_owned()))?;
         let object_key = action
             .get("objectKey")
             .and_then(serde_json::Value::as_str)
-            .ok_or_else(|| GolError::BadRequest("SES S3 object key is missing".to_owned()))?;
+            .ok_or_else(|| RushError::BadRequest("SES S3 object key is missing".to_owned()))?;
         let url = aws::s3_object_url(bucket, object_key, &credentials.region)?;
         let request = aws::signed_request_with_headers(
             "GET",
@@ -2588,7 +2598,7 @@ async fn handle_ses_inbound(state: &AppState, req: &Request) -> Result<Response>
         )?;
         let response = state.provider_http.send(request).await?;
         if !(200..300).contains(&response.status) {
-            return Err(GolError::Internal(format!(
+            return Err(RushError::Internal(format!(
                 "SES S3 fetch returned HTTP {}",
                 response.status
             )));
@@ -2599,7 +2609,7 @@ async fn handle_ses_inbound(state: &AppState, req: &Request) -> Result<Response>
         .get("source")
         .and_then(serde_json::Value::as_str)
         .and_then(envelope_address)
-        .ok_or_else(|| GolError::BadRequest("SES source address is invalid".to_owned()))?;
+        .ok_or_else(|| RushError::BadRequest("SES source address is invalid".to_owned()))?;
     let job = ingest_raw_email(
         state.store.as_ref(),
         state.queue.as_ref(),
@@ -2622,7 +2632,7 @@ async fn enqueue_outbound_message(state: &AppState, message_id: &str) -> Result<
         .db
         .query_one(
             "SELECT next_attempt_at FROM outbound_jobs WHERE message_id = ? AND status = 'queued'",
-            &[gol::db::SqlValue::from(message_id)],
+            &[rush::db::SqlValue::from(message_id)],
         )
         .await?
         .and_then(|row| row.opt_i64("next_attempt_at").ok().flatten())
@@ -2635,7 +2645,7 @@ async fn enqueue_outbound_message(state: &AppState, message_id: &str) -> Result<
             "message_id": message_id,
             "delaySeconds": delay_seconds
         }))
-        .map_err(|error| GolError::Internal(format!("serialize outbound job: {error}")))?;
+        .map_err(|error| RushError::Internal(format!("serialize outbound job: {error}")))?;
         state
             .queue
             .enqueue("outbound", Bytes::from(payload), Some(message_id))
@@ -2668,15 +2678,14 @@ async fn enqueue_outbound_message(state: &AppState, message_id: &str) -> Result<
 
 async fn handle_relay_inbound(state: &AppState, req: &Request) -> Result<Response> {
     let timestamp = req
-        .header_str(&http::HeaderName::from_static("x-mailgol-timestamp"))
-        .ok_or_else(|| GolError::Unauthorized("missing relay timestamp".to_owned()))?;
+        .header_str(&http::HeaderName::from_static("x-mailer-timestamp"))
+        .ok_or_else(|| RushError::Unauthorized("missing relay timestamp".to_owned()))?;
     let signature = req
-        .header_str(&http::HeaderName::from_static("x-mailgol-signature"))
-        .ok_or_else(|| GolError::Unauthorized("missing relay signature".to_owned()))?;
-    let relay_secret = state
-        .relay_secret
-        .as_deref()
-        .ok_or_else(|| GolError::BadRequest("inbound relay secret is not configured".to_owned()))?;
+        .header_str(&http::HeaderName::from_static("x-mailer-signature"))
+        .ok_or_else(|| RushError::Unauthorized("missing relay signature".to_owned()))?;
+    let relay_secret = state.relay_secret.as_deref().ok_or_else(|| {
+        RushError::BadRequest("inbound relay secret is not configured".to_owned())
+    })?;
     verify_relay_signature(
         relay_secret,
         timestamp,
@@ -2686,10 +2695,10 @@ async fn handle_relay_inbound(state: &AppState, req: &Request) -> Result<Respons
     )?;
     let sender = raw_message_header(req.body(), "From")
         .and_then(|value| envelope_address(&value))
-        .ok_or_else(|| GolError::BadRequest("raw MIME From address is missing".to_owned()))?;
+        .ok_or_else(|| RushError::BadRequest("raw MIME From address is missing".to_owned()))?;
     let recipient = raw_message_header(req.body(), "To")
         .and_then(|value| envelope_address(&value))
-        .ok_or_else(|| GolError::BadRequest("raw MIME To address is missing".to_owned()))?;
+        .ok_or_else(|| RushError::BadRequest("raw MIME To address is missing".to_owned()))?;
     let job = ingest_raw_email(
         state.store.as_ref(),
         state.queue.as_ref(),
@@ -2796,16 +2805,16 @@ fn date_range_clause(
     column: &str,
     from: Option<i64>,
     to: Option<i64>,
-) -> (String, Vec<gol::db::SqlValue>) {
+) -> (String, Vec<rush::db::SqlValue>) {
     let mut clauses = Vec::new();
     let mut values = Vec::new();
     if let Some(from) = from {
         clauses.push(format!("{column} >= ?"));
-        values.push(gol::db::SqlValue::from(from));
+        values.push(rush::db::SqlValue::from(from));
     }
     if let Some(to) = to {
         clauses.push(format!("{column} <= ?"));
-        values.push(gol::db::SqlValue::from(to));
+        values.push(rush::db::SqlValue::from(to));
     }
     if clauses.is_empty() {
         clauses.push("1 = 1".to_owned());
@@ -2821,7 +2830,7 @@ async fn scalar_count(db: &dyn Database, sql: &str) -> Result<usize> {
 
 async fn pending_migrations(db: &dyn Database) -> Result<Vec<(String, String)>> {
     let applied = db
-        .query("SELECT version FROM gol_migrations", &[])
+        .query("SELECT version FROM rush_migrations", &[])
         .await?
         .iter()
         .filter_map(|row| row.text("version").ok())
@@ -2862,8 +2871,8 @@ async fn apply_message_action(
                  FROM messages m JOIN folders f ON f.id = m.folder_id
                  WHERE m.id = ? AND m.mailbox_id = ?",
                 &[
-                    gol::db::SqlValue::from(message_id),
-                    gol::db::SqlValue::from(mailbox_id.as_str()),
+                    rush::db::SqlValue::from(message_id),
+                    rush::db::SqlValue::from(mailbox_id.as_str()),
                 ],
             )
             .await?
@@ -2877,7 +2886,7 @@ async fn apply_message_action(
         }
     }
     let Some((mailbox_id, raw_key, system_role)) = message else {
-        return Err(GolError::NotFound("message not found".to_owned()));
+        return Err(RushError::NotFound("message not found".to_owned()));
     };
     match action {
         "read" => {
@@ -2886,8 +2895,8 @@ async fn apply_message_action(
                 .execute(
                     "UPDATE messages SET is_read = 1 WHERE id = ? AND mailbox_id = ?",
                     &[
-                        gol::db::SqlValue::from(message_id),
-                        gol::db::SqlValue::from(mailbox_id.as_str()),
+                        rush::db::SqlValue::from(message_id),
+                        rush::db::SqlValue::from(mailbox_id.as_str()),
                     ],
                 )
                 .await?;
@@ -2898,8 +2907,8 @@ async fn apply_message_action(
                 .execute(
                     "UPDATE messages SET is_read = 0 WHERE id = ? AND mailbox_id = ?",
                     &[
-                        gol::db::SqlValue::from(message_id),
-                        gol::db::SqlValue::from(mailbox_id),
+                        rush::db::SqlValue::from(message_id),
+                        rush::db::SqlValue::from(mailbox_id),
                     ],
                 )
                 .await?;
@@ -2910,9 +2919,9 @@ async fn apply_message_action(
                 .execute(
                     "UPDATE messages SET is_starred = ? WHERE id = ? AND mailbox_id = ?",
                     &[
-                        gol::db::SqlValue::from(action == "star"),
-                        gol::db::SqlValue::from(message_id),
-                        gol::db::SqlValue::from(mailbox_id),
+                        rush::db::SqlValue::from(action == "star"),
+                        rush::db::SqlValue::from(message_id),
+                        rush::db::SqlValue::from(mailbox_id),
                     ],
                 )
                 .await?;
@@ -2926,9 +2935,9 @@ async fn apply_message_action(
                 .execute(
                     "UPDATE messages SET snoozed_until = ? WHERE id = ? AND mailbox_id = ?",
                     &[
-                        gol::db::SqlValue::from(until),
-                        gol::db::SqlValue::from(message_id),
-                        gol::db::SqlValue::from(mailbox_id),
+                        rush::db::SqlValue::from(until),
+                        rush::db::SqlValue::from(message_id),
+                        rush::db::SqlValue::from(mailbox_id),
                     ],
                 )
                 .await?;
@@ -2939,8 +2948,8 @@ async fn apply_message_action(
                 .execute(
                     "UPDATE messages SET snoozed_until = NULL WHERE id = ? AND mailbox_id = ?",
                     &[
-                        gol::db::SqlValue::from(message_id),
-                        gol::db::SqlValue::from(mailbox_id),
+                        rush::db::SqlValue::from(message_id),
+                        rush::db::SqlValue::from(mailbox_id),
                     ],
                 )
                 .await?;
@@ -2957,8 +2966,8 @@ async fn apply_message_action(
                 .query(
                     "SELECT storage_key FROM attachments WHERE message_id = ? AND mailbox_id = ?",
                     &[
-                        gol::db::SqlValue::from(message_id),
-                        gol::db::SqlValue::from(mailbox_id.as_str()),
+                        rush::db::SqlValue::from(message_id),
+                        rush::db::SqlValue::from(mailbox_id.as_str()),
                     ],
                 )
                 .await?;
@@ -2973,8 +2982,8 @@ async fn apply_message_action(
                 .execute(
                     "DELETE FROM messages WHERE id = ? AND mailbox_id = ?",
                     &[
-                        gol::db::SqlValue::from(message_id),
-                        gol::db::SqlValue::from(mailbox_id),
+                        rush::db::SqlValue::from(message_id),
+                        rush::db::SqlValue::from(mailbox_id),
                     ],
                 )
                 .await?;
@@ -2994,12 +3003,12 @@ async fn apply_message_action(
                 .query_one(
                     "SELECT id, system_role FROM folders WHERE mailbox_id = ? AND slug = ?",
                     &[
-                        gol::db::SqlValue::from(mailbox_id.as_str()),
-                        gol::db::SqlValue::from(target_slug),
+                        rush::db::SqlValue::from(mailbox_id.as_str()),
+                        rush::db::SqlValue::from(target_slug),
                     ],
                 )
                 .await?
-                .ok_or_else(|| GolError::NotFound("folder not found".to_owned()))?;
+                .ok_or_else(|| RushError::NotFound("folder not found".to_owned()))?;
             let target_id = target.text("id")?;
             let is_trash = target.opt_text("system_role")?.as_deref() == Some("trash");
             state
@@ -3008,10 +3017,10 @@ async fn apply_message_action(
                     "UPDATE messages SET folder_id = ?, trashed_at = ?, snoozed_until = NULL
                      WHERE id = ? AND mailbox_id = ?",
                     &[
-                        gol::db::SqlValue::from(target_id),
-                        gol::db::SqlValue::from(is_trash.then_some(state.clock.now_unix())),
-                        gol::db::SqlValue::from(message_id),
-                        gol::db::SqlValue::from(mailbox_id.as_str()),
+                        rush::db::SqlValue::from(target_id),
+                        rush::db::SqlValue::from(is_trash.then_some(state.clock.now_unix())),
+                        rush::db::SqlValue::from(message_id),
+                        rush::db::SqlValue::from(mailbox_id.as_str()),
                     ],
                 )
                 .await?;
@@ -3062,7 +3071,7 @@ fn mail_view_key(view: &MailView) -> &str {
 }
 
 async fn list_compose_aliases(
-    db: &dyn gol::db::Database,
+    db: &dyn rush::db::Database,
     sendable_mailboxes: &[crate::repo::MailboxSummary],
 ) -> Result<Vec<ComposeAlias>> {
     let mailbox_ids: Vec<&str> = sendable_mailboxes
@@ -3075,9 +3084,9 @@ async fn list_compose_aliases(
     let placeholders = std::iter::repeat_n("?", mailbox_ids.len())
         .collect::<Vec<_>>()
         .join(", ");
-    let params: Vec<gol::db::SqlValue> = mailbox_ids
+    let params: Vec<rush::db::SqlValue> = mailbox_ids
         .iter()
-        .map(|id| gol::db::SqlValue::from(*id))
+        .map(|id| rush::db::SqlValue::from(*id))
         .collect();
     db.query(
         &format!(
@@ -3183,7 +3192,7 @@ enum LoginOutcome {
     MfaRequired(User, String),
 }
 
-const MFA_CHALLENGE_COOKIE: &str = "mail_gol_mfa_challenge";
+const MFA_CHALLENGE_COOKIE: &str = "mailer_mfa_challenge";
 const MFA_CHALLENGE_TTL_SECS: i64 = 300;
 const STEP_UP_TTL_SECS: i64 = 600;
 
@@ -3198,15 +3207,15 @@ fn passkey_origin_and_rp_id(state: &AppState, req: &Request) -> Result<(String, 
                 .iter()
                 .any(|allowed| allowed == origin)
         })
-        .ok_or_else(|| GolError::Unauthorized("invalid passkey origin".to_owned()))?
+        .ok_or_else(|| RushError::Unauthorized("invalid passkey origin".to_owned()))?
         .to_owned();
     let uri = origin
         .parse::<http::Uri>()
-        .map_err(|_| GolError::Unauthorized("invalid passkey origin".to_owned()))?;
+        .map_err(|_| RushError::Unauthorized("invalid passkey origin".to_owned()))?;
     let rp_id = uri
         .host()
         .filter(|host| !host.is_empty())
-        .ok_or_else(|| GolError::Unauthorized("invalid passkey origin".to_owned()))?
+        .ok_or_else(|| RushError::Unauthorized("invalid passkey origin".to_owned()))?
         .to_owned();
     Ok((origin, rp_id))
 }
@@ -3222,16 +3231,16 @@ async fn perform_login(state: &AppState, email: &str, pw: &str) -> Result<LoginO
     )
     .await?;
     let Some(record) = find_user_for_login(state.db.as_ref(), email).await? else {
-        return Err(GolError::Unauthorized(
+        return Err(RushError::Unauthorized(
             "invalid email or password".to_owned(),
         ));
     };
     if record.user.disabled {
-        return Err(GolError::Unauthorized("account disabled".to_owned()));
+        return Err(RushError::Unauthorized("account disabled".to_owned()));
     }
     let ok = password::verify_password(pw, &record.password_hash)?;
     if !ok {
-        return Err(GolError::Unauthorized(
+        return Err(RushError::Unauthorized(
             "invalid email or password".to_owned(),
         ));
     }
@@ -3239,7 +3248,7 @@ async fn perform_login(state: &AppState, email: &str, pw: &str) -> Result<LoginO
         .db
         .query_one(
             "SELECT enabled FROM user_mfa WHERE user_id = ?",
-            &[gol::db::SqlValue::from(record.user.id.as_str())],
+            &[rush::db::SqlValue::from(record.user.id.as_str())],
         )
         .await?
         .is_some_and(|row| row.bool("enabled").unwrap_or(false));
@@ -3254,11 +3263,11 @@ async fn perform_login(state: &AppState, email: &str, pw: &str) -> Result<LoginO
                 "INSERT INTO login_mfa_challenges (id, user_id, token_hash, created_at, expires_at, used_at, attempts)
                  VALUES (?, ?, ?, ?, ?, NULL, 0)",
                 &[
-                    gol::db::SqlValue::from(challenge_id.as_str()),
-                    gol::db::SqlValue::from(record.user.id.as_str()),
-                    gol::db::SqlValue::from(token_hash.as_str()),
-                    gol::db::SqlValue::from(now),
-                    gol::db::SqlValue::from(now.saturating_add(MFA_CHALLENGE_TTL_SECS)),
+                    rush::db::SqlValue::from(challenge_id.as_str()),
+                    rush::db::SqlValue::from(record.user.id.as_str()),
+                    rush::db::SqlValue::from(token_hash.as_str()),
+                    rush::db::SqlValue::from(now),
+                    rush::db::SqlValue::from(now.saturating_add(MFA_CHALLENGE_TTL_SECS)),
                 ],
             )
             .await?;
@@ -3290,7 +3299,7 @@ async fn perform_login(state: &AppState, email: &str, pw: &str) -> Result<LoginO
 async fn complete_mfa_login(state: &AppState, req: &Request, code: &str) -> Result<(User, String)> {
     let challenge = req
         .cookie(MFA_CHALLENGE_COOKIE)
-        .ok_or_else(|| GolError::Unauthorized("invalid or expired MFA challenge".to_owned()))?;
+        .ok_or_else(|| RushError::Unauthorized("invalid or expired MFA challenge".to_owned()))?;
     let token_hash = password::hash_token_sha256(&challenge);
     let now = state.clock.now_unix();
     let row = state
@@ -3299,14 +3308,14 @@ async fn complete_mfa_login(state: &AppState, req: &Request, code: &str) -> Resu
             "SELECT id, user_id, attempts FROM login_mfa_challenges
              WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
             &[
-                gol::db::SqlValue::from(token_hash.as_str()),
-                gol::db::SqlValue::from(now),
+                rush::db::SqlValue::from(token_hash.as_str()),
+                rush::db::SqlValue::from(now),
             ],
         )
         .await?
-        .ok_or_else(|| GolError::Unauthorized("invalid or expired MFA challenge".to_owned()))?;
+        .ok_or_else(|| RushError::Unauthorized("invalid or expired MFA challenge".to_owned()))?;
     if row.i64("attempts")? >= 5 {
-        return Err(GolError::Unauthorized(
+        return Err(RushError::Unauthorized(
             "invalid or expired MFA challenge".to_owned(),
         ));
     }
@@ -3317,10 +3326,10 @@ async fn complete_mfa_login(state: &AppState, req: &Request, code: &str) -> Resu
             .db
             .execute(
                 "UPDATE login_mfa_challenges SET attempts = attempts + 1 WHERE id = ? AND used_at IS NULL",
-                &[gol::db::SqlValue::from(row.text("id")?)],
+                &[rush::db::SqlValue::from(row.text("id")?)],
             )
             .await?;
-        return Err(GolError::Unauthorized("invalid MFA code".to_owned()));
+        return Err(RushError::Unauthorized("invalid MFA code".to_owned()));
     }
     let consumed = state
         .db
@@ -3328,20 +3337,20 @@ async fn complete_mfa_login(state: &AppState, req: &Request, code: &str) -> Resu
             "UPDATE login_mfa_challenges SET used_at = ?
              WHERE id = ? AND used_at IS NULL AND expires_at > ? AND attempts < 5",
             &[
-                gol::db::SqlValue::from(now),
-                gol::db::SqlValue::from(row.text("id")?),
-                gol::db::SqlValue::from(now),
+                rush::db::SqlValue::from(now),
+                rush::db::SqlValue::from(row.text("id")?),
+                rush::db::SqlValue::from(now),
             ],
         )
         .await?;
     if consumed == 0 {
-        return Err(GolError::Unauthorized(
+        return Err(RushError::Unauthorized(
             "invalid or expired MFA challenge".to_owned(),
         ));
     }
     let user = find_user_by_id(state.db.as_ref(), &user_id)
         .await?
-        .ok_or_else(|| GolError::Unauthorized("account not found".to_owned()))?;
+        .ok_or_else(|| RushError::Unauthorized("account not found".to_owned()))?;
     let sessions = DbSessionStore::new(state.db.as_ref());
     let issued = sessions
         .create(&user.id, now, DEFAULT_SESSION_TTL_SECS)
@@ -3358,7 +3367,7 @@ async fn complete_mfa_login(state: &AppState, req: &Request, code: &str) -> Resu
 async fn require_step_up(state: &AppState, req: &Request, user: &User) -> Result<()> {
     let token = req
         .cookie(DEFAULT_SESSION_COOKIE)
-        .ok_or_else(|| GolError::Unauthorized("step_up_required".to_owned()))?;
+        .ok_or_else(|| RushError::Unauthorized("step_up_required".to_owned()))?;
     let session_hash = password::hash_token_sha256(&token);
     let valid = state
         .db
@@ -3366,9 +3375,9 @@ async fn require_step_up(state: &AppState, req: &Request, user: &User) -> Result
             "SELECT id FROM auth_step_ups
              WHERE user_id = ? AND session_hash = ? AND expires_at > ?",
             &[
-                gol::db::SqlValue::from(user.id.as_str()),
-                gol::db::SqlValue::from(session_hash.as_str()),
-                gol::db::SqlValue::from(state.clock.now_unix()),
+                rush::db::SqlValue::from(user.id.as_str()),
+                rush::db::SqlValue::from(session_hash.as_str()),
+                rush::db::SqlValue::from(state.clock.now_unix()),
             ],
         )
         .await?
@@ -3376,7 +3385,7 @@ async fn require_step_up(state: &AppState, req: &Request, user: &User) -> Result
     if valid {
         Ok(())
     } else {
-        Err(GolError::Unauthorized("step_up_required".to_owned()))
+        Err(RushError::Unauthorized("step_up_required".to_owned()))
     }
 }
 
@@ -3406,18 +3415,18 @@ async fn create_auth_account(
 ) -> Result<User> {
     let email = email.trim().to_ascii_lowercase();
     let display_name = display_name.trim();
-    if !gol::validation::is_valid_email(&email) {
-        return Err(GolError::BadRequest(
+    if !rush::validation::is_valid_email(&email) {
+        return Err(RushError::BadRequest(
             "enter a valid email address".to_owned(),
         ));
     }
     if !(2..=80).contains(&display_name.chars().count()) {
-        return Err(GolError::BadRequest(
+        return Err(RushError::BadRequest(
             "display name must be between 2 and 80 characters".to_owned(),
         ));
     }
     if pw.len() < 8 || pw.len() > 256 {
-        return Err(GolError::BadRequest(
+        return Err(RushError::BadRequest(
             "password must be between 8 and 256 characters".to_owned(),
         ));
     }
@@ -3425,24 +3434,24 @@ async fn create_auth_account(
         .db
         .query_one(
             "SELECT id FROM users WHERE lower(email) = lower(?)",
-            &[gol::db::SqlValue::from(email.as_str())],
+            &[rush::db::SqlValue::from(email.as_str())],
         )
         .await?
         .is_some()
     {
-        return Err(GolError::Conflict(
+        return Err(RushError::Conflict(
             "an account already exists for this email".to_owned(),
         ));
     }
     let domain_name = email
         .rsplit_once('@')
         .map(|(_, domain)| domain)
-        .ok_or_else(|| GolError::BadRequest("enter a valid email address".to_owned()))?;
+        .ok_or_else(|| RushError::BadRequest("enter a valid email address".to_owned()))?;
     let domain_id = if let Some(row) = state
         .db
         .query_one(
             "SELECT id FROM domains WHERE lower(name) = lower(?)",
-            &[gol::db::SqlValue::from(domain_name)],
+            &[rush::db::SqlValue::from(domain_name)],
         )
         .await?
     {
@@ -3453,9 +3462,9 @@ async fn create_auth_account(
             "INSERT INTO domains (id, name, sending_provider, receiving_provider, dns_mode, status, created_at)
              VALUES (?, ?, 'none', 'none', 'manual', 'pending', ?)",
             &[
-                gol::db::SqlValue::from(id.as_str()),
-                gol::db::SqlValue::from(domain_name),
-                gol::db::SqlValue::from(state.clock.now_unix()),
+                rush::db::SqlValue::from(id.as_str()),
+                rush::db::SqlValue::from(domain_name),
+                rush::db::SqlValue::from(state.clock.now_unix()),
             ],
         ).await?;
         id
@@ -3469,14 +3478,14 @@ async fn create_auth_account(
         "INSERT INTO users (id, email, display_name, password_hash, role, disabled, created_at, is_primary)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
         &[
-            gol::db::SqlValue::from(user_id.as_str()),
-            gol::db::SqlValue::from(email.as_str()),
-            gol::db::SqlValue::from(display_name),
-            gol::db::SqlValue::from(password_hash.as_str()),
-            gol::db::SqlValue::from(role),
-            gol::db::SqlValue::from(false),
-            gol::db::SqlValue::from(now),
-            gol::db::SqlValue::from(primary_admin),
+            rush::db::SqlValue::from(user_id.as_str()),
+            rush::db::SqlValue::from(email.as_str()),
+            rush::db::SqlValue::from(display_name),
+            rush::db::SqlValue::from(password_hash.as_str()),
+            rush::db::SqlValue::from(role),
+            rush::db::SqlValue::from(false),
+            rush::db::SqlValue::from(now),
+            rush::db::SqlValue::from(primary_admin),
         ],
     ).await?;
     state
@@ -3485,12 +3494,12 @@ async fn create_auth_account(
             "INSERT INTO mailboxes (id, domain_id, address, display_name, is_shared, created_at)
          VALUES (?, ?, ?, ?, ?, ?)",
             &[
-                gol::db::SqlValue::from(mailbox_id.as_str()),
-                gol::db::SqlValue::from(domain_id.as_str()),
-                gol::db::SqlValue::from(email.as_str()),
-                gol::db::SqlValue::from(display_name),
-                gol::db::SqlValue::from(false),
-                gol::db::SqlValue::from(now),
+                rush::db::SqlValue::from(mailbox_id.as_str()),
+                rush::db::SqlValue::from(domain_id.as_str()),
+                rush::db::SqlValue::from(email.as_str()),
+                rush::db::SqlValue::from(display_name),
+                rush::db::SqlValue::from(false),
+                rush::db::SqlValue::from(now),
             ],
         )
         .await?;
@@ -3500,9 +3509,9 @@ async fn create_auth_account(
             "INSERT INTO mailbox_members (mailbox_id, user_id, permission, created_at)
          VALUES (?, ?, 'full_access', ?)",
             &[
-                gol::db::SqlValue::from(mailbox_id.as_str()),
-                gol::db::SqlValue::from(user_id.as_str()),
-                gol::db::SqlValue::from(now),
+                rush::db::SqlValue::from(mailbox_id.as_str()),
+                rush::db::SqlValue::from(user_id.as_str()),
+                rush::db::SqlValue::from(now),
             ],
         )
         .await?;
@@ -3515,15 +3524,15 @@ async fn create_auth_account(
         ..crate::prefs::UserPreferences::default()
     };
     let prefs_json = serde_json::to_string(&preferences)
-        .map_err(|error| GolError::Internal(format!("serialize preferences: {error}")))?;
+        .map_err(|error| RushError::Internal(format!("serialize preferences: {error}")))?;
     state
         .db
         .execute(
             "INSERT INTO user_preferences (user_id, prefs_json, updated_at) VALUES (?, ?, ?)",
             &[
-                gol::db::SqlValue::from(user_id.as_str()),
-                gol::db::SqlValue::from(prefs_json.as_str()),
-                gol::db::SqlValue::from(now),
+                rush::db::SqlValue::from(user_id.as_str()),
+                rush::db::SqlValue::from(prefs_json.as_str()),
+                rush::db::SqlValue::from(now),
             ],
         )
         .await?;
@@ -3552,14 +3561,14 @@ async fn claim_first_run_setup(state: &AppState) -> Result<bool> {
     let stale_before = now.saturating_sub(300);
     let token = password::generate_opaque_token("setup_lock")?;
     let sql = match state.db.dialect() {
-        gol::db::SqlDialect::Mysql => {
+        rush::db::SqlDialect::Mysql => {
             "INSERT INTO app_settings (`key`, `value`, updated_at)
              VALUES ('first_run_setup_lock', ?, ?)
              ON DUPLICATE KEY UPDATE
                `value` = IF(updated_at < ?, VALUES(`value`), `value`),
                updated_at = IF(updated_at < ?, VALUES(updated_at), updated_at)"
         }
-        gol::db::SqlDialect::Sqlite | gol::db::SqlDialect::Postgres => {
+        rush::db::SqlDialect::Sqlite | rush::db::SqlDialect::Postgres => {
             "INSERT INTO app_settings (key, value, updated_at)
              VALUES ('first_run_setup_lock', ?, ?)
              ON CONFLICT (key) DO UPDATE SET
@@ -3567,18 +3576,18 @@ async fn claim_first_run_setup(state: &AppState) -> Result<bool> {
              WHERE app_settings.updated_at < ?"
         }
     };
-    let params = if state.db.dialect() == gol::db::SqlDialect::Mysql {
+    let params = if state.db.dialect() == rush::db::SqlDialect::Mysql {
         vec![
-            gol::db::SqlValue::from(token.as_str()),
-            gol::db::SqlValue::from(now),
-            gol::db::SqlValue::from(stale_before),
-            gol::db::SqlValue::from(stale_before),
+            rush::db::SqlValue::from(token.as_str()),
+            rush::db::SqlValue::from(now),
+            rush::db::SqlValue::from(stale_before),
+            rush::db::SqlValue::from(stale_before),
         ]
     } else {
         vec![
-            gol::db::SqlValue::from(token.as_str()),
-            gol::db::SqlValue::from(now),
-            gol::db::SqlValue::from(stale_before),
+            rush::db::SqlValue::from(token.as_str()),
+            rush::db::SqlValue::from(now),
+            rush::db::SqlValue::from(stale_before),
         ]
     };
     state.db.execute(sql, &params).await?;
@@ -3627,15 +3636,15 @@ async fn claim_invite(state: &AppState, token: &str, email: &str) -> Result<()> 
              WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?
                AND (email IS NULL OR lower(email) = lower(?))",
             &[
-                gol::db::SqlValue::from(state.clock.now_unix()),
-                gol::db::SqlValue::from(token_hash.as_str()),
-                gol::db::SqlValue::from(state.clock.now_unix()),
-                gol::db::SqlValue::from(email.trim()),
+                rush::db::SqlValue::from(state.clock.now_unix()),
+                rush::db::SqlValue::from(token_hash.as_str()),
+                rush::db::SqlValue::from(state.clock.now_unix()),
+                rush::db::SqlValue::from(email.trim()),
             ],
         )
         .await?;
     if result != 1 {
-        return Err(GolError::BadRequest(
+        return Err(RushError::BadRequest(
             "invitation is invalid, expired, or already used".to_owned(),
         ));
     }
@@ -3648,7 +3657,7 @@ async fn send_password_reset(state: &AppState, req: &Request, email: &str) -> Re
         .query_one(
             "SELECT id, email, reset_email FROM users
              WHERE lower(email) = lower(?) AND disabled = FALSE AND deleted_at IS NULL",
-            &[gol::db::SqlValue::from(email)],
+            &[rush::db::SqlValue::from(email)],
         )
         .await?
     else {
@@ -3665,7 +3674,7 @@ async fn send_password_reset(state: &AppState, req: &Request, email: &str) -> Re
     let Some((_, sender_domain)) = primary_email.rsplit_once('@') else {
         return Ok(());
     };
-    if !gol::validation::is_valid_email(&recipient) {
+    if !rush::validation::is_valid_email(&recipient) {
         return Ok(());
     }
     let token = password::generate_opaque_token("reset")?;
@@ -3679,8 +3688,8 @@ async fn send_password_reset(state: &AppState, req: &Request, email: &str) -> Re
             "UPDATE password_reset_tokens SET used_at = ?
              WHERE user_id = ? AND used_at IS NULL",
             &[
-                gol::db::SqlValue::from(now),
-                gol::db::SqlValue::from(user_id.as_str()),
+                rush::db::SqlValue::from(now),
+                rush::db::SqlValue::from(user_id.as_str()),
             ],
         )
         .await?;
@@ -3691,11 +3700,11 @@ async fn send_password_reset(state: &AppState, req: &Request, email: &str) -> Re
              (id, user_id, token_hash, created_at, expires_at)
              VALUES (?, ?, ?, ?, ?)",
             &[
-                gol::db::SqlValue::from(id.as_str()),
-                gol::db::SqlValue::from(user_id.as_str()),
-                gol::db::SqlValue::from(token_hash.as_str()),
-                gol::db::SqlValue::from(now),
-                gol::db::SqlValue::from(expires_at),
+                rush::db::SqlValue::from(id.as_str()),
+                rush::db::SqlValue::from(user_id.as_str()),
+                rush::db::SqlValue::from(token_hash.as_str()),
+                rush::db::SqlValue::from(now),
+                rush::db::SqlValue::from(expires_at),
             ],
         )
         .await?;
@@ -3710,7 +3719,7 @@ async fn send_password_reset(state: &AppState, req: &Request, email: &str) -> Re
         password::generate_opaque_token("resetmail")?
     );
     let raw_mime = Bytes::from(format!(
-        "From: {from}\r\nTo: {recipient}\r\nSubject: Reset your mail-gol password\r\nMessage-ID: {message_id}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nUse this one-time link to reset your password. It expires in 30 minutes:\r\n\r\n{url}\r\n"
+        "From: {from}\r\nTo: {recipient}\r\nSubject: Reset your Mailer password\r\nMessage-ID: {message_id}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nUse this one-time link to reset your password. It expires in 30 minutes:\r\n\r\n{url}\r\n"
     ));
     audit_request(
         state,
@@ -3725,7 +3734,7 @@ async fn send_password_reset(state: &AppState, req: &Request, email: &str) -> Re
         .transport_resolver
         .send_for_domain(
             sender_domain,
-            gol::mail::OutboundEmail {
+            rush::mail::OutboundEmail {
                 envelope_from: from,
                 envelope_to: vec![recipient],
                 message_id,
@@ -3739,8 +3748,8 @@ async fn send_password_reset(state: &AppState, req: &Request, email: &str) -> Re
             .execute(
                 "UPDATE password_reset_tokens SET used_at = ? WHERE id = ?",
                 &[
-                    gol::db::SqlValue::from(state.clock.now_unix()),
-                    gol::db::SqlValue::from(id.as_str()),
+                    rush::db::SqlValue::from(state.clock.now_unix()),
+                    rush::db::SqlValue::from(id.as_str()),
                 ],
             )
             .await;
@@ -3765,7 +3774,7 @@ impl Middleware for ApiNoStoreMiddleware {
     }
 }
 
-/// Builds the complete Milestone A [`Router`] for `mail-gol`.
+/// Builds the complete Milestone A [`Router`] for `mailer`.
 pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     let router = Router::new()
         .layer(ApiNoStoreMiddleware)
@@ -3776,7 +3785,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     let s = Arc::clone(&state);
     let router = router.get("/health", move |_req| {
         let _ = Arc::clone(&s);
-        async { Json(serde_json::json!({ "status": "ok", "service": "mail-gol" })) }
+        async { Json(serde_json::json!({ "status": "ok", "service": "mailer" })) }
     })?;
 
     let s = Arc::clone(&state);
@@ -3790,7 +3799,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .db
                     .query_one(
                         "SELECT message_id FROM message_tracking WHERE token_hash = ?",
-                        &[gol::db::SqlValue::from(token_hash.as_str())],
+                        &[rush::db::SqlValue::from(token_hash.as_str())],
                     )
                     .await
                     && let Ok(message_id) = tracking.text("message_id")
@@ -3803,10 +3812,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     let _ = s.db.execute(
                         "INSERT INTO message_opens (id, message_id, opened_at, user_agent) VALUES (?, ?, ?, ?)",
                         &[
-                            gol::db::SqlValue::from(id.as_str()),
-                            gol::db::SqlValue::from(message_id.as_str()),
-                            gol::db::SqlValue::from(s.clock.now_unix()),
-                            gol::db::SqlValue::from(user_agent.as_str()),
+                            rush::db::SqlValue::from(id.as_str()),
+                            rush::db::SqlValue::from(message_id.as_str()),
+                            rush::db::SqlValue::from(s.clock.now_unix()),
+                            rush::db::SqlValue::from(user_agent.as_str()),
                         ],
                     ).await;
                 }
@@ -3888,7 +3897,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 return response;
             }
             let email = input.email.trim().to_ascii_lowercase();
-            if !gol::validation::is_valid_email(&email)
+            if !rush::validation::is_valid_email(&email)
                 || !(2..=80).contains(&input.display_name.trim().chars().count())
                 || input.password.len() < 8
                 || input.password.len() > 256
@@ -3907,7 +3916,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .db
                 .query_one(
                     "SELECT id FROM users WHERE lower(email) = lower(?)",
-                    &[gol::db::SqlValue::from(email.as_str())],
+                    &[rush::db::SqlValue::from(email.as_str())],
                 )
                 .await
             {
@@ -4142,11 +4151,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .db
                 .execute(
                     "DELETE FROM invites WHERE id = ? AND used_at IS NULL",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 )
                 .await
             {
-                Ok(0) => GolError::NotFound("invite not found".to_owned()).into_response(),
+                Ok(0) => RushError::NotFound("invite not found".to_owned()).into_response(),
                 Ok(_) => {
                     audit_request(
                         &s,
@@ -4182,13 +4191,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .filter(|email| !email.is_empty());
             if email
                 .as_deref()
-                .is_some_and(|email| !gol::validation::is_valid_email(email))
+                .is_some_and(|email| !rush::validation::is_valid_email(email))
             {
-                return GolError::BadRequest("invite email is invalid".to_owned()).into_response();
+                return RushError::BadRequest("invite email is invalid".to_owned()).into_response();
             }
             let expires_in_days = input.expires_in_days.unwrap_or(7);
             if !(1..=30).contains(&expires_in_days) {
-                return GolError::BadRequest("invite expiration must be 1–30 days".to_owned())
+                return RushError::BadRequest("invite expiration must be 1–30 days".to_owned())
                     .into_response();
             }
             let token = match password::generate_opaque_token("invite") {
@@ -4206,12 +4215,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 "INSERT INTO invites (id, token_hash, email, created_by, created_at, expires_at)
                  VALUES (?, ?, ?, ?, ?, ?)",
                 &[
-                    gol::db::SqlValue::from(id.as_str()),
-                    gol::db::SqlValue::from(token_hash.as_str()),
-                    gol::db::SqlValue::from(email.as_deref()),
-                    gol::db::SqlValue::from(actor.id.as_str()),
-                    gol::db::SqlValue::from(now),
-                    gol::db::SqlValue::from(expires_at),
+                    rush::db::SqlValue::from(id.as_str()),
+                    rush::db::SqlValue::from(token_hash.as_str()),
+                    rush::db::SqlValue::from(email.as_deref()),
+                    rush::db::SqlValue::from(actor.id.as_str()),
+                    rush::db::SqlValue::from(now),
+                    rush::db::SqlValue::from(expires_at),
                 ],
             ).await {
                 Ok(_) => {
@@ -4289,8 +4298,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 s.db.execute(
                     "UPDATE users SET display_name = ? WHERE id = ?",
                     &[
-                        gol::db::SqlValue::from(name),
-                        gol::db::SqlValue::from(user.id.as_str()),
+                        rush::db::SqlValue::from(name),
+                        rush::db::SqlValue::from(user.id.as_str()),
                     ],
                 )
                 .await
@@ -4377,7 +4386,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 *response.status_mut() = error.status_code();
                 return response;
             }
-            if gol::validation::is_valid_email(&email) {
+            if rush::validation::is_valid_email(&email) {
                 let _ = send_password_reset(&s, &req, &email).await;
             }
             Redirect::see_other("/forgot-password?sent=1").into_response()
@@ -4399,8 +4408,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     "SELECT id FROM password_reset_tokens
                      WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
                     &[
-                        gol::db::SqlValue::from(token_hash.as_str()),
-                        gol::db::SqlValue::from(s.clock.now_unix()),
+                        rush::db::SqlValue::from(token_hash.as_str()),
+                        rush::db::SqlValue::from(s.clock.now_unix()),
                     ],
                 )
                 .await
@@ -4492,8 +4501,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     "SELECT id, user_id FROM password_reset_tokens
                  WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
                     &[
-                        gol::db::SqlValue::from(token_hash.as_str()),
-                        gol::db::SqlValue::from(now),
+                        rush::db::SqlValue::from(token_hash.as_str()),
+                        rush::db::SqlValue::from(now),
                     ],
                 )
                 .await
@@ -4529,9 +4538,9 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     "UPDATE password_reset_tokens SET used_at = ?
                  WHERE id = ? AND used_at IS NULL AND expires_at > ?",
                     &[
-                        gol::db::SqlValue::from(now),
-                        gol::db::SqlValue::from(token_id.as_str()),
-                        gol::db::SqlValue::from(now),
+                        rush::db::SqlValue::from(now),
+                        rush::db::SqlValue::from(token_id.as_str()),
+                        rush::db::SqlValue::from(now),
                     ],
                 )
                 .await
@@ -4553,8 +4562,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 s.db.execute(
                     "UPDATE users SET password_hash = ? WHERE id = ?",
                     &[
-                        gol::db::SqlValue::from(password_hash.as_str()),
-                        gol::db::SqlValue::from(user_id.as_str()),
+                        rush::db::SqlValue::from(password_hash.as_str()),
+                        rush::db::SqlValue::from(user_id.as_str()),
                     ],
                 )
                 .await
@@ -4564,7 +4573,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             if let Err(error) =
                 s.db.execute(
                     "DELETE FROM sessions WHERE user_id = ?",
-                    &[gol::db::SqlValue::from(user_id.as_str())],
+                    &[rush::db::SqlValue::from(user_id.as_str())],
                 )
                 .await
             {
@@ -4575,8 +4584,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     "UPDATE password_reset_tokens SET used_at = ?
                  WHERE user_id = ? AND used_at IS NULL",
                     &[
-                        gol::db::SqlValue::from(now),
-                        gol::db::SqlValue::from(user_id.as_str()),
+                        rush::db::SqlValue::from(now),
+                        rush::db::SqlValue::from(user_id.as_str()),
                     ],
                 )
                 .await;
@@ -4712,8 +4721,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         "SELECT user_id FROM login_mfa_challenges
                          WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? AND attempts < 5",
                         &[
-                            gol::db::SqlValue::from(token_hash.as_str()),
-                            gol::db::SqlValue::from(s.clock.now_unix()),
+                            rush::db::SqlValue::from(token_hash.as_str()),
+                            rush::db::SqlValue::from(s.clock.now_unix()),
                         ],
                     )
                     .await
@@ -4723,7 +4732,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         Err(error) => return error.into_response(),
                     },
                     Ok(None) => {
-                        return GolError::Unauthorized("passkey sign-in unavailable".to_owned())
+                        return RushError::Unauthorized("passkey sign-in unavailable".to_owned())
                             .into_response();
                     }
                     Err(error) => return error.into_response(),
@@ -4731,7 +4740,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             } else {
                 let Some(email) = body.email.as_deref().map(str::trim).filter(|v| !v.is_empty())
                 else {
-                    return GolError::Unauthorized("passkey sign-in unavailable".to_owned())
+                    return RushError::Unauthorized("passkey sign-in unavailable".to_owned())
                         .into_response();
                 };
                 let email_key = email.to_ascii_lowercase();
@@ -4745,7 +4754,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .await
                 .is_err()
                 {
-                    return GolError::Unauthorized("passkey sign-in unavailable".to_owned())
+                    return RushError::Unauthorized("passkey sign-in unavailable".to_owned())
                         .into_response();
                 }
                 match find_user_for_login(s.db.as_ref(), email).await {
@@ -4753,7 +4762,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         (record.user.id, "login_assertion")
                     }
                     _ => {
-                        return GolError::Unauthorized("passkey sign-in unavailable".to_owned())
+                        return RushError::Unauthorized("passkey sign-in unavailable".to_owned())
                             .into_response();
                     }
                 }
@@ -4761,7 +4770,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let credentials = match list_passkeys(s.db.as_ref(), &user_id).await {
                 Ok(credentials) if !credentials.is_empty() => credentials,
                 _ => {
-                    return GolError::Unauthorized("passkey sign-in unavailable".to_owned())
+                    return RushError::Unauthorized("passkey sign-in unavailable".to_owned())
                         .into_response();
                 }
             };
@@ -4812,7 +4821,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                             s.db.execute(
                                 "UPDATE login_mfa_challenges SET attempts = attempts + 1
                                  WHERE token_hash = ? AND used_at IS NULL AND attempts < 5",
-                                &[gol::db::SqlValue::from(token_hash.as_str())],
+                                &[rush::db::SqlValue::from(token_hash.as_str())],
                             )
                             .await;
                     }
@@ -4821,7 +4830,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             if assertion.purpose == "mfa_assertion" {
                 let Some(token) = req.cookie(MFA_CHALLENGE_COOKIE) else {
-                    return GolError::Unauthorized("invalid or expired MFA challenge".to_owned())
+                    return RushError::Unauthorized("invalid or expired MFA challenge".to_owned())
                         .into_response();
                 };
                 let token_hash = password::hash_token_sha256(&token);
@@ -4832,16 +4841,16 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                          WHERE token_hash = ? AND user_id = ? AND used_at IS NULL
                            AND expires_at > ? AND attempts < 5",
                         &[
-                            gol::db::SqlValue::from(token_hash.as_str()),
-                            gol::db::SqlValue::from(assertion.user_id.as_str()),
-                            gol::db::SqlValue::from(s.clock.now_unix()),
+                            rush::db::SqlValue::from(token_hash.as_str()),
+                            rush::db::SqlValue::from(assertion.user_id.as_str()),
+                            rush::db::SqlValue::from(s.clock.now_unix()),
                         ],
                     )
                     .await
                 {
                     Ok(Some(challenge)) => challenge,
                     Ok(None) => {
-                        return GolError::Unauthorized(
+                        return RushError::Unauthorized(
                             "invalid or expired MFA challenge".to_owned(),
                         )
                         .into_response();
@@ -4858,16 +4867,16 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         "UPDATE login_mfa_challenges SET used_at = ?
                          WHERE id = ? AND used_at IS NULL AND expires_at > ? AND attempts < 5",
                         &[
-                            gol::db::SqlValue::from(s.clock.now_unix()),
-                            gol::db::SqlValue::from(challenge_id.as_str()),
-                            gol::db::SqlValue::from(s.clock.now_unix()),
+                            rush::db::SqlValue::from(s.clock.now_unix()),
+                            rush::db::SqlValue::from(challenge_id.as_str()),
+                            rush::db::SqlValue::from(s.clock.now_unix()),
                         ],
                     )
                     .await
                 {
                     Ok(1) => {}
                     Ok(_) => {
-                        return GolError::Unauthorized(
+                        return RushError::Unauthorized(
                             "invalid or expired MFA challenge".to_owned(),
                         )
                         .into_response();
@@ -4878,7 +4887,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let user = match find_user_by_id(s.db.as_ref(), &assertion.user_id).await {
                 Ok(Some(user)) if !user.disabled => user,
                 Ok(_) => {
-                    return GolError::Unauthorized("passkey sign-in unavailable".to_owned())
+                    return RushError::Unauthorized("passkey sign-in unavailable".to_owned())
                         .into_response();
                 }
                 Err(error) => return error.into_response(),
@@ -4979,7 +4988,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             let Some(session_token) = req.cookie(DEFAULT_SESSION_COOKIE) else {
-                return GolError::Unauthorized("step_up_required".to_owned()).into_response();
+                return RushError::Unauthorized("step_up_required".to_owned()).into_response();
             };
             let input: StepUpInput = match req.json() {
                 Ok(input) => input,
@@ -4989,27 +4998,27 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .db
                 .query_one(
                     "SELECT password_hash FROM users WHERE id = ?",
-                    &[gol::db::SqlValue::from(user.id.as_str())],
+                    &[rush::db::SqlValue::from(user.id.as_str())],
                 )
                 .await
             {
                 Ok(row) => row,
                 Err(error) => return error.into_response(),
             }) else {
-                return GolError::Unauthorized("invalid credentials".to_owned()).into_response();
+                return RushError::Unauthorized("invalid credentials".to_owned()).into_response();
             };
             let password_hash = match row.text("password_hash") {
                 Ok(hash) => hash,
                 Err(error) => return error.into_response(),
             };
             if !password::verify_password(&input.password, &password_hash).unwrap_or(false) {
-                return GolError::Unauthorized("invalid credentials".to_owned()).into_response();
+                return RushError::Unauthorized("invalid credentials".to_owned()).into_response();
             }
             let mfa_enabled = match s
                 .db
                 .query_one(
                     "SELECT enabled FROM user_mfa WHERE user_id = ?",
-                    &[gol::db::SqlValue::from(user.id.as_str())],
+                    &[rush::db::SqlValue::from(user.id.as_str())],
                 )
                 .await
             {
@@ -5018,7 +5027,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             if mfa_enabled {
                 let Some(code) = input.code.as_deref() else {
-                    return GolError::Unauthorized("additional verification required".to_owned())
+                    return RushError::Unauthorized("additional verification required".to_owned())
                         .into_response();
                 };
                 match verify_mfa_or_recovery(s.db.as_ref(), &user.id, code, s.clock.now_unix())
@@ -5026,7 +5035,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 {
                     Ok(true) => {}
                     Ok(false) => {
-                        return GolError::Unauthorized("invalid verification code".to_owned())
+                        return RushError::Unauthorized("invalid verification code".to_owned())
                             .into_response();
                     }
                     Err(error) => return error.into_response(),
@@ -5042,8 +5051,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 s.db.execute(
                     "DELETE FROM auth_step_ups WHERE user_id = ? AND session_hash = ?",
                     &[
-                        gol::db::SqlValue::from(user.id.as_str()),
-                        gol::db::SqlValue::from(session_hash.as_str()),
+                        rush::db::SqlValue::from(user.id.as_str()),
+                        rush::db::SqlValue::from(session_hash.as_str()),
                     ],
                 )
                 .await
@@ -5056,11 +5065,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     "INSERT INTO auth_step_ups (id, user_id, session_hash, verified_at, expires_at)
                      VALUES (?, ?, ?, ?, ?)",
                     &[
-                        gol::db::SqlValue::from(id.as_str()),
-                        gol::db::SqlValue::from(user.id.as_str()),
-                        gol::db::SqlValue::from(session_hash.as_str()),
-                        gol::db::SqlValue::from(now),
-                        gol::db::SqlValue::from(now.saturating_add(STEP_UP_TTL_SECS)),
+                        rush::db::SqlValue::from(id.as_str()),
+                        rush::db::SqlValue::from(user.id.as_str()),
+                        rush::db::SqlValue::from(session_hash.as_str()),
+                        rush::db::SqlValue::from(now),
+                        rush::db::SqlValue::from(now.saturating_add(STEP_UP_TTL_SECS)),
                     ],
                 )
                 .await
@@ -5101,7 +5110,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 };
                 match s.db.query_one(
                 "SELECT display_name, email, reset_email, avatar_key FROM users WHERE id = ?",
-                &[gol::db::SqlValue::from(user.id.as_str())],
+                &[rush::db::SqlValue::from(user.id.as_str())],
             ).await {
                 Ok(Some(row)) => Json(serde_json::json!({
                     "display_name": row.opt_text("display_name").ok().flatten(),
@@ -5109,7 +5118,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     "reset_email": row.opt_text("reset_email").ok().flatten(),
                     "avatar_key": row.opt_text("avatar_key").ok().flatten()
                 })).into_response(),
-                Ok(None) => GolError::NotFound("profile not found".to_owned()).into_response(),
+                Ok(None) => RushError::NotFound("profile not found".to_owned()).into_response(),
                 Err(error) => error.into_response(),
             }
             }
@@ -5137,15 +5146,15 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 return settings_validation_response("display_name", "must be between 2 and 80 characters");
             }
             let reset_email = input.reset_email.map(|email| email.trim().to_ascii_lowercase()).filter(|email| !email.is_empty());
-            if reset_email.as_deref().is_some_and(|email| !gol::validation::is_valid_email(email)) {
+            if reset_email.as_deref().is_some_and(|email| !rush::validation::is_valid_email(email)) {
                 return settings_validation_response("reset_email", "must be a valid email address");
             }
             match s.db.execute(
                 "UPDATE users SET display_name = ?, reset_email = ? WHERE id = ?",
                 &[
-                    gol::db::SqlValue::from(display_name),
-                    gol::db::SqlValue::from(reset_email.clone()),
-                    gol::db::SqlValue::from(user.id.as_str()),
+                    rush::db::SqlValue::from(display_name),
+                    rush::db::SqlValue::from(reset_email.clone()),
+                    rush::db::SqlValue::from(user.id.as_str()),
                 ],
             ).await {
                 Ok(_) => {
@@ -5192,7 +5201,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             }
             let prior = s.db.query_one(
                 "SELECT avatar_key FROM users WHERE id = ?",
-                &[gol::db::SqlValue::from(user.id.as_str())],
+                &[rush::db::SqlValue::from(user.id.as_str())],
             ).await;
             if let Ok(Some(row)) = prior
                 && let Ok(Some(old_key)) = row.opt_text("avatar_key")
@@ -5202,7 +5211,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             }
             match s.db.execute(
                 "UPDATE users SET avatar_key = ? WHERE id = ?",
-                &[gol::db::SqlValue::from(key.as_str()), gol::db::SqlValue::from(user.id.as_str())],
+                &[rush::db::SqlValue::from(key.as_str()), rush::db::SqlValue::from(user.id.as_str())],
             ).await {
                 Ok(_) => {
                     audit_request(&s, &req, Some(&user.id), "settings.avatar.update", Some(("user", &user.id)), serde_json::json!({})).await;
@@ -5223,7 +5232,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             if let Ok(Some(row)) =
                 s.db.query_one(
                     "SELECT avatar_key FROM users WHERE id = ?",
-                    &[gol::db::SqlValue::from(user.id.as_str())],
+                    &[rush::db::SqlValue::from(user.id.as_str())],
                 )
                 .await
                 && let Ok(Some(key)) = row.opt_text("avatar_key")
@@ -5234,7 +5243,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .db
                 .execute(
                     "UPDATE users SET avatar_key = NULL WHERE id = ?",
-                    &[gol::db::SqlValue::from(user.id.as_str())],
+                    &[rush::db::SqlValue::from(user.id.as_str())],
                 )
                 .await
             {
@@ -5269,13 +5278,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .db
                 .query_one(
                     "SELECT avatar_key FROM users WHERE id = ?",
-                    &[gol::db::SqlValue::from(user_id.as_str())],
+                    &[rush::db::SqlValue::from(user_id.as_str())],
                 )
                 .await
             {
                 Ok(Some(row)) => row,
                 Ok(None) => {
-                    return GolError::NotFound("avatar not found".to_owned()).into_response();
+                    return RushError::NotFound("avatar not found".to_owned()).into_response();
                 }
                 Err(error) => return error.into_response(),
             };
@@ -5532,14 +5541,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Err(error) => return error.into_response(),
                 };
             if !scope.contains(&query.mailbox_id) {
-                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+                return RushError::NotFound("mailbox not found".to_owned()).into_response();
             }
             match s
                 .db
                 .query_one(
                     "SELECT enabled, subject, body_text, starts_at, ends_at, once_per_days
                  FROM auto_replies WHERE mailbox_id = ?",
-                    &[gol::db::SqlValue::from(query.mailbox_id.as_str())],
+                    &[rush::db::SqlValue::from(query.mailbox_id.as_str())],
                 )
                 .await
             {
@@ -5601,7 +5610,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             if !scope.contains(&input.mailbox_id) {
-                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+                return RushError::NotFound("mailbox not found".to_owned()).into_response();
             }
             let now = s.clock.now_unix();
             match s.db.execute(
@@ -5611,14 +5620,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                    body_text = excluded.body_text, starts_at = excluded.starts_at, ends_at = excluded.ends_at,
                    once_per_days = excluded.once_per_days, updated_at = excluded.updated_at",
                 &[
-                    gol::db::SqlValue::from(input.mailbox_id.as_str()),
-                    gol::db::SqlValue::from(input.enabled),
-                    gol::db::SqlValue::from(input.subject.trim()),
-                    gol::db::SqlValue::from(input.body_text.trim()),
-                    gol::db::SqlValue::from(input.starts_at),
-                    gol::db::SqlValue::from(input.ends_at),
-                    gol::db::SqlValue::from(input.once_per_days),
-                    gol::db::SqlValue::from(now),
+                    rush::db::SqlValue::from(input.mailbox_id.as_str()),
+                    rush::db::SqlValue::from(input.enabled),
+                    rush::db::SqlValue::from(input.subject.trim()),
+                    rush::db::SqlValue::from(input.body_text.trim()),
+                    rush::db::SqlValue::from(input.starts_at),
+                    rush::db::SqlValue::from(input.ends_at),
+                    rush::db::SqlValue::from(input.once_per_days),
+                    rush::db::SqlValue::from(now),
                 ],
             ).await {
                 Ok(_) => {
@@ -5648,11 +5657,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             if !scope.contains(&query.mailbox_id) {
-                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+                return RushError::NotFound("mailbox not found".to_owned()).into_response();
             }
             match s.db.query(
                 "SELECT id, address, display_name FROM mailbox_aliases WHERE mailbox_id = ? ORDER BY address",
-                &[gol::db::SqlValue::from(query.mailbox_id.as_str())],
+                &[rush::db::SqlValue::from(query.mailbox_id.as_str())],
             ).await {
                 Ok(rows) => Json(serde_json::json!({ "aliases": rows.into_iter().map(|row| serde_json::json!({
                     "id": row.text("id").unwrap_or_default(),
@@ -5678,7 +5687,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(_) => return settings_validation_response("alias", "invalid JSON payload"),
             };
             let address = input.address.trim().to_ascii_lowercase();
-            if !gol::validation::is_valid_email(&address) || input.display_name.len() > 80 {
+            if !rush::validation::is_valid_email(&address) || input.display_name.len() > 80 {
                 return settings_validation_response("address", "must be a valid email address");
             }
             let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
@@ -5686,11 +5695,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             if !scope.contains(&input.mailbox_id) {
-                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+                return RushError::NotFound("mailbox not found".to_owned()).into_response();
             }
             if let Ok(Some(_)) = s.db.query_one(
                 "SELECT id FROM mailbox_aliases WHERE address = ?",
-                &[gol::db::SqlValue::from(address.as_str())],
+                &[rush::db::SqlValue::from(address.as_str())],
             ).await {
                 return settings_validation_response("address", "is already in use");
             }
@@ -5701,18 +5710,18 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             match s.db.execute(
                 "INSERT INTO mailbox_aliases (id, mailbox_id, address, display_name, created_at) VALUES (?, ?, ?, ?, ?)",
                 &[
-                    gol::db::SqlValue::from(id.as_str()),
-                    gol::db::SqlValue::from(input.mailbox_id.as_str()),
-                    gol::db::SqlValue::from(address.as_str()),
-                    gol::db::SqlValue::from(input.display_name.trim()),
-                    gol::db::SqlValue::from(s.clock.now_unix()),
+                    rush::db::SqlValue::from(id.as_str()),
+                    rush::db::SqlValue::from(input.mailbox_id.as_str()),
+                    rush::db::SqlValue::from(address.as_str()),
+                    rush::db::SqlValue::from(input.display_name.trim()),
+                    rush::db::SqlValue::from(s.clock.now_unix()),
                 ],
             ).await {
                 Ok(_) => {
                     if let Err(error) = sync_cloudflare_address(&s, &address, true).await {
                         let _ = s.db.execute(
                             "DELETE FROM mailbox_aliases WHERE id = ?",
-                            &[gol::db::SqlValue::from(id.as_str())],
+                            &[rush::db::SqlValue::from(id.as_str())],
                         ).await;
                         return error.into_response();
                     }
@@ -5742,14 +5751,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     SELECT mailbox_id FROM mailbox_members WHERE user_id = ? AND permission = 'full_access'
                 )",
                 &[
-                    gol::db::SqlValue::from(id.as_str()),
-                    gol::db::SqlValue::from(user.id.as_str()),
+                    rush::db::SqlValue::from(id.as_str()),
+                    rush::db::SqlValue::from(user.id.as_str()),
                 ],
             ).await {
                 Ok(alias) => alias,
                 Err(error) => return error.into_response(),
             }) else {
-                return GolError::NotFound("alias not found".to_owned()).into_response();
+                return RushError::NotFound("alias not found".to_owned()).into_response();
             };
             let address = alias.text("address").unwrap_or_default();
             if let Err(error) = sync_cloudflare_address(&s, &address, false).await {
@@ -5757,9 +5766,9 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             }
             match s.db.execute(
                 "DELETE FROM mailbox_aliases WHERE id = ? AND mailbox_id IN (SELECT mailbox_id FROM mailbox_members WHERE user_id = ? AND permission = 'full_access')",
-                &[gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(user.id.as_str())],
+                &[rush::db::SqlValue::from(id.as_str()), rush::db::SqlValue::from(user.id.as_str())],
             ).await {
-                Ok(0) => GolError::NotFound("alias not found".to_owned()).into_response(),
+                Ok(0) => RushError::NotFound("alias not found".to_owned()).into_response(),
                 Ok(_) => Json(serde_json::json!({ "deleted": true })).into_response(),
                 Err(error) => error.into_response(),
             }
@@ -5775,20 +5784,20 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly).await {
                 Ok(scope) => scope, Err(error) => return error.into_response(),
             };
-            if !scope.contains(&id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            if !scope.contains(&id) { return RushError::NotFound("mailbox not found".to_owned()).into_response(); }
             let permission = match s.db.query_one(
                 "SELECT permission FROM mailbox_members WHERE mailbox_id = ? AND user_id = ?",
-                &[gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(user.id.as_str())],
+                &[rush::db::SqlValue::from(id.as_str()), rush::db::SqlValue::from(user.id.as_str())],
             ).await {
                 Ok(Some(row)) => row.text("permission").unwrap_or_else(|_| "read_only".to_owned()),
-                Ok(None) => return GolError::NotFound("mailbox not found".to_owned()).into_response(),
+                Ok(None) => return RushError::NotFound("mailbox not found".to_owned()).into_response(),
                 Err(error) => return error.into_response(),
             };
             match s.db.query_one(
                 "SELECT m.id, m.address, m.display_name, COALESCE(ms.signature, '') AS signature,
                         COALESCE(ms.avatar_key, '') AS avatar_key, COALESCE(ms.sharing_enabled, 0) AS sharing_enabled
                  FROM mailboxes m LEFT JOIN mailbox_settings ms ON ms.mailbox_id = m.id WHERE m.id = ?",
-                &[gol::db::SqlValue::from(id.as_str())],
+                &[rush::db::SqlValue::from(id.as_str())],
             ).await {
                 Ok(Some(row)) => Json(serde_json::json!({
                     "id": row.text("id").unwrap_or_default(),
@@ -5799,7 +5808,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     "sharing_enabled": row.bool("sharing_enabled").unwrap_or(false),
                     "permission": permission
                 })).into_response(),
-                Ok(None) => GolError::NotFound("mailbox not found".to_owned()).into_response(),
+                Ok(None) => RushError::NotFound("mailbox not found".to_owned()).into_response(),
                 Err(error) => error.into_response(),
             }
         }
@@ -5824,25 +5833,25 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Err(error) => return error.into_response(),
                 };
             if !scope.contains(&id) {
-                return GolError::NotFound("avatar not found".to_owned()).into_response();
+                return RushError::NotFound("avatar not found".to_owned()).into_response();
             }
             let row = match s
                 .db
                 .query_one(
                     "SELECT avatar_key FROM mailbox_settings WHERE mailbox_id = ?",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 )
                 .await
             {
                 Ok(Some(row)) => row,
                 Ok(None) => {
-                    return GolError::NotFound("avatar not found".to_owned()).into_response();
+                    return RushError::NotFound("avatar not found".to_owned()).into_response();
                 }
                 Err(error) => return error.into_response(),
             };
             let key = match row.opt_text("avatar_key") {
                 Ok(Some(key)) => key,
-                _ => return GolError::NotFound("avatar not found".to_owned()).into_response(),
+                _ => return RushError::NotFound("avatar not found".to_owned()).into_response(),
             };
             match s.store.get(&key).await {
                 Ok(Some(object)) => Binary {
@@ -5854,7 +5863,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     content_disposition: Some("inline".to_owned()),
                 }
                 .into_response(),
-                Ok(None) => GolError::NotFound("avatar not found".to_owned()).into_response(),
+                Ok(None) => RushError::NotFound("avatar not found".to_owned()).into_response(),
                 Err(error) => error.into_response(),
             }
         }
@@ -5868,7 +5877,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
                 Ok(scope) => scope, Err(error) => return error.into_response(),
             };
-            if !scope.contains(&id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            if !scope.contains(&id) { return RushError::NotFound("mailbox not found".to_owned()).into_response(); }
             if req.body().is_empty() || req.body().len() > 2 * 1024 * 1024 {
                 return settings_validation_response("avatar", "must be an image no larger than 2 MB");
             }
@@ -5889,16 +5898,16 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             if !valid { return settings_validation_response("avatar", "image contents do not match the selected type"); }
             let key = format!("mailbox-avatars/{id}.{extension}");
             if let Err(error) = s.store.put(&key, bytes.clone(), Some(mime)).await { return error.into_response(); }
-            let old = s.db.query_one("SELECT avatar_key, signature FROM mailbox_settings WHERE mailbox_id = ?", &[gol::db::SqlValue::from(id.as_str())]).await;
+            let old = s.db.query_one("SELECT avatar_key, signature FROM mailbox_settings WHERE mailbox_id = ?", &[rush::db::SqlValue::from(id.as_str())]).await;
             if let Ok(Some(row)) = old
                 && let Ok(Some(old_key)) = row.opt_text("avatar_key")
                 && old_key != key { let _ = s.store.delete(&old_key).await; }
             let updated = match s.db.execute("UPDATE mailbox_settings SET avatar_key = ?, updated_at = ? WHERE mailbox_id = ?", &[
-                gol::db::SqlValue::from(key.as_str()), gol::db::SqlValue::from(s.clock.now_unix()), gol::db::SqlValue::from(id.as_str()),
+                rush::db::SqlValue::from(key.as_str()), rush::db::SqlValue::from(s.clock.now_unix()), rush::db::SqlValue::from(id.as_str()),
             ]).await { Ok(updated) => updated, Err(error) => return error.into_response() };
             if updated == 0
                 && let Err(error) = s.db.execute("INSERT INTO mailbox_settings (mailbox_id, signature, sharing_enabled, trash_retention_days, updated_at, avatar_key) VALUES (?, '', 0, 30, ?, ?)", &[
-                    gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(s.clock.now_unix()), gol::db::SqlValue::from(key.as_str()),
+                    rush::db::SqlValue::from(id.as_str()), rush::db::SqlValue::from(s.clock.now_unix()), rush::db::SqlValue::from(key.as_str()),
                 ]).await { return error.into_response(); }
             audit_request(&s, &req, Some(&user.id), "settings.mailbox.avatar", Some(("mailbox", &id)), serde_json::json!({})).await;
             Json(serde_json::json!({ "avatar_url": format!("/api/settings/mailboxes/{id}/avatar") })).into_response()
@@ -5913,11 +5922,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
                 Ok(scope) => scope, Err(error) => return error.into_response(),
             };
-            if !scope.contains(&id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
-            if let Ok(Some(row)) = s.db.query_one("SELECT avatar_key FROM mailbox_settings WHERE mailbox_id = ?", &[gol::db::SqlValue::from(id.as_str())]).await
+            if !scope.contains(&id) { return RushError::NotFound("mailbox not found".to_owned()).into_response(); }
+            if let Ok(Some(row)) = s.db.query_one("SELECT avatar_key FROM mailbox_settings WHERE mailbox_id = ?", &[rush::db::SqlValue::from(id.as_str())]).await
                 && let Ok(Some(key)) = row.opt_text("avatar_key") { let _ = s.store.delete(&key).await; }
             match s.db.execute("UPDATE mailbox_settings SET avatar_key = NULL, updated_at = ? WHERE mailbox_id = ?", &[
-                gol::db::SqlValue::from(s.clock.now_unix()), gol::db::SqlValue::from(id.as_str()),
+                rush::db::SqlValue::from(s.clock.now_unix()), rush::db::SqlValue::from(id.as_str()),
             ]).await {
                 Ok(_) => {
                     audit_request(&s, &req, Some(&user.id), "settings.mailbox.avatar.delete", Some(("mailbox", &id)), serde_json::json!({})).await;
@@ -5940,22 +5949,22 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
                 Ok(scope) => scope, Err(error) => return error.into_response(),
             };
-            if !scope.contains(&id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            if !scope.contains(&id) { return RushError::NotFound("mailbox not found".to_owned()).into_response(); }
             let signature = sanitize_email_html(input.signature.trim(), false);
             if let Err(error) = s.db.execute("UPDATE mailboxes SET display_name = ? WHERE id = ?", &[
-                gol::db::SqlValue::from(input.display_name.trim()), gol::db::SqlValue::from(id.as_str()),
+                rush::db::SqlValue::from(input.display_name.trim()), rush::db::SqlValue::from(id.as_str()),
             ]).await { return error.into_response(); }
             let now = s.clock.now_unix();
             let updated = match s.db.execute(
                 "UPDATE mailbox_settings SET signature = ?, updated_at = ? WHERE mailbox_id = ?",
-                &[gol::db::SqlValue::from(signature.as_str()), gol::db::SqlValue::from(now), gol::db::SqlValue::from(id.as_str())],
+                &[rush::db::SqlValue::from(signature.as_str()), rush::db::SqlValue::from(now), rush::db::SqlValue::from(id.as_str())],
             ).await {
                 Ok(updated) => updated, Err(error) => return error.into_response(),
             };
             if updated == 0
                 && let Err(error) = s.db.execute(
                     "INSERT INTO mailbox_settings (mailbox_id, signature, sharing_enabled, trash_retention_days, updated_at, avatar_key) VALUES (?, ?, 0, 30, ?, NULL)",
-                    &[gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(signature.as_str()), gol::db::SqlValue::from(now)],
+                    &[rush::db::SqlValue::from(id.as_str()), rush::db::SqlValue::from(signature.as_str()), rush::db::SqlValue::from(now)],
                 ).await { return error.into_response(); }
             audit_request(&s, &req, Some(&user.id), "settings.mailbox.update", Some(("mailbox", &id)), serde_json::json!({})).await;
             Json(serde_json::json!({ "saved": true, "signature": signature })).into_response()
@@ -5970,10 +5979,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
                 Ok(scope) => scope, Err(error) => return error.into_response(),
             };
-            if !scope.contains(&id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            if !scope.contains(&id) { return RushError::NotFound("mailbox not found".to_owned()).into_response(); }
             match s.db.query(
                 "SELECT u.id, u.email, u.display_name, mm.permission FROM mailbox_members mm JOIN users u ON u.id = mm.user_id WHERE mm.mailbox_id = ? ORDER BY u.email",
-                &[gol::db::SqlValue::from(id.as_str())],
+                &[rush::db::SqlValue::from(id.as_str())],
             ).await {
                 Ok(rows) => Json(serde_json::json!({ "members": rows.into_iter().map(|row| serde_json::json!({
                     "id": row.text("id").unwrap_or_default(), "email": row.text("email").unwrap_or_default(),
@@ -5992,12 +6001,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let input: MailboxSharingInput = match req.json() { Ok(input) => input, Err(_) => return settings_validation_response("sharing", "invalid JSON payload") };
             let email = input.email.trim().to_ascii_lowercase();
             let permission = match input.permission.as_str() { "read_only" => "read_only", "full_access" => "full_access", _ => return settings_validation_response("permission", "must be read or write") };
-            if !gol::validation::is_valid_email(&email) { return settings_validation_response("email", "must be a valid email address"); }
+            if !rush::validation::is_valid_email(&email) { return settings_validation_response("email", "must be a valid email address"); }
             let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
                 Ok(scope) => scope, Err(error) => return error.into_response(),
             };
-            if !scope.contains(&id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
-            let member = match s.db.query_one("SELECT id FROM users WHERE email = ?", &[gol::db::SqlValue::from(email.as_str())]).await {
+            if !scope.contains(&id) { return RushError::NotFound("mailbox not found".to_owned()).into_response(); }
+            let member = match s.db.query_one("SELECT id FROM users WHERE email = ?", &[rush::db::SqlValue::from(email.as_str())]).await {
                 Ok(Some(member)) => member, Ok(None) => return settings_validation_response("email", "no account exists for this address"),
                 Err(error) => return error.into_response(),
             };
@@ -6005,16 +6014,16 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             if member_id == user.id { return settings_validation_response("email", "you already own this mailbox"); }
             let now = s.clock.now_unix();
             let exists = match s.db.query_one("SELECT user_id FROM mailbox_members WHERE mailbox_id = ? AND user_id = ?", &[
-                gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(member_id.as_str()),
+                rush::db::SqlValue::from(id.as_str()), rush::db::SqlValue::from(member_id.as_str()),
             ]).await { Ok(row) => row.is_some(), Err(error) => return error.into_response() };
             let result = if exists {
                 s.db.execute("UPDATE mailbox_members SET permission = ? WHERE mailbox_id = ? AND user_id = ?", &[
-                    gol::db::SqlValue::from(permission), gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(member_id.as_str()),
+                    rush::db::SqlValue::from(permission), rush::db::SqlValue::from(id.as_str()), rush::db::SqlValue::from(member_id.as_str()),
                 ]).await
             } else {
                 s.db.execute("INSERT INTO mailbox_members (mailbox_id, user_id, permission, created_at) VALUES (?, ?, ?, ?)", &[
-                    gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(member_id.as_str()),
-                    gol::db::SqlValue::from(permission), gol::db::SqlValue::from(now),
+                    rush::db::SqlValue::from(id.as_str()), rush::db::SqlValue::from(member_id.as_str()),
+                    rush::db::SqlValue::from(permission), rush::db::SqlValue::from(now),
                 ]).await
             };
             match result {
@@ -6038,20 +6047,20 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
                 Ok(scope) => scope, Err(error) => return error.into_response(),
             };
-            if !scope.contains(&id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            if !scope.contains(&id) { return RushError::NotFound("mailbox not found".to_owned()).into_response(); }
             if member_id == user.id { return settings_validation_response("user_id", "the mailbox owner cannot remove themselves"); }
-            let owner_count = match s.db.query_one("SELECT COUNT(*) AS count FROM mailbox_members WHERE mailbox_id = ? AND permission = 'full_access'", &[gol::db::SqlValue::from(id.as_str())]).await {
+            let owner_count = match s.db.query_one("SELECT COUNT(*) AS count FROM mailbox_members WHERE mailbox_id = ? AND permission = 'full_access'", &[rush::db::SqlValue::from(id.as_str())]).await {
                 Ok(Some(row)) => row.i64("count").unwrap_or(0), Ok(None) => 0, Err(error) => return error.into_response(),
             };
             let target = match s.db.query_one("SELECT permission FROM mailbox_members WHERE mailbox_id = ? AND user_id = ?", &[
-                gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(member_id.as_str()),
+                rush::db::SqlValue::from(id.as_str()), rush::db::SqlValue::from(member_id.as_str()),
             ]).await { Ok(row) => row, Err(error) => return error.into_response() };
-            let Some(target) = target else { return GolError::NotFound("member not found".to_owned()).into_response(); };
+            let Some(target) = target else { return RushError::NotFound("member not found".to_owned()).into_response(); };
             if target.text("permission").is_ok_and(|permission| permission == "full_access") && owner_count <= 1 {
                 return settings_validation_response("user_id", "at least one write-access member must remain");
             }
             match s.db.execute("DELETE FROM mailbox_members WHERE mailbox_id = ? AND user_id = ?", &[
-                gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(member_id.as_str()),
+                rush::db::SqlValue::from(id.as_str()), rush::db::SqlValue::from(member_id.as_str()),
             ]).await {
                 Ok(_) => {
                     audit_request(&s, &req, Some(&user.id), "settings.mailbox.unshare", Some(("mailbox", &id)), serde_json::json!({ "member_id": member_id })).await;
@@ -6075,7 +6084,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 "SELECT id, name, key_prefix, scopes, mailbox_ids, created_at, last_used_at, expires_at
                  FROM api_keys WHERE user_id = ? AND kind = 'personal' AND revoked_at IS NULL
                  ORDER BY created_at DESC",
-                &[gol::db::SqlValue::from(user.id.as_str())],
+                &[rush::db::SqlValue::from(user.id.as_str())],
             ).await {
                 Ok(rows) => {
                     let keys: Vec<serde_json::Value> = rows.into_iter().map(|row| serde_json::json!({
@@ -6156,10 +6165,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             let random = raw.trim_start_matches("mg_");
             let Some(prefix) = random.get(..8) else {
-                return GolError::Internal("could not generate API key".to_owned()).into_response();
+                return RushError::Internal("could not generate API key".to_owned()).into_response();
             };
             let Some(secret) = random.get(8..40) else {
-                return GolError::Internal("could not generate API key".to_owned()).into_response();
+                return RushError::Internal("could not generate API key".to_owned()).into_response();
             };
             let token = format!("mg_{prefix}_{secret}");
             let token_hash = password::hash_token_sha256(&token);
@@ -6174,15 +6183,15 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 "INSERT INTO api_keys (id, user_id, name, key_hash, key_prefix, kind, scopes, mailbox_ids, created_at, expires_at)
                  VALUES (?, ?, ?, ?, ?, 'personal', ?, ?, ?, ?)",
                 &[
-                    gol::db::SqlValue::from(id.as_str()),
-                    gol::db::SqlValue::from(user.id.as_str()),
-                    gol::db::SqlValue::from(name),
-                    gol::db::SqlValue::from(token_hash.as_str()),
-                    gol::db::SqlValue::from(prefix),
-                    gol::db::SqlValue::from(scope_text.as_str()),
-                    gol::db::SqlValue::from(mailbox_text.clone()),
-                    gol::db::SqlValue::from(s.clock.now_unix()),
-                    gol::db::SqlValue::from(expires_at),
+                    rush::db::SqlValue::from(id.as_str()),
+                    rush::db::SqlValue::from(user.id.as_str()),
+                    rush::db::SqlValue::from(name),
+                    rush::db::SqlValue::from(token_hash.as_str()),
+                    rush::db::SqlValue::from(prefix),
+                    rush::db::SqlValue::from(scope_text.as_str()),
+                    rush::db::SqlValue::from(mailbox_text.clone()),
+                    rush::db::SqlValue::from(s.clock.now_unix()),
+                    rush::db::SqlValue::from(expires_at),
                 ],
             ).await {
                 Ok(_) => {
@@ -6215,12 +6224,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             match s.db.execute(
                 "UPDATE api_keys SET revoked_at = ? WHERE id = ? AND user_id = ? AND kind = 'personal' AND revoked_at IS NULL",
                 &[
-                    gol::db::SqlValue::from(s.clock.now_unix()),
-                    gol::db::SqlValue::from(id.as_str()),
-                    gol::db::SqlValue::from(user.id.as_str()),
+                    rush::db::SqlValue::from(s.clock.now_unix()),
+                    rush::db::SqlValue::from(id.as_str()),
+                    rush::db::SqlValue::from(user.id.as_str()),
                 ],
             ).await {
-                Ok(0) => GolError::NotFound("API key not found".to_owned()).into_response(),
+                Ok(0) => RushError::NotFound("API key not found".to_owned()).into_response(),
                 Ok(_) => {
                     audit_request(&s, &req, Some(&user.id), "settings.api_key.revoke", Some(("api_key", &id)), serde_json::json!({})).await;
                     Json(serde_json::json!({ "revoked": true })).into_response()
@@ -6244,7 +6253,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     "SELECT id, name, key_prefix, created_at, last_used_at
                  FROM api_keys WHERE user_id = ? AND kind = 'device' AND revoked_at IS NULL
                  ORDER BY created_at DESC",
-                    &[gol::db::SqlValue::from(user.id.as_str())],
+                    &[rush::db::SqlValue::from(user.id.as_str())],
                 )
                 .await
             {
@@ -6293,10 +6302,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             let random = raw.trim_start_matches("mg_");
             let Some(prefix) = random.get(..8) else {
-                return GolError::Internal("could not generate app password".to_owned()).into_response();
+                return RushError::Internal("could not generate app password".to_owned()).into_response();
             };
             let Some(secret) = random.get(8..40) else {
-                return GolError::Internal("could not generate app password".to_owned()).into_response();
+                return RushError::Internal("could not generate app password".to_owned()).into_response();
             };
             let secret = format!("mg_{prefix}_{secret}");
             let token_hash = password::hash_token_sha256(&secret);
@@ -6309,12 +6318,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 "INSERT INTO api_keys (id, user_id, name, key_hash, key_prefix, kind, scopes, mailbox_ids, created_at)
                  VALUES (?, ?, ?, ?, ?, 'device', 'jmap', NULL, ?)",
                 &[
-                    gol::db::SqlValue::from(id.as_str()),
-                    gol::db::SqlValue::from(user.id.as_str()),
-                    gol::db::SqlValue::from(label),
-                    gol::db::SqlValue::from(token_hash.as_str()),
-                    gol::db::SqlValue::from(prefix),
-                    gol::db::SqlValue::from(now),
+                    rush::db::SqlValue::from(id.as_str()),
+                    rush::db::SqlValue::from(user.id.as_str()),
+                    rush::db::SqlValue::from(label),
+                    rush::db::SqlValue::from(token_hash.as_str()),
+                    rush::db::SqlValue::from(prefix),
+                    rush::db::SqlValue::from(now),
                 ],
             ).await {
                 return error.into_response();
@@ -6350,12 +6359,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             match s.db.execute(
                 "UPDATE api_keys SET revoked_at = ? WHERE id = ? AND user_id = ? AND kind = 'device' AND revoked_at IS NULL",
                 &[
-                    gol::db::SqlValue::from(s.clock.now_unix()),
-                    gol::db::SqlValue::from(id.as_str()),
-                    gol::db::SqlValue::from(user.id.as_str()),
+                    rush::db::SqlValue::from(s.clock.now_unix()),
+                    rush::db::SqlValue::from(id.as_str()),
+                    rush::db::SqlValue::from(user.id.as_str()),
                 ],
             ).await {
-                Ok(0) => GolError::NotFound("app password not found".to_owned()).into_response(),
+                Ok(0) => RushError::NotFound("app password not found".to_owned()).into_response(),
                 Ok(_) => {
                     audit_request(&s, &req, Some(&user.id), "settings.app_password.revoke", Some(("api_key", &id)), serde_json::json!({})).await;
                     Json(serde_json::json!({ "revoked": true })).into_response()
@@ -6424,7 +6433,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             if !scope.contains(&input.mailbox_id) {
-                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+                return RushError::NotFound("mailbox not found".to_owned()).into_response();
             }
             let name = input.name.trim();
             let slug = folder_slug(name);
@@ -6452,8 +6461,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .query_one(
                     "SELECT id FROM folders WHERE mailbox_id = ? AND slug = ?",
                     &[
-                        gol::db::SqlValue::from(input.mailbox_id.as_str()),
-                        gol::db::SqlValue::from(slug.as_str()),
+                        rush::db::SqlValue::from(input.mailbox_id.as_str()),
+                        rush::db::SqlValue::from(slug.as_str()),
                     ],
                 )
                 .await
@@ -6470,7 +6479,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .query_one(
                     "SELECT COALESCE(MAX(sort_order), 100) + 1 AS next_order
                      FROM folders WHERE mailbox_id = ? AND system_role IS NULL",
-                    &[gol::db::SqlValue::from(input.mailbox_id.as_str())],
+                    &[rush::db::SqlValue::from(input.mailbox_id.as_str())],
                 )
                 .await
             {
@@ -6489,12 +6498,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     "INSERT INTO folders (id, mailbox_id, slug, name, system_role, sort_order, color)
                      VALUES (?, ?, ?, ?, NULL, ?, ?)",
                     &[
-                        gol::db::SqlValue::from(id.as_str()),
-                        gol::db::SqlValue::from(input.mailbox_id.as_str()),
-                        gol::db::SqlValue::from(slug.as_str()),
-                        gol::db::SqlValue::from(name),
-                        gol::db::SqlValue::from(next_order),
-                        gol::db::SqlValue::from(input.color.as_deref()),
+                        rush::db::SqlValue::from(id.as_str()),
+                        rush::db::SqlValue::from(input.mailbox_id.as_str()),
+                        rush::db::SqlValue::from(slug.as_str()),
+                        rush::db::SqlValue::from(name),
+                        rush::db::SqlValue::from(next_order),
+                        rush::db::SqlValue::from(input.color.as_deref()),
                     ],
                 )
                 .await
@@ -6549,8 +6558,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         "SELECT mailbox_id, slug, name, system_role, color FROM folders
                          WHERE id = ? AND mailbox_id = ?",
                         &[
-                            gol::db::SqlValue::from(folder_id.as_str()),
-                            gol::db::SqlValue::from(mailbox_id.as_str()),
+                            rush::db::SqlValue::from(folder_id.as_str()),
+                            rush::db::SqlValue::from(mailbox_id.as_str()),
                         ],
                     )
                     .await
@@ -6570,7 +6579,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 }
             }
             let Some((mailbox_id, old_slug, old_name, system_role, old_color)) = current else {
-                return GolError::NotFound("folder not found".to_owned()).into_response();
+                return RushError::NotFound("folder not found".to_owned()).into_response();
             };
             if system_role.is_some() {
                 return validation_error("folder", "system folders cannot be changed")
@@ -6595,9 +6604,9 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .query_one(
                         "SELECT id FROM folders WHERE mailbox_id = ? AND slug = ? AND id <> ?",
                         &[
-                            gol::db::SqlValue::from(mailbox_id.as_str()),
-                            gol::db::SqlValue::from(slug.as_str()),
-                            gol::db::SqlValue::from(folder_id.as_str()),
+                            rush::db::SqlValue::from(mailbox_id.as_str()),
+                            rush::db::SqlValue::from(slug.as_str()),
+                            rush::db::SqlValue::from(folder_id.as_str()),
                         ],
                     )
                     .await
@@ -6616,11 +6625,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .execute(
                     "UPDATE folders SET slug = ?, name = ?, color = ? WHERE id = ? AND mailbox_id = ?",
                     &[
-                        gol::db::SqlValue::from(slug.as_str()),
-                        gol::db::SqlValue::from(name),
-                        gol::db::SqlValue::from(color),
-                        gol::db::SqlValue::from(folder_id.as_str()),
-                        gol::db::SqlValue::from(mailbox_id.as_str()),
+                        rush::db::SqlValue::from(slug.as_str()),
+                        rush::db::SqlValue::from(name),
+                        rush::db::SqlValue::from(color),
+                        rush::db::SqlValue::from(folder_id.as_str()),
+                        rush::db::SqlValue::from(mailbox_id.as_str()),
                     ],
                 )
                 .await
@@ -6668,8 +6677,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .query_one(
                         "SELECT mailbox_id, system_role FROM folders WHERE id = ? AND mailbox_id = ?",
                         &[
-                            gol::db::SqlValue::from(folder_id.as_str()),
-                            gol::db::SqlValue::from(mailbox_id.as_str()),
+                            rush::db::SqlValue::from(folder_id.as_str()),
+                            rush::db::SqlValue::from(mailbox_id.as_str()),
                         ],
                     )
                     .await
@@ -6686,7 +6695,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 }
             }
             let Some((mailbox_id, system_role)) = folder else {
-                return GolError::NotFound("folder not found".to_owned()).into_response();
+                return RushError::NotFound("folder not found".to_owned()).into_response();
             };
             if system_role.is_some() {
                 return validation_error("folder", "system folders cannot be deleted")
@@ -6696,13 +6705,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .db
                 .query_one(
                     "SELECT id FROM folders WHERE mailbox_id = ? AND system_role = 'inbox'",
-                    &[gol::db::SqlValue::from(mailbox_id.as_str())],
+                    &[rush::db::SqlValue::from(mailbox_id.as_str())],
                 )
                 .await
             {
                 Ok(Some(row)) => row.text("id").unwrap_or_default(),
                 Ok(None) => {
-                    return GolError::Internal("inbox folder missing".to_owned()).into_response();
+                    return RushError::Internal("inbox folder missing".to_owned()).into_response();
                 }
                 Err(error) => return error.into_response(),
             };
@@ -6711,8 +6720,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .execute(
                     "UPDATE messages SET folder_id = ? WHERE folder_id = ?",
                     &[
-                        gol::db::SqlValue::from(inbox.as_str()),
-                        gol::db::SqlValue::from(folder_id.as_str()),
+                        rush::db::SqlValue::from(inbox.as_str()),
+                        rush::db::SqlValue::from(folder_id.as_str()),
                     ],
                 )
                 .await
@@ -6724,8 +6733,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .execute(
                     "DELETE FROM folders WHERE id = ? AND mailbox_id = ?",
                     &[
-                        gol::db::SqlValue::from(folder_id.as_str()),
-                        gol::db::SqlValue::from(mailbox_id.as_str()),
+                        rush::db::SqlValue::from(folder_id.as_str()),
+                        rush::db::SqlValue::from(mailbox_id.as_str()),
                     ],
                 )
                 .await
@@ -6760,13 +6769,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             if !scope.contains(&input.mailbox_id) {
-                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+                return RushError::NotFound("mailbox not found".to_owned()).into_response();
             }
             let rows = match s
                 .db
                 .query(
                     "SELECT id FROM folders WHERE mailbox_id = ? AND system_role IS NULL",
-                    &[gol::db::SqlValue::from(input.mailbox_id.as_str())],
+                    &[rush::db::SqlValue::from(input.mailbox_id.as_str())],
                 )
                 .await
             {
@@ -6789,9 +6798,9 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .execute(
                         "UPDATE folders SET sort_order = ? WHERE id = ? AND mailbox_id = ? AND system_role IS NULL",
                         &[
-                            gol::db::SqlValue::from(order),
-                            gol::db::SqlValue::from(id.as_str()),
-                            gol::db::SqlValue::from(input.mailbox_id.as_str()),
+                            rush::db::SqlValue::from(order),
+                            rush::db::SqlValue::from(id.as_str()),
+                            rush::db::SqlValue::from(input.mailbox_id.as_str()),
                         ],
                     )
                     .await
@@ -6829,8 +6838,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .query_one(
                         "SELECT auth_results FROM messages WHERE id = ? AND mailbox_id = ?",
                         &[
-                            gol::db::SqlValue::from(id.as_str()),
-                            gol::db::SqlValue::from(mailbox_id.as_str()),
+                            rush::db::SqlValue::from(id.as_str()),
+                            rush::db::SqlValue::from(mailbox_id.as_str()),
                         ],
                     )
                     .await
@@ -6847,7 +6856,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     return Json(serde_json::json!({ "spam": parsed["spam"] })).into_response();
                 }
             }
-            GolError::NotFound("message not found".to_owned()).into_response()
+            RushError::NotFound("message not found".to_owned()).into_response()
         }
     })?;
 
@@ -6880,7 +6889,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     match set_thread_read(s.db.as_ref(), &scope, id, input.action == "read").await {
                         Ok(true) => {}
                         Ok(false) => {
-                            return GolError::NotFound("message not found".to_owned())
+                            return RushError::NotFound("message not found".to_owned())
                                 .into_response();
                         }
                         Err(error) => return error.into_response(),
@@ -6936,7 +6945,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let mailbox_ids: Vec<&str> = match input.mailbox_id.as_deref() {
                 Some(mailbox_id) if scope.contains(mailbox_id) => vec![mailbox_id],
                 Some(_) => {
-                    return GolError::NotFound("mailbox not found".to_owned()).into_response();
+                    return RushError::NotFound("mailbox not found".to_owned()).into_response();
                 }
                 None => scope.mailbox_ids().iter().map(String::as_str).collect(),
             };
@@ -6948,8 +6957,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         "SELECT m.id FROM messages m JOIN folders f ON f.id = m.folder_id
                          WHERE m.mailbox_id = ? AND f.system_role = ?",
                         &[
-                            gol::db::SqlValue::from(mailbox_id),
-                            gol::db::SqlValue::from(input.view.as_str()),
+                            rush::db::SqlValue::from(mailbox_id),
+                            rush::db::SqlValue::from(input.view.as_str()),
                         ],
                     )
                     .await
@@ -7157,7 +7166,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(e) => return e.into_response(),
             };
             if user.role != crate::access::UserRole::Admin {
-                return GolError::Forbidden("admin role required".to_owned()).into_response();
+                return RushError::Forbidden("admin role required".to_owned()).into_response();
             }
             let domain_id = match req.path_params().require("id") {
                 Ok(id) => id.to_owned(),
@@ -7177,12 +7186,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 content_type.as_str(),
                 "image/png" | "image/jpeg" | "image/jpg" | "image/webp" | "image/gif"
             ) {
-                return GolError::BadRequest("logo must be PNG, JPEG, WebP, or GIF".to_owned())
+                return RushError::BadRequest("logo must be PNG, JPEG, WebP, or GIF".to_owned())
                     .into_response();
             }
             let data = req.body().clone();
             if data.is_empty() || data.len() > 2 * 1024 * 1024 {
-                return GolError::BadRequest("logo must be between 1 B and 2 MB".to_owned())
+                return RushError::BadRequest("logo must be between 1 B and 2 MB".to_owned())
                     .into_response();
             }
             let key = format!("branding/{domain_id}/logo");
@@ -7196,7 +7205,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 app_name: existing
                     .as_ref()
                     .map(|b| b.app_name.clone())
-                    .unwrap_or_else(|| "mail-gol".to_owned()),
+                    .unwrap_or_else(|| "Mailer".to_owned()),
                 accent_color: existing
                     .as_ref()
                     .map(|b| b.accent_color.clone())
@@ -7245,7 +7254,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     append_header(&mut resp, header::CACHE_CONTROL, "public, max-age=3600");
                     resp
                 }
-                Ok(None) => GolError::NotFound("logo not found".to_owned()).into_response(),
+                Ok(None) => RushError::NotFound("logo not found".to_owned()).into_response(),
                 Err(e) => e.into_response(),
             }
         }
@@ -7310,7 +7319,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             let Some(index) = page.items.iter().position(|message| message.id == id) else {
-                return GolError::NotFound("message not found in this view".to_owned())
+                return RushError::NotFound("message not found in this view".to_owned())
                     .into_response();
             };
             Json(serde_json::json!({
@@ -7359,7 +7368,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .await
             {
                 Ok(Some(detail)) => Json(detail).into_response(),
-                Ok(None) => GolError::NotFound("message not found".to_owned()).into_response(),
+                Ok(None) => RushError::NotFound("message not found".to_owned()).into_response(),
                 Err(e) => e.into_response(),
             }
         }
@@ -7378,7 +7387,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let user = match authenticate(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
             let query: ExportQuery = req.query().unwrap_or_default();
             if query.format.as_deref().unwrap_or("mbox") != "mbox" {
-                return GolError::BadRequest("only mbox export is supported".to_owned()).into_response();
+                return RushError::BadRequest("only mbox export is supported".to_owned()).into_response();
             }
             let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly).await {
                 Ok(scope) => scope, Err(error) => return error.into_response(),
@@ -7386,14 +7395,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let Some(mailbox_id) = query.mailbox_id else {
                 return settings_validation_response("mailbox_id", "is required");
             };
-            if !scope.contains(&mailbox_id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            if !scope.contains(&mailbox_id) { return RushError::NotFound("mailbox not found".to_owned()).into_response(); }
             let mut output = Vec::new();
             let mut offset = 0_i64;
             loop {
                 let rows = match s.db.query(
                     "SELECT id, raw_storage_key, sender_name, sender_address, recipient_addresses, subject, body_text, received_at
                      FROM messages WHERE mailbox_id = ? ORDER BY received_at, id LIMIT 500 OFFSET ?",
-                    &[gol::db::SqlValue::from(mailbox_id.as_str()), gol::db::SqlValue::from(offset)],
+                    &[rush::db::SqlValue::from(mailbox_id.as_str()), rush::db::SqlValue::from(offset)],
                 ).await {
                     Ok(rows) => rows, Err(error) => return error.into_response(),
                 };
@@ -7432,7 +7441,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         row.text("body_text").unwrap_or_default(),
                     ).into_bytes()
                 };
-                output.extend_from_slice(b"From mail-gol-export\r\n");
+                output.extend_from_slice(b"From mailer-export\r\n");
                 output.extend_from_slice(&raw);
                 if !output.ends_with(b"\r\n") { output.extend_from_slice(b"\r\n"); }
                 output.extend_from_slice(b"\r\n");
@@ -7477,15 +7486,15 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(detail) => detail,
                 Err(error) => return error.into_response(),
             }) else {
-                return GolError::NotFound("message not found".to_owned()).into_response();
+                return RushError::NotFound("message not found".to_owned()).into_response();
             };
             let raw_key = match s
                 .db
                 .query_one(
                     "SELECT raw_storage_key FROM messages WHERE id = ? AND mailbox_id = ?",
                     &[
-                        gol::db::SqlValue::from(id.as_str()),
-                        gol::db::SqlValue::from(detail.summary.mailbox_id.as_str()),
+                        rush::db::SqlValue::from(id.as_str()),
+                        rush::db::SqlValue::from(detail.summary.mailbox_id.as_str()),
                     ],
                 )
                 .await
@@ -7503,7 +7512,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 match s.store.get(&key).await {
                     Ok(Some(object)) => object.bytes,
                     Ok(None) => {
-                        return GolError::NotFound("original message not found".to_owned())
+                        return RushError::NotFound("original message not found".to_owned())
                             .into_response();
                     }
                     Err(error) => return error.into_response(),
@@ -7560,7 +7569,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let detail = match get_message_detail(s.db.as_ref(), &scope, &id).await {
                 Ok(Some(detail)) => detail,
                 Ok(None) => {
-                    return GolError::NotFound("message not found".to_owned()).into_response();
+                    return RushError::NotFound("message not found".to_owned()).into_response();
                 }
                 Err(error) => return error.into_response(),
             };
@@ -7569,8 +7578,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .query_one(
                     "SELECT auth_results FROM messages WHERE id = ? AND mailbox_id = ?",
                     &[
-                        gol::db::SqlValue::from(id.as_str()),
-                        gol::db::SqlValue::from(detail.summary.mailbox_id.as_str()),
+                        rush::db::SqlValue::from(id.as_str()),
+                        rush::db::SqlValue::from(detail.summary.mailbox_id.as_str()),
                     ],
                 )
                 .await
@@ -7588,7 +7597,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     match serde_json::from_str::<serde_json::Value>(&json) {
                         Ok(result) => result,
                         Err(error) => {
-                            return GolError::Internal(format!(
+                            return RushError::Internal(format!(
                                 "invalid authentication results: {error}"
                             ))
                             .into_response();
@@ -7596,7 +7605,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     }
                 }
                 Ok(None) => {
-                    return GolError::NotFound("message not found".to_owned()).into_response();
+                    return RushError::NotFound("message not found".to_owned()).into_response();
                 }
                 Err(error) => return error.into_response(),
             };
@@ -7628,7 +7637,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(detail) => detail,
                 Err(error) => return error.into_response(),
             }) else {
-                return GolError::NotFound("message not found".to_owned()).into_response();
+                return RushError::NotFound("message not found".to_owned()).into_response();
             };
             let rows = match s
                 .db
@@ -7636,8 +7645,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     "SELECT id FROM messages WHERE mailbox_id = ? AND thread_id = ?
                      ORDER BY received_at ASC",
                     &[
-                        gol::db::SqlValue::from(detail.summary.mailbox_id.as_str()),
-                        gol::db::SqlValue::from(detail.summary.thread_id.as_str()),
+                        rush::db::SqlValue::from(detail.summary.mailbox_id.as_str()),
+                        rush::db::SqlValue::from(detail.summary.thread_id.as_str()),
                     ],
                 )
                 .await
@@ -7687,8 +7696,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .query_one(
                         "SELECT raw_storage_key FROM messages WHERE id = ? AND mailbox_id = ?",
                         &[
-                            gol::db::SqlValue::from(id.as_str()),
-                            gol::db::SqlValue::from(mailbox_id.as_str()),
+                            rush::db::SqlValue::from(id.as_str()),
+                            rush::db::SqlValue::from(mailbox_id.as_str()),
                         ],
                     )
                     .await
@@ -7697,7 +7706,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         let key = match row.opt_text("raw_storage_key") {
                             Ok(Some(key)) => key,
                             Ok(None) => {
-                                return GolError::BadRequest(
+                                return RushError::BadRequest(
                                     "unsubscribe header unavailable".to_owned(),
                                 )
                                 .into_response();
@@ -7707,8 +7716,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         raw_bytes = match s.store.get(&key).await {
                             Ok(Some(object)) => Some(object.bytes),
                             Ok(None) => {
-                                return GolError::NotFound("message source unavailable".to_owned())
-                                    .into_response();
+                                return RushError::NotFound(
+                                    "message source unavailable".to_owned(),
+                                )
+                                .into_response();
                             }
                             Err(error) => return error.into_response(),
                         };
@@ -7719,7 +7730,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 }
             }
             let Some(raw_bytes) = raw_bytes else {
-                return GolError::NotFound("message not found".to_owned()).into_response();
+                return RushError::NotFound("message not found".to_owned()).into_response();
             };
             let links = raw_message_header(&raw_bytes, "List-Unsubscribe")
                 .map(|value| unsubscribe_uris(&value))
@@ -7734,7 +7745,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 let uri = match url.parse::<http::Uri>() {
                     Ok(uri) => uri,
                     Err(_) => {
-                        return GolError::BadRequest("invalid unsubscribe URL".to_owned())
+                        return RushError::BadRequest("invalid unsubscribe URL".to_owned())
                             .into_response();
                     }
                 };
@@ -7745,7 +7756,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     || host.eq_ignore_ascii_case("localhost")
                     || host.parse::<std::net::IpAddr>().is_ok()
                 {
-                    return GolError::BadRequest("unsafe unsubscribe URL".to_owned())
+                    return RushError::BadRequest("unsafe unsubscribe URL".to_owned())
                         .into_response();
                 }
                 return match s
@@ -7764,7 +7775,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Ok(response) if (200..300).contains(&response.status) => {
                         Json(serde_json::json!({"ok":true})).into_response()
                     }
-                    Ok(_) => GolError::BadRequest("unsubscribe request was rejected".to_owned())
+                    Ok(_) => RushError::BadRequest("unsubscribe request was rejected".to_owned())
                         .into_response(),
                     Err(error) => error.into_response(),
                 };
@@ -7775,7 +7786,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             {
                 return Json(serde_json::json!({"mailto":mailto})).into_response();
             }
-            GolError::BadRequest("no supported unsubscribe method".to_owned()).into_response()
+            RushError::BadRequest("no supported unsubscribe method".to_owned()).into_response()
         }
     })?;
 
@@ -7821,7 +7832,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     }
                     Json(serde_json::json!({ "updated": true })).into_response()
                 }
-                Ok(false) => GolError::NotFound("message not found".to_owned()).into_response(),
+                Ok(false) => RushError::NotFound("message not found".to_owned()).into_response(),
                 Err(e) => e.into_response(),
             }
         }
@@ -7862,7 +7873,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     }
                     Json(serde_json::json!({ "updated": true })).into_response()
                 }
-                Ok(false) => GolError::NotFound("message not found".to_owned()).into_response(),
+                Ok(false) => RushError::NotFound("message not found".to_owned()).into_response(),
                 Err(e) => e.into_response(),
             }
         }
@@ -7903,7 +7914,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     }
                     Json(serde_json::json!({ "moved": true })).into_response()
                 }
-                Ok(false) => GolError::NotFound("message or target folder not found".to_owned())
+                Ok(false) => RushError::NotFound("message or target folder not found".to_owned())
                     .into_response(),
                 Err(e) => e.into_response(),
             }
@@ -7944,10 +7955,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(r) => r,
                 Err(e) => return e.into_response(),
             }) else {
-                return GolError::NotFound("attachment not found".to_owned()).into_response();
+                return RushError::NotFound("attachment not found".to_owned()).into_response();
             };
-            if record.meta.content_type == "application/x-mail-gol-blocked" {
-                return GolError::Forbidden("attachment blocked by workspace policy".to_owned())
+            if record.meta.content_type == "application/x-mailer-blocked" {
+                return RushError::Forbidden("attachment blocked by workspace policy".to_owned())
                     .into_response();
             }
             match s.store.get(&record.storage_key).await {
@@ -7967,7 +7978,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .into_response()
                 }
                 Ok(None) => {
-                    GolError::NotFound("attachment object missing".to_owned()).into_response()
+                    RushError::NotFound("attachment object missing".to_owned()).into_response()
                 }
                 Err(e) => e.into_response(),
             }
@@ -8181,7 +8192,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     ))
                     .into_response()
                 }
-                Ok(None) => GolError::NotFound("message not found".to_owned()).into_response(),
+                Ok(None) => RushError::NotFound("message not found".to_owned()).into_response(),
                 Err(e) => e.into_response(),
             }
         }
@@ -8201,7 +8212,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .query(
                     "SELECT id, name, subject, body_html, body_text, created_at, updated_at
                      FROM email_templates WHERE user_id = ? ORDER BY name",
-                    &[gol::db::SqlValue::from(user.id.as_str())],
+                    &[rush::db::SqlValue::from(user.id.as_str())],
                 )
                 .await
             {
@@ -8246,7 +8257,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             let name = input.name.trim();
             if name.is_empty() {
-                return GolError::BadRequest("template name is required".to_owned())
+                return RushError::BadRequest("template name is required".to_owned())
                     .into_response();
             }
             let id = match password::generate_opaque_token("tmpl") {
@@ -8262,14 +8273,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                      (id, user_id, name, subject, body_html, body_text, created_at, updated_at)
                      VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                     &[
-                        gol::db::SqlValue::from(id.as_str()),
-                        gol::db::SqlValue::from(user.id.as_str()),
-                        gol::db::SqlValue::from(name),
-                        gol::db::SqlValue::from(input.subject.as_str()),
-                        gol::db::SqlValue::from(body_html.as_str()),
-                        gol::db::SqlValue::from(input.body_text.as_str()),
-                        gol::db::SqlValue::from(now),
-                        gol::db::SqlValue::from(now),
+                        rush::db::SqlValue::from(id.as_str()),
+                        rush::db::SqlValue::from(user.id.as_str()),
+                        rush::db::SqlValue::from(name),
+                        rush::db::SqlValue::from(input.subject.as_str()),
+                        rush::db::SqlValue::from(body_html.as_str()),
+                        rush::db::SqlValue::from(input.body_text.as_str()),
+                        rush::db::SqlValue::from(now),
+                        rush::db::SqlValue::from(now),
                     ],
                 )
                 .await
@@ -8303,7 +8314,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             let name = input.name.trim();
             if name.is_empty() {
-                return GolError::BadRequest("template name is required".to_owned())
+                return RushError::BadRequest("template name is required".to_owned())
                     .into_response();
             }
             let body_html = sanitize_email_html(&input.body_html, false);
@@ -8313,19 +8324,19 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     "UPDATE email_templates SET name = ?, subject = ?, body_html = ?,
                      body_text = ?, updated_at = ? WHERE id = ? AND user_id = ?",
                     &[
-                        gol::db::SqlValue::from(name),
-                        gol::db::SqlValue::from(input.subject.as_str()),
-                        gol::db::SqlValue::from(body_html.as_str()),
-                        gol::db::SqlValue::from(input.body_text.as_str()),
-                        gol::db::SqlValue::from(s.clock.now_unix()),
-                        gol::db::SqlValue::from(id.as_str()),
-                        gol::db::SqlValue::from(user.id.as_str()),
+                        rush::db::SqlValue::from(name),
+                        rush::db::SqlValue::from(input.subject.as_str()),
+                        rush::db::SqlValue::from(body_html.as_str()),
+                        rush::db::SqlValue::from(input.body_text.as_str()),
+                        rush::db::SqlValue::from(s.clock.now_unix()),
+                        rush::db::SqlValue::from(id.as_str()),
+                        rush::db::SqlValue::from(user.id.as_str()),
                     ],
                 )
                 .await
             {
                 Ok(1) => Json(serde_json::json!({"updated":true})).into_response(),
-                Ok(_) => GolError::NotFound("template not found".to_owned()).into_response(),
+                Ok(_) => RushError::NotFound("template not found".to_owned()).into_response(),
                 Err(error) => error.into_response(),
             }
         }
@@ -8348,14 +8359,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .execute(
                     "DELETE FROM email_templates WHERE id = ? AND user_id = ?",
                     &[
-                        gol::db::SqlValue::from(id.as_str()),
-                        gol::db::SqlValue::from(user.id.as_str()),
+                        rush::db::SqlValue::from(id.as_str()),
+                        rush::db::SqlValue::from(user.id.as_str()),
                     ],
                 )
                 .await
             {
                 Ok(1) => Json(serde_json::json!({"deleted":true})).into_response(),
-                Ok(_) => GolError::NotFound("template not found".to_owned()).into_response(),
+                Ok(_) => RushError::NotFound("template not found".to_owned()).into_response(),
                 Err(error) => error.into_response(),
             }
         }
@@ -8385,17 +8396,17 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             if scope.mailbox_ids().is_empty() {
-                return GolError::NotFound("draft not found".to_owned()).into_response();
+                return RushError::NotFound("draft not found".to_owned()).into_response();
             }
             let placeholders = std::iter::repeat_n("?", scope.mailbox_ids().len())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let mut params = vec![gol::db::SqlValue::from(id.as_str())];
+            let mut params = vec![rush::db::SqlValue::from(id.as_str())];
             params.extend(
                 scope
                     .mailbox_ids()
                     .iter()
-                    .map(|mailbox_id| gol::db::SqlValue::from(mailbox_id.as_str())),
+                    .map(|mailbox_id| rush::db::SqlValue::from(mailbox_id.as_str())),
             );
             let sql = format!(
                 "SELECT id, mailbox_id, recipient_addresses, cc_addresses, bcc_addresses,
@@ -8406,7 +8417,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let row = match s.db.query_one(&sql, &params).await {
                 Ok(Some(row)) => row,
                 Ok(None) => {
-                    return GolError::NotFound("draft not found".to_owned()).into_response();
+                    return RushError::NotFound("draft not found".to_owned()).into_response();
                 }
                 Err(error) => return error.into_response(),
             };
@@ -8415,7 +8426,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .query(
                     "SELECT filename, content_type, content_id, storage_key
                  FROM attachments WHERE message_id = ? ORDER BY created_at, id",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 )
                 .await
             {
@@ -8431,7 +8442,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 let object = match s.store.get(&key).await {
                     Ok(Some(object)) => object,
                     Ok(None) => {
-                        return GolError::NotFound("draft attachment not found".to_owned())
+                        return RushError::NotFound("draft attachment not found".to_owned())
                             .into_response();
                     }
                     Err(error) => return error.into_response(),
@@ -8584,7 +8595,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             match delete_draft(s.db.as_ref(), s.store.as_ref(), &send_scope, &draft_id).await {
                 Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),
-                Ok(false) => GolError::NotFound("draft not found".to_owned()).into_response(),
+                Ok(false) => RushError::NotFound("draft not found".to_owned()).into_response(),
                 Err(e) => e.into_response(),
             }
         }
@@ -8641,13 +8652,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             if let Some(alias_id) = alias_id.as_deref() {
                 let alias_mailbox = match s.db.query_one(
                     "SELECT mailbox_id FROM mailbox_aliases WHERE id = ?",
-                    &[gol::db::SqlValue::from(alias_id)],
+                    &[rush::db::SqlValue::from(alias_id)],
                 ).await {
                     Ok(Some(row)) => match row.text("mailbox_id") {
                         Ok(mailbox_id) if send_scope.contains(&mailbox_id) => mailbox_id,
-                        _ => return GolError::NotFound("mailbox alias not found".to_owned()).into_response(),
+                        _ => return RushError::NotFound("mailbox alias not found".to_owned()).into_response(),
                     },
-                    Ok(None) => return GolError::NotFound("mailbox alias not found".to_owned()).into_response(),
+                    Ok(None) => return RushError::NotFound("mailbox alias not found".to_owned()).into_response(),
                     Err(error) => return error.into_response(),
                 };
                 input.mailbox_id = alias_mailbox;
@@ -8691,9 +8702,9 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         if let Err(error) = s.db.execute(
                             "UPDATE outbound_jobs SET next_attempt_at = ?, updated_at = ? WHERE message_id = ? AND status = 'queued'",
                             &[
-                                gol::db::SqlValue::from(dispatch_at),
-                                gol::db::SqlValue::from(now),
-                                gol::db::SqlValue::from(res.id.as_str()),
+                                rush::db::SqlValue::from(dispatch_at),
+                                rush::db::SqlValue::from(now),
+                                rush::db::SqlValue::from(res.id.as_str()),
                             ],
                         ).await {
                             return error.into_response();
@@ -8704,7 +8715,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                                      SELECT scheduled.id FROM folders scheduled
                                      WHERE scheduled.mailbox_id = messages.mailbox_id AND scheduled.slug = 'scheduled'
                                  ) WHERE id = ?",
-                                &[gol::db::SqlValue::from(res.id.as_str())],
+                                &[rush::db::SqlValue::from(res.id.as_str())],
                             ).await
                         {
                             return error.into_response();
@@ -8772,10 +8783,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let row = match s.db.query_one(
                 "SELECT m.mailbox_id, j.status, j.next_attempt_at
                  FROM messages m JOIN outbound_jobs j ON j.message_id = m.id WHERE m.id = ?",
-                &[gol::db::SqlValue::from(id.as_str())],
+                &[rush::db::SqlValue::from(id.as_str())],
             ).await {
                 Ok(Some(row)) => row,
-                Ok(None) => return GolError::NotFound("outbound job not found".to_owned()).into_response(),
+                Ok(None) => return RushError::NotFound("outbound job not found".to_owned()).into_response(),
                 Err(error) => return error.into_response(),
             };
             let mailbox_id = match row.text("mailbox_id") {
@@ -8788,23 +8799,23 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             let undo_until = match row.opt_i64("next_attempt_at") {
                 Ok(Some(until)) => until,
-                Ok(None) => return GolError::BadRequest("message is no longer undoable".to_owned()).into_response(),
+                Ok(None) => return RushError::BadRequest("message is no longer undoable".to_owned()).into_response(),
                 Err(error) => return error.into_response(),
             };
             let now = s.clock.now_unix();
             if !scope.contains(&mailbox_id) {
-                return GolError::NotFound("outbound job not found".to_owned()).into_response();
+                return RushError::NotFound("outbound job not found".to_owned()).into_response();
             }
             if status != "queued" || undo_until <= now {
-                return GolError::BadRequest("message is no longer undoable".to_owned()).into_response();
+                return RushError::BadRequest("message is no longer undoable".to_owned()).into_response();
             }
             match s.db.execute(
                 "UPDATE outbound_jobs SET status = 'cancelled', next_attempt_at = NULL, updated_at = ?
                  WHERE message_id = ? AND status = 'queued' AND next_attempt_at > ?",
                 &[
-                    gol::db::SqlValue::from(now),
-                    gol::db::SqlValue::from(id.as_str()),
-                    gol::db::SqlValue::from(now),
+                    rush::db::SqlValue::from(now),
+                    rush::db::SqlValue::from(id.as_str()),
+                    rush::db::SqlValue::from(now),
                 ],
             ).await {
                 Ok(1) => {
@@ -8813,13 +8824,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                              SELECT drafts.id FROM folders drafts
                              WHERE drafts.mailbox_id = messages.mailbox_id AND drafts.slug = 'drafts'
                          ) WHERE id = ?",
-                        &[gol::db::SqlValue::from(id.as_str())],
+                        &[rush::db::SqlValue::from(id.as_str())],
                     ).await {
                         return error.into_response();
                     }
                     Json(serde_json::json!({"cancelled":true,"id":id})).into_response()
                 }
-                Ok(_) => GolError::BadRequest("message is no longer undoable".to_owned()).into_response(),
+                Ok(_) => RushError::BadRequest("message is no longer undoable".to_owned()).into_response(),
                 Err(error) => error.into_response(),
             }
         }
@@ -8873,7 +8884,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     response
                 }
                 Ok(false) => {
-                    GolError::NotFound("outbound message not found".to_owned()).into_response()
+                    RushError::NotFound("outbound message not found".to_owned()).into_response()
                 }
                 Err(error) => error.into_response(),
             }
@@ -8959,12 +8970,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 let placeholders = std::iter::repeat_n("?", scope.mailbox_ids().len())
                     .collect::<Vec<_>>()
                     .join(", ");
-                let mut params: Vec<gol::db::SqlValue> = scope
+                let mut params: Vec<rush::db::SqlValue> = scope
                     .mailbox_ids()
                     .iter()
-                    .map(|id| gol::db::SqlValue::from(id.as_str()))
+                    .map(|id| rush::db::SqlValue::from(id.as_str()))
                     .collect();
-                params.push(gol::db::SqlValue::from(eq.since));
+                params.push(rush::db::SqlValue::from(eq.since));
                 match s
                     .db
                     .query(
@@ -8986,7 +8997,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                             let payload = match serde_json::from_str(&payload_json) {
                                 Ok(payload) => payload,
                                 Err(error) => {
-                                    return GolError::Internal(format!(
+                                    return RushError::Internal(format!(
                                         "stored realtime event is invalid: {error}"
                                     ))
                                     .into_response();
@@ -9143,7 +9154,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let form: ComposeForm = match req.form() {
                 Ok(f) => f,
                 Err(_) => {
-                    return GolError::BadRequest("invalid compose form".to_owned()).into_response();
+                    return RushError::BadRequest("invalid compose form".to_owned())
+                        .into_response();
                 }
             };
             let send_scope = match resolve_mailbox_scope(
@@ -9165,19 +9177,19 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .db
                     .query_one(
                         "SELECT mailbox_id FROM mailbox_aliases WHERE id = ?",
-                        &[gol::db::SqlValue::from(alias_id)],
+                        &[rush::db::SqlValue::from(alias_id)],
                     )
                     .await
                 {
                     Ok(Some(row)) => match row.text("mailbox_id") {
                         Ok(id) if send_scope.contains(&id) => id,
                         _ => {
-                            return GolError::NotFound("mailbox alias not found".to_owned())
+                            return RushError::NotFound("mailbox alias not found".to_owned())
                                 .into_response();
                         }
                     },
                     Ok(None) => {
-                        return GolError::NotFound("mailbox alias not found".to_owned())
+                        return RushError::NotFound("mailbox alias not found".to_owned())
                             .into_response();
                     }
                     Err(error) => return error.into_response(),
@@ -9309,7 +9321,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let mut params = Vec::new();
             if let Some(role) = query.role.as_deref().filter(|role| matches!(*role, "admin" | "member")) {
                 predicates.push("role = ?");
-                params.push(gol::db::SqlValue::from(role));
+                params.push(rush::db::SqlValue::from(role));
             }
             match query.status.as_deref() {
                 Some("enabled") => predicates.push("disabled = FALSE AND deleted_at IS NULL"),
@@ -9320,8 +9332,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             if let Some(search) = query.search.as_deref().filter(|value| !value.trim().is_empty()) {
                 predicates.push("(lower(email) LIKE ? OR lower(display_name) LIKE ?)");
                 let pattern = format!("%{}%", search.trim().to_ascii_lowercase());
-                params.push(gol::db::SqlValue::from(pattern.as_str()));
-                params.push(gol::db::SqlValue::from(pattern.as_str()));
+                params.push(rush::db::SqlValue::from(pattern.as_str()));
+                params.push(rush::db::SqlValue::from(pattern.as_str()));
             }
             let where_clause = if predicates.is_empty() {
                 String::new()
@@ -9364,7 +9376,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             match s.db.query_one(
                 "SELECT id, email, display_name, role, disabled, deleted_at, is_primary, permissions, reset_email
                  FROM users WHERE id = ?",
-                &[gol::db::SqlValue::from(id.as_str())],
+                &[rush::db::SqlValue::from(id.as_str())],
             ).await {
                 Ok(Some(row)) => Json(serde_json::json!({
                     "account": {
@@ -9379,7 +9391,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         "reset_email": row.opt_text("reset_email").unwrap_or(None),
                     }
                 })).into_response(),
-                Ok(None) => GolError::NotFound("account not found".to_owned()).into_response(),
+                Ok(None) => RushError::NotFound("account not found".to_owned()).into_response(),
                 Err(error) => error.into_response(),
             }
         }
@@ -9402,17 +9414,17 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             if input.display_name.trim().is_empty()
                 || input.display_name.len() > 120
-                || !gol::validation::is_valid_email(&input.email)
+                || !rush::validation::is_valid_email(&input.email)
                 || !matches!(input.role.as_str(), "admin" | "member")
             {
                 return settings_validation_response("profile", "check name, email and role");
             }
             let primary = match s.db.query_one(
                 "SELECT is_primary FROM users WHERE id = ? AND deleted_at IS NULL",
-                &[gol::db::SqlValue::from(id.as_str())],
+                &[rush::db::SqlValue::from(id.as_str())],
             ).await {
                 Ok(Some(row)) => row.bool("is_primary").unwrap_or(false),
-                Ok(None) => return GolError::NotFound("account not found".to_owned()).into_response(),
+                Ok(None) => return RushError::NotFound("account not found".to_owned()).into_response(),
                 Err(error) => return error.into_response(),
             };
             if primary && input.role != "admin" {
@@ -9421,10 +9433,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             match s.db.execute(
                 "UPDATE users SET display_name = ?, email = ?, role = ? WHERE id = ? AND deleted_at IS NULL",
                 &[
-                    gol::db::SqlValue::from(input.display_name.trim()),
-                    gol::db::SqlValue::from(input.email.trim().to_ascii_lowercase()),
-                    gol::db::SqlValue::from(input.role.as_str()),
-                    gol::db::SqlValue::from(id.as_str()),
+                    rush::db::SqlValue::from(input.display_name.trim()),
+                    rush::db::SqlValue::from(input.email.trim().to_ascii_lowercase()),
+                    rush::db::SqlValue::from(input.role.as_str()),
+                    rush::db::SqlValue::from(id.as_str()),
                 ],
             ).await {
                 Ok(_) => {
@@ -9455,18 +9467,18 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .db
                 .query_one(
                     "SELECT is_primary, deleted_at FROM users WHERE id = ?",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 )
                 .await
             {
                 Ok(Some(row)) => row,
                 Ok(None) => {
-                    return GolError::NotFound("account not found".to_owned()).into_response();
+                    return RushError::NotFound("account not found".to_owned()).into_response();
                 }
                 Err(error) => return error.into_response(),
             };
             if row.opt_i64("deleted_at").unwrap_or(None).is_some() {
-                return GolError::NotFound("account not found".to_owned()).into_response();
+                return RushError::NotFound("account not found".to_owned()).into_response();
             }
             if input.disabled && row.bool("is_primary").unwrap_or(false) {
                 return settings_validation_response(
@@ -9478,8 +9490,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 s.db.execute(
                     "UPDATE users SET disabled = ? WHERE id = ?",
                     &[
-                        gol::db::SqlValue::from(input.disabled),
-                        gol::db::SqlValue::from(id.as_str()),
+                        rush::db::SqlValue::from(input.disabled),
+                        rush::db::SqlValue::from(id.as_str()),
                     ],
                 )
                 .await
@@ -9490,7 +9502,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 let _ =
                     s.db.execute(
                         "DELETE FROM sessions WHERE user_id = ?",
-                        &[gol::db::SqlValue::from(id.as_str())],
+                        &[rush::db::SqlValue::from(id.as_str())],
                     )
                     .await;
             }
@@ -9515,13 +9527,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             if actor.id == id { return settings_validation_response("account", "cannot delete your own account"); }
             let deleted = match s.db.execute(
                 "UPDATE users SET deleted_at = ?, disabled = TRUE WHERE id = ? AND is_primary = FALSE AND deleted_at IS NULL",
-                &[gol::db::SqlValue::from(s.clock.now_unix()), gol::db::SqlValue::from(id.as_str())],
+                &[rush::db::SqlValue::from(s.clock.now_unix()), rush::db::SqlValue::from(id.as_str())],
             ).await {
                 Ok(count) => count > 0,
                 Err(error) => return error.into_response(),
             };
-            if !deleted { return GolError::NotFound("account not found or protected".to_owned()).into_response(); }
-            let _ = s.db.execute("DELETE FROM sessions WHERE user_id = ?", &[gol::db::SqlValue::from(id.as_str())]).await;
+            if !deleted { return RushError::NotFound("account not found or protected".to_owned()).into_response(); }
+            let _ = s.db.execute("DELETE FROM sessions WHERE user_id = ?", &[rush::db::SqlValue::from(id.as_str())]).await;
             audit_request(&s, &req, Some(&actor.id), "admin.account.delete", Some(("user", &id)), serde_json::json!({})).await;
             Json(serde_json::json!({ "deleted": true })).into_response()
         }
@@ -9532,8 +9544,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         async move {
             let actor = match authenticate_admin(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
             let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
-            match s.db.execute("UPDATE users SET deleted_at = NULL, disabled = FALSE WHERE id = ? AND deleted_at IS NOT NULL", &[gol::db::SqlValue::from(id.as_str())]).await {
-                Ok(0) => return GolError::NotFound("deleted account not found".to_owned()).into_response(),
+            match s.db.execute("UPDATE users SET deleted_at = NULL, disabled = FALSE WHERE id = ? AND deleted_at IS NOT NULL", &[rush::db::SqlValue::from(id.as_str())]).await {
+                Ok(0) => return RushError::NotFound("deleted account not found".to_owned()).into_response(),
                 Ok(_) => {}
                 Err(error) => return error.into_response(),
             }
@@ -9572,20 +9584,22 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .execute(
                     "UPDATE users SET password_hash = ? WHERE id = ? AND deleted_at IS NULL",
                     &[
-                        gol::db::SqlValue::from(hash.as_str()),
-                        gol::db::SqlValue::from(id.as_str()),
+                        rush::db::SqlValue::from(hash.as_str()),
+                        rush::db::SqlValue::from(id.as_str()),
                     ],
                 )
                 .await
             {
-                Ok(0) => return GolError::NotFound("account not found".to_owned()).into_response(),
+                Ok(0) => {
+                    return RushError::NotFound("account not found".to_owned()).into_response();
+                }
                 Ok(_) => {}
                 Err(error) => return error.into_response(),
             }
             let _ =
                 s.db.execute(
                     "DELETE FROM sessions WHERE user_id = ?",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 )
                 .await;
             audit_request(
@@ -9650,13 +9664,15 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .execute(
                     "UPDATE users SET permissions = ? WHERE id = ? AND deleted_at IS NULL",
                     &[
-                        gol::db::SqlValue::from(permissions.as_str()),
-                        gol::db::SqlValue::from(id.as_str()),
+                        rush::db::SqlValue::from(permissions.as_str()),
+                        rush::db::SqlValue::from(id.as_str()),
                     ],
                 )
                 .await
             {
-                Ok(0) => return GolError::NotFound("account not found".to_owned()).into_response(),
+                Ok(0) => {
+                    return RushError::NotFound("account not found".to_owned()).into_response();
+                }
                 Ok(_) => {}
                 Err(error) => return error.into_response(),
             }
@@ -9680,7 +9696,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
             match s.db.query(
                 "SELECT m.id, m.address, mm.permission FROM mailbox_members mm JOIN mailboxes m ON m.id = mm.mailbox_id WHERE mm.user_id = ? ORDER BY m.address",
-                &[gol::db::SqlValue::from(id.as_str())],
+                &[rush::db::SqlValue::from(id.as_str())],
             ).await {
                 Ok(rows) => Json(serde_json::json!({ "mailboxes": rows.iter().map(|row| serde_json::json!({
                     "id": row.text("id").unwrap_or_default(),
@@ -9768,7 +9784,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         Json(serde_json::json!({ "revoked": true })).into_response()
                     }
                     Ok(false) => {
-                        GolError::NotFound("mailbox access not found".to_owned()).into_response()
+                        RushError::NotFound("mailbox access not found".to_owned()).into_response()
                     }
                     Err(error) => error.into_response(),
                 }
@@ -9781,20 +9797,20 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         async move {
             let actor = match authenticate_admin(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
             let input: AdminPrimaryTransferInput = match req.json() { Ok(input) => input, Err(_) => return settings_validation_response("user_id", "is required") };
-            let primary = match s.db.query_one("SELECT is_primary FROM users WHERE id = ?", &[gol::db::SqlValue::from(actor.id.as_str())]).await {
+            let primary = match s.db.query_one("SELECT is_primary FROM users WHERE id = ?", &[rush::db::SqlValue::from(actor.id.as_str())]).await {
                 Ok(Some(row)) => row.bool("is_primary").unwrap_or(false),
                 Ok(None) => false,
                 Err(error) => return error.into_response(),
             };
-            if !primary { return GolError::Forbidden("only the primary admin may transfer ownership".to_owned()).into_response(); }
-            let target = match s.db.query_one("SELECT id FROM users WHERE id = ? AND role = 'admin' AND disabled = FALSE AND deleted_at IS NULL", &[gol::db::SqlValue::from(input.user_id.as_str())]).await {
+            if !primary { return RushError::Forbidden("only the primary admin may transfer ownership".to_owned()).into_response(); }
+            let target = match s.db.query_one("SELECT id FROM users WHERE id = ? AND role = 'admin' AND disabled = FALSE AND deleted_at IS NULL", &[rush::db::SqlValue::from(input.user_id.as_str())]).await {
                 Ok(Some(row)) => row,
                 Ok(None) => return settings_validation_response("user_id", "must be an active administrator"),
                 Err(error) => return error.into_response(),
             };
             let target_id = target.text("id").unwrap_or_default();
-            if let Err(error) = s.db.execute("UPDATE users SET is_primary = FALSE WHERE id = ?", &[gol::db::SqlValue::from(actor.id.as_str())]).await { return error.into_response(); }
-            if let Err(error) = s.db.execute("UPDATE users SET is_primary = TRUE WHERE id = ?", &[gol::db::SqlValue::from(target_id.as_str())]).await { return error.into_response(); }
+            if let Err(error) = s.db.execute("UPDATE users SET is_primary = FALSE WHERE id = ?", &[rush::db::SqlValue::from(actor.id.as_str())]).await { return error.into_response(); }
+            if let Err(error) = s.db.execute("UPDATE users SET is_primary = TRUE WHERE id = ?", &[rush::db::SqlValue::from(target_id.as_str())]).await { return error.into_response(); }
             audit_request(&s, &req, Some(&actor.id), "admin.account.primary.transfer", Some(("user", &target_id)), serde_json::json!({})).await;
             Json(serde_json::json!({ "transferred": true, "user_id": target_id })).into_response()
         }
@@ -9840,19 +9856,19 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
             let Some(mailbox) = (match s.db.query_one(
                 "SELECT id, address, display_name, domain_id, is_shared, catch_all FROM mailboxes WHERE id = ?",
-                &[gol::db::SqlValue::from(id.as_str())],
+                &[rush::db::SqlValue::from(id.as_str())],
             ).await { Ok(row) => row, Err(error) => return error.into_response() }) else {
-                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+                return RushError::NotFound("mailbox not found".to_owned()).into_response();
             };
             let aliases = match s.db.query(
                 "SELECT id, address, display_name FROM mailbox_aliases WHERE mailbox_id = ? ORDER BY address",
-                &[gol::db::SqlValue::from(id.as_str())],
+                &[rush::db::SqlValue::from(id.as_str())],
             ).await { Ok(rows) => rows, Err(error) => return error.into_response() };
             let members = match s.db.query(
                 "SELECT u.id AS user_id, u.email, mm.permission FROM mailbox_members mm
                  JOIN users u ON u.id = mm.user_id WHERE mm.mailbox_id = ? AND u.deleted_at IS NULL
                  ORDER BY u.email",
-                &[gol::db::SqlValue::from(id.as_str())],
+                &[rush::db::SqlValue::from(id.as_str())],
             ).await { Ok(rows) => rows, Err(error) => return error.into_response() };
             Json(serde_json::json!({
                 "mailbox": {
@@ -9888,19 +9904,19 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             }
             let Some(domain) = (match s.db.query_one(
                 "SELECT name FROM domains WHERE id = ?",
-                &[gol::db::SqlValue::from(input.domain_id.as_str())],
+                &[rush::db::SqlValue::from(input.domain_id.as_str())],
             ).await { Ok(row) => row, Err(error) => return error.into_response() }) else {
                 return settings_validation_response("domain_id", "domain not found");
             };
             let domain_name = match domain.text("name") { Ok(name) => name.to_ascii_lowercase(), Err(error) => return error.into_response() };
             let address = format!("{local}@{domain_name}");
-            if !gol::validation::is_valid_email(&address) || input.display_name.trim().is_empty() {
+            if !rush::validation::is_valid_email(&address) || input.display_name.trim().is_empty() {
                 return settings_validation_response("mailbox", "valid address and display name are required");
             }
             match s.db.query_one(
                 "SELECT id FROM mailboxes WHERE lower(address) = ?
                  UNION ALL SELECT id FROM mailbox_aliases WHERE lower(address) = ? LIMIT 1",
-                &[gol::db::SqlValue::from(address.as_str()), gol::db::SqlValue::from(address.as_str())],
+                &[rush::db::SqlValue::from(address.as_str()), rush::db::SqlValue::from(address.as_str())],
             ).await {
                 Ok(Some(_)) => return settings_validation_response("local_part", "mailbox address is already in use"),
                 Ok(None) => {}
@@ -9908,7 +9924,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             }
             let owner = match s.db.query_one(
                 "SELECT id, display_name FROM users WHERE id = ? AND deleted_at IS NULL",
-                &[gol::db::SqlValue::from(input.owner_id.as_str())],
+                &[rush::db::SqlValue::from(input.owner_id.as_str())],
             ).await {
                 Ok(Some(row)) => row,
                 Ok(None) => return settings_validation_response("owner_id", "active account not found"),
@@ -9923,23 +9939,23 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 "INSERT INTO mailboxes (id, domain_id, address, display_name, is_shared, created_at)
                  VALUES (?, ?, ?, ?, ?, ?)",
                 &[
-                    gol::db::SqlValue::from(id.as_str()),
-                    gol::db::SqlValue::from(input.domain_id.as_str()),
-                    gol::db::SqlValue::from(address.as_str()),
-                    gol::db::SqlValue::from(name.as_str()),
-                    gol::db::SqlValue::from(false),
-                    gol::db::SqlValue::from(now),
+                    rush::db::SqlValue::from(id.as_str()),
+                    rush::db::SqlValue::from(input.domain_id.as_str()),
+                    rush::db::SqlValue::from(address.as_str()),
+                    rush::db::SqlValue::from(name.as_str()),
+                    rush::db::SqlValue::from(false),
+                    rush::db::SqlValue::from(now),
                 ],
             ).await { return error.into_response(); }
             if let Err(error) = s.db.execute(
                 "INSERT INTO mailbox_members (mailbox_id, user_id, permission, created_at) VALUES (?, ?, 'full_access', ?)",
-                &[gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(owner_id.as_str()), gol::db::SqlValue::from(now)],
+                &[rush::db::SqlValue::from(id.as_str()), rush::db::SqlValue::from(owner_id.as_str()), rush::db::SqlValue::from(now)],
             ).await { return error.into_response(); }
             if let Err(error) = ensure_system_folders(s.db.as_ref(), &id).await { return error.into_response(); }
             if let Err(error) = sync_cloudflare_address(&s, &address, true).await {
                 let _ = s.db.execute(
                     "DELETE FROM mailboxes WHERE id = ?",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 ).await;
                 return error.into_response();
             }
@@ -9974,14 +9990,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .db
                 .query_one(
                     "SELECT address, domain_id, catch_all FROM mailboxes WHERE id = ?",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 )
                 .await
             {
                 Ok(row) => row,
                 Err(error) => return error.into_response(),
             }) else {
-                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+                return RushError::NotFound("mailbox not found".to_owned()).into_response();
             };
             let address = row.text("address").unwrap_or_default();
             if !input.confirm_address.trim().eq_ignore_ascii_case(&address) {
@@ -9994,7 +10010,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .db
                 .query(
                     "SELECT address FROM mailbox_aliases WHERE mailbox_id = ?",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 )
                 .await
             {
@@ -10018,11 +10034,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .db
                 .execute(
                     "DELETE FROM mailboxes WHERE id = ?",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 )
                 .await
             {
-                Ok(0) => return GolError::NotFound("mailbox not found".to_owned()).into_response(),
+                Ok(0) => {
+                    return RushError::NotFound("mailbox not found".to_owned()).into_response();
+                }
                 Ok(_) => {}
                 Err(error) => return error.into_response(),
             }
@@ -10058,21 +10076,21 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .db
                 .query_one(
                     "SELECT domain_id FROM mailboxes WHERE id = ?",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 )
                 .await
             {
                 Ok(row) => row,
                 Err(error) => return error.into_response(),
             }) else {
-                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+                return RushError::NotFound("mailbox not found".to_owned()).into_response();
             };
             let domain_id = row.text("domain_id").unwrap_or_default();
             if input.enabled
                 && let Err(error) =
                     s.db.execute(
                         "UPDATE mailboxes SET catch_all = FALSE WHERE domain_id = ?",
-                        &[gol::db::SqlValue::from(domain_id.as_str())],
+                        &[rush::db::SqlValue::from(domain_id.as_str())],
                     )
                     .await
             {
@@ -10082,8 +10100,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 s.db.execute(
                     "UPDATE mailboxes SET catch_all = ? WHERE id = ?",
                     &[
-                        gol::db::SqlValue::from(input.enabled),
-                        gol::db::SqlValue::from(id.as_str()),
+                        rush::db::SqlValue::from(input.enabled),
+                        rush::db::SqlValue::from(id.as_str()),
                     ],
                 )
                 .await
@@ -10113,30 +10131,30 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
             let input: AdminMailboxAliasInput = match req.json() { Ok(input) => input, Err(_) => return settings_validation_response("address", "invalid alias") };
             let address = input.address.trim().to_ascii_lowercase();
-            if !gol::validation::is_valid_email(&address) { return settings_validation_response("address", "invalid alias address"); }
+            if !rush::validation::is_valid_email(&address) { return settings_validation_response("address", "invalid alias address"); }
             match s.db.query_one(
                 "SELECT id FROM mailboxes WHERE lower(address) = ?
                  UNION ALL SELECT id FROM mailbox_aliases WHERE lower(address) = ? LIMIT 1",
-                &[gol::db::SqlValue::from(address.as_str()), gol::db::SqlValue::from(address.as_str())],
+                &[rush::db::SqlValue::from(address.as_str()), rush::db::SqlValue::from(address.as_str())],
             ).await {
                 Ok(Some(_)) => return settings_validation_response("address", "address is already in use"),
                 Ok(None) => {}
                 Err(error) => return error.into_response(),
             }
-            match s.db.query_one("SELECT id FROM mailboxes WHERE id = ?", &[gol::db::SqlValue::from(id.as_str())]).await {
+            match s.db.query_one("SELECT id FROM mailboxes WHERE id = ?", &[rush::db::SqlValue::from(id.as_str())]).await {
                 Ok(Some(_)) => {}
-                Ok(None) => return GolError::NotFound("mailbox not found".to_owned()).into_response(),
+                Ok(None) => return RushError::NotFound("mailbox not found".to_owned()).into_response(),
                 Err(error) => return error.into_response(),
             }
             let alias_id = match password::generate_opaque_token("alias") { Ok(id) => id, Err(error) => return error.into_response() };
             if let Err(error) = s.db.execute(
                 "INSERT INTO mailbox_aliases (id, mailbox_id, address, display_name, created_at) VALUES (?, ?, ?, ?, ?)",
-                &[gol::db::SqlValue::from(alias_id.as_str()), gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(address.as_str()), gol::db::SqlValue::from(input.display_name.trim()), gol::db::SqlValue::from(s.clock.now_unix())],
+                &[rush::db::SqlValue::from(alias_id.as_str()), rush::db::SqlValue::from(id.as_str()), rush::db::SqlValue::from(address.as_str()), rush::db::SqlValue::from(input.display_name.trim()), rush::db::SqlValue::from(s.clock.now_unix())],
             ).await { return error.into_response(); }
             if let Err(error) = sync_cloudflare_address(&s, &address, true).await {
                 let _ = s.db.execute(
                     "DELETE FROM mailbox_aliases WHERE id = ?",
-                    &[gol::db::SqlValue::from(alias_id.as_str())],
+                    &[rush::db::SqlValue::from(alias_id.as_str())],
                 ).await;
                 return error.into_response();
             }
@@ -10165,8 +10183,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .query_one(
                     "SELECT address FROM mailbox_aliases WHERE id = ? AND mailbox_id = ?",
                     &[
-                        gol::db::SqlValue::from(alias_id.as_str()),
-                        gol::db::SqlValue::from(id.as_str()),
+                        rush::db::SqlValue::from(alias_id.as_str()),
+                        rush::db::SqlValue::from(id.as_str()),
                     ],
                 )
                 .await
@@ -10174,7 +10192,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(alias) => alias,
                 Err(error) => return error.into_response(),
             }) else {
-                return GolError::NotFound("alias not found".to_owned()).into_response();
+                return RushError::NotFound("alias not found".to_owned()).into_response();
             };
             let address = alias.text("address").unwrap_or_default();
             if let Err(error) = sync_cloudflare_address(&s, &address, false).await {
@@ -10185,13 +10203,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .execute(
                     "DELETE FROM mailbox_aliases WHERE id = ? AND mailbox_id = ?",
                     &[
-                        gol::db::SqlValue::from(alias_id.as_str()),
-                        gol::db::SqlValue::from(id.as_str()),
+                        rush::db::SqlValue::from(alias_id.as_str()),
+                        rush::db::SqlValue::from(id.as_str()),
                     ],
                 )
                 .await
             {
-                Ok(0) => return GolError::NotFound("alias not found".to_owned()).into_response(),
+                Ok(0) => return RushError::NotFound("alias not found".to_owned()).into_response(),
                 Ok(_) => {}
                 Err(error) => return error.into_response(),
             }
@@ -10228,7 +10246,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                  FROM routing_rules WHERE domain_id = ?
                  ORDER BY CASE phase WHEN 'reject' THEN 0 ELSE 1 END,
                           priority DESC, created_at ASC, id ASC",
-                    &[gol::db::SqlValue::from(domain_id.as_str())],
+                    &[rush::db::SqlValue::from(domain_id.as_str())],
                 )
                 .await
             {
@@ -10264,18 +10282,18 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 || input.match_value.len() > 255
                 || (input.phase == "reject" && input.action != "reject")
                 || (input.phase == "fallback" && !matches!(input.action.as_str(), "forward" | "store"))
-                || (input.action == "forward" && input.action_value.as_deref().is_none_or(|to| !gol::validation::is_valid_email(to)))
+                || (input.action == "forward" && input.action_value.as_deref().is_none_or(|to| !rush::validation::is_valid_email(to)))
                 || (input.action == "store" && input.mailbox_id.is_none())
             {
                 return settings_validation_response("rule", "invalid phase, match pattern or action");
             }
-            if s.db.query_one("SELECT id FROM domains WHERE id = ?", &[gol::db::SqlValue::from(input.domain_id.as_str())]).await.ok().flatten().is_none() {
+            if s.db.query_one("SELECT id FROM domains WHERE id = ?", &[rush::db::SqlValue::from(input.domain_id.as_str())]).await.ok().flatten().is_none() {
                 return settings_validation_response("domain_id", "domain not found");
             }
             if let Some(mailbox_id) = input.mailbox_id.as_deref()
                 && s.db.query_one("SELECT id FROM mailboxes WHERE id = ? AND domain_id = ?", &[
-                    gol::db::SqlValue::from(mailbox_id),
-                    gol::db::SqlValue::from(input.domain_id.as_str()),
+                    rush::db::SqlValue::from(mailbox_id),
+                    rush::db::SqlValue::from(input.domain_id.as_str()),
                 ]).await.ok().flatten().is_none()
             {
                 return settings_validation_response("mailbox_id", "mailbox must belong to this domain");
@@ -10283,7 +10301,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let id = match password::generate_opaque_token("route") { Ok(id) => id, Err(error) => return error.into_response() };
             let created_at = match s.db.query_one(
                 "SELECT COALESCE(MAX(created_at), 0) AS latest FROM routing_rules WHERE domain_id = ?",
-                &[gol::db::SqlValue::from(input.domain_id.as_str())],
+                &[rush::db::SqlValue::from(input.domain_id.as_str())],
             ).await {
                 Ok(Some(row)) => row.i64("latest").unwrap_or(0).saturating_add(1).max(s.clock.now_unix()),
                 Ok(None) => s.clock.now_unix(),
@@ -10294,17 +10312,17 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                  (id, domain_id, mailbox_id, match_field, match_value, action, action_value, priority, enabled, phase, created_at)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 &[
-                    gol::db::SqlValue::from(id.as_str()),
-                    gol::db::SqlValue::from(input.domain_id.as_str()),
-                    gol::db::SqlValue::from(input.mailbox_id.as_deref()),
-                    gol::db::SqlValue::from(input.match_field.as_str()),
-                    gol::db::SqlValue::from(input.match_value.trim()),
-                    gol::db::SqlValue::from(input.action.as_str()),
-                    gol::db::SqlValue::from(input.action_value.as_deref()),
-                    gol::db::SqlValue::from(input.priority),
-                    gol::db::SqlValue::from(input.enabled),
-                    gol::db::SqlValue::from(input.phase.as_str()),
-                    gol::db::SqlValue::from(created_at),
+                    rush::db::SqlValue::from(id.as_str()),
+                    rush::db::SqlValue::from(input.domain_id.as_str()),
+                    rush::db::SqlValue::from(input.mailbox_id.as_deref()),
+                    rush::db::SqlValue::from(input.match_field.as_str()),
+                    rush::db::SqlValue::from(input.match_value.trim()),
+                    rush::db::SqlValue::from(input.action.as_str()),
+                    rush::db::SqlValue::from(input.action_value.as_deref()),
+                    rush::db::SqlValue::from(input.priority),
+                    rush::db::SqlValue::from(input.enabled),
+                    rush::db::SqlValue::from(input.phase.as_str()),
+                    rush::db::SqlValue::from(created_at),
                 ],
             ).await { return error.into_response(); }
             audit_request(&s, &req, Some(&actor.id), "admin.routing.rule.create", Some(("routing_rule", &id)), serde_json::json!({ "phase": input.phase, "action": input.action })).await;
@@ -10327,12 +10345,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .db
                 .execute(
                     "DELETE FROM routing_rules WHERE id = ?",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 )
                 .await
             {
                 Ok(0) => {
-                    return GolError::NotFound("routing rule not found".to_owned()).into_response();
+                    return RushError::NotFound("routing rule not found".to_owned())
+                        .into_response();
                 }
                 Ok(_) => {}
                 Err(error) => return error.into_response(),
@@ -10365,8 +10384,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     );
                 }
             };
-            if !gol::validation::is_valid_email(&input.from)
-                || !gol::validation::is_valid_email(&input.to)
+            if !rush::validation::is_valid_email(&input.from)
+                || !rush::validation::is_valid_email(&input.to)
             {
                 return settings_validation_response(
                     "routing_test",
@@ -10503,7 +10522,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Json(serde_json::json!({ "revoked": true })).into_response()
                 }
                 Ok(false) => {
-                    GolError::NotFound("access grant not found".to_owned()).into_response()
+                    RushError::NotFound("access grant not found".to_owned()).into_response()
                 }
                 Err(e) => e.into_response(),
             }
@@ -10634,15 +10653,15 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             let dns_mode = input.dns_mode.unwrap_or_else(|| "manual".to_owned());
             if !matches!(dns_mode.as_str(), "manual" | "cloudflare") {
-                return GolError::BadRequest("dns_mode must be manual or cloudflare".to_owned())
+                return RushError::BadRequest("dns_mode must be manual or cloudflare".to_owned())
                     .into_response();
             }
             let exists = s.db.query_one(
                 "SELECT id FROM domains WHERE lower(name) = lower(?)",
-                &[gol::db::SqlValue::from(name.as_str())],
+                &[rush::db::SqlValue::from(name.as_str())],
             ).await;
             if matches!(exists, Ok(Some(_))) {
-                return GolError::Conflict("domain already exists".to_owned()).into_response();
+                return RushError::Conflict("domain already exists".to_owned()).into_response();
             }
             if let Err(error) = exists {
                 return error.into_response();
@@ -10654,10 +10673,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             if let Err(error) = s.db.execute(
                 "INSERT INTO domains (id, name, sending_provider, receiving_provider, dns_mode, status, created_at) VALUES (?, ?, 'none', 'none', ?, 'pending', ?)",
                 &[
-                    gol::db::SqlValue::from(id.as_str()),
-                    gol::db::SqlValue::from(name.as_str()),
-                    gol::db::SqlValue::from(dns_mode.as_str()),
-                    gol::db::SqlValue::from(s.clock.now_unix()),
+                    rush::db::SqlValue::from(id.as_str()),
+                    rush::db::SqlValue::from(name.as_str()),
+                    rush::db::SqlValue::from(dns_mode.as_str()),
+                    rush::db::SqlValue::from(s.clock.now_unix()),
                 ],
             ).await {
                 return error.into_response();
@@ -10680,7 +10699,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             match s.db.query_one(
                 "SELECT id, name, sending_provider, receiving_provider, dns_mode, status, created_at FROM domains WHERE id = ?",
-                &[gol::db::SqlValue::from(id.as_str())],
+                &[rush::db::SqlValue::from(id.as_str())],
             ).await {
                 Ok(Some(row)) => match domain_provider_settings(&s, &id).await {
                     Ok(providers) => Json(serde_json::json!({"domain":{
@@ -10691,7 +10710,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     },"providers":providers})).into_response(),
                     Err(error) => error.into_response(),
                 },
-                Ok(None) => GolError::NotFound("domain not found".to_owned()).into_response(),
+                Ok(None) => RushError::NotFound("domain not found".to_owned()).into_response(),
                 Err(error) => error.into_response(),
             }
         }
@@ -10718,17 +10737,17 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             if !matches!(input.dns_mode.as_str(), "manual" | "cloudflare") {
-                return GolError::BadRequest("dns_mode must be manual or cloudflare".to_owned())
+                return RushError::BadRequest("dns_mode must be manual or cloudflare".to_owned())
                     .into_response();
             }
             let exists =
                 s.db.query_one(
                     "SELECT id FROM domains WHERE id = ?",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 )
                 .await;
             if matches!(exists, Ok(None)) {
-                return GolError::NotFound("domain not found".to_owned()).into_response();
+                return RushError::NotFound("domain not found".to_owned()).into_response();
             }
             if let Err(error) = exists {
                 return error.into_response();
@@ -10737,9 +10756,9 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 s.db.execute(
                     "UPDATE domains SET name = ?, dns_mode = ? WHERE id = ?",
                     &[
-                        gol::db::SqlValue::from(name.as_str()),
-                        gol::db::SqlValue::from(input.dns_mode.as_str()),
-                        gol::db::SqlValue::from(id.as_str()),
+                        rush::db::SqlValue::from(name.as_str()),
+                        rush::db::SqlValue::from(input.dns_mode.as_str()),
+                        rush::db::SqlValue::from(id.as_str()),
                     ],
                 )
                 .await
@@ -10778,20 +10797,20 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .db
                 .query_one(
                     "SELECT name FROM domains WHERE id = ?",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 )
                 .await
             {
                 Ok(domain) => domain,
                 Err(error) => return error.into_response(),
             }) else {
-                return GolError::NotFound("domain not found".to_owned()).into_response();
+                return RushError::NotFound("domain not found".to_owned()).into_response();
             };
             let mailboxes = match s
                 .db
                 .query_one(
                     "SELECT COUNT(*) AS count FROM mailboxes WHERE domain_id = ?",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 )
                 .await
             {
@@ -10801,7 +10820,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             if mailboxes > 0 {
-                return GolError::Conflict(
+                return RushError::Conflict(
                     "remove domain mailboxes before deleting this domain".to_owned(),
                 )
                 .into_response();
@@ -10809,7 +10828,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             if let Err(error) =
                 s.db.execute(
                     "DELETE FROM domains WHERE id = ?",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 )
                 .await
             {
@@ -10922,7 +10941,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             if !input.confirm {
-                return GolError::BadRequest(
+                return RushError::BadRequest(
                     "DNS changes require explicit confirmation".to_owned(),
                 )
                 .into_response();
@@ -11030,7 +11049,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 input.receiving_provider.as_str(),
                 "none" | "cloudflare" | "resend" | "ses" | "smtp"
             ) {
-                return GolError::BadRequest("unsupported receiving provider".to_owned())
+                return RushError::BadRequest("unsupported receiving provider".to_owned())
                     .into_response();
             }
             if input.receiving_provider == "none" {
@@ -11038,13 +11057,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .db
                     .query_one(
                         "SELECT id FROM domains WHERE id = ?",
-                        &[gol::db::SqlValue::from(id.as_str())],
+                        &[rush::db::SqlValue::from(id.as_str())],
                     )
                     .await
                 {
                     Ok(Some(_)) => {}
                     Ok(None) => {
-                        return GolError::NotFound("domain not found".to_owned()).into_response();
+                        return RushError::NotFound("domain not found".to_owned()).into_response();
                     }
                     Err(error) => return error.into_response(),
                 }
@@ -11061,7 +11080,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 && owner != "none"
                 && !input.confirmed
             {
-                return GolError::Conflict(format!("MX_CONFLICT: current MX owner is {owner}"))
+                return RushError::Conflict(format!("MX_CONFLICT: current MX owner is {owner}"))
                     .into_response();
             }
             Json(serde_json::json!({"confirmed":input.confirmed,"mx_owner":owner})).into_response()
@@ -11085,21 +11104,21 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             let to = input.to.trim().to_ascii_lowercase();
-            if !gol::validation::is_valid_email(&to) {
-                return GolError::BadRequest("invalid test recipient email".to_owned()).into_response();
+            if !rush::validation::is_valid_email(&to) {
+                return RushError::BadRequest("invalid test recipient email".to_owned()).into_response();
             }
-            let domain = match s.db.query_one("SELECT name FROM domains WHERE id = ?", &[gol::db::SqlValue::from(id.as_str())]).await {
+            let domain = match s.db.query_one("SELECT name FROM domains WHERE id = ?", &[rush::db::SqlValue::from(id.as_str())]).await {
                 Ok(Some(row)) => row.text("name").unwrap_or_default(),
-                Ok(None) => return GolError::NotFound("domain not found".to_owned()).into_response(),
+                Ok(None) => return RushError::NotFound("domain not found".to_owned()).into_response(),
                 Err(error) => return error.into_response(),
             };
-            let from = format!("mail-gol-test@{domain}");
+            let from = format!("mailer-test@{domain}");
             let message_id = match password::generate_opaque_token("testmail") {
                 Ok(value) => format!("<{value}@{domain}>"),
                 Err(error) => return error.into_response(),
             };
-            let raw_mime = Bytes::from(format!("From: {from}\r\nTo: {to}\r\nSubject: Mail-gol delivery test\r\nMessage-ID: {message_id}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThis is a test message from mail-gol."));
-            let receipt = match s.transport_resolver.send_for_domain(&domain, gol::mail::OutboundEmail {
+            let raw_mime = Bytes::from(format!("From: {from}\r\nTo: {to}\r\nSubject: Mailer delivery test\r\nMessage-ID: {message_id}\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nThis is a test message from Mailer."));
+            let receipt = match s.transport_resolver.send_for_domain(&domain, rush::mail::OutboundEmail {
                 envelope_from:from, envelope_to:vec![to.clone()], message_id, raw_mime,
             }).await {
                 Ok(receipt) => receipt,
@@ -11120,7 +11139,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             if actor.role != UserRole::Admin {
-                return GolError::Forbidden("administrator access required".to_owned())
+                return RushError::Forbidden("administrator access required".to_owned())
                     .into_response();
             }
             let domain_id = match req.path_params().require("id") {
@@ -11144,7 +11163,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             if actor.role != UserRole::Admin {
-                return GolError::Forbidden("administrator access required".to_owned())
+                return RushError::Forbidden("administrator access required".to_owned())
                     .into_response();
             }
             let domain_id = match req.path_params().require("id") {
@@ -11269,7 +11288,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             match delete_forwarding_rule(s.db.as_ref(), &full_scope, &rule_id).await {
                 Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),
                 Ok(false) => {
-                    GolError::NotFound("forwarding rule not found".to_owned()).into_response()
+                    RushError::NotFound("forwarding rule not found".to_owned()).into_response()
                 }
                 Err(e) => e.into_response(),
             }
@@ -11314,7 +11333,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             {
                 Ok(Some(contact)) => contact,
                 Ok(None) => {
-                    return GolError::NotFound("contact not found".to_owned()).into_response();
+                    return RushError::NotFound("contact not found".to_owned()).into_response();
                 }
                 Err(error) => return error.into_response(),
             };
@@ -11357,11 +11376,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 "image/jpeg" => "jpg",
                 "image/webp" => "webp",
                 "image/gif" => "gif",
-                _ => return GolError::BadRequest("avatar must be PNG, JPEG, WebP, or GIF".to_owned()).into_response(),
+                _ => return RushError::BadRequest("avatar must be PNG, JPEG, WebP, or GIF".to_owned()).into_response(),
             };
             let bytes = req.body().clone();
             if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
-                return GolError::BadRequest("avatar must be between 1 B and 2 MB".to_owned()).into_response();
+                return RushError::BadRequest("avatar must be between 1 B and 2 MB".to_owned()).into_response();
             }
             let previous_key = match s
                 .db
@@ -11375,7 +11394,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Ok(key) => key,
                     Err(error) => return error.into_response(),
                 },
-                Ok(None) => return GolError::NotFound("contact not found".to_owned()).into_response(),
+                Ok(None) => return RushError::NotFound("contact not found".to_owned()).into_response(),
                 Err(error) => return error.into_response(),
             };
             let key = format!("contacts/{}/{id}.{extension}", user.id);
@@ -11428,7 +11447,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             {
                 Ok(Some(contact)) => contact,
                 Ok(None) => {
-                    return GolError::NotFound("contact not found".to_owned()).into_response();
+                    return RushError::NotFound("contact not found".to_owned()).into_response();
                 }
                 Err(error) => return error.into_response(),
             };
@@ -11500,7 +11519,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             match update_contact(s.db.as_ref(), &user.id, &id, &input, s.clock.now_unix()).await {
                 Ok(Some(c)) => Json(c).into_response(),
-                Ok(None) => GolError::NotFound("contact not found".to_owned()).into_response(),
+                Ok(None) => RushError::NotFound("contact not found".to_owned()).into_response(),
                 Err(e) => e.into_response(),
             }
         }
@@ -11536,7 +11555,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             .await
             {
                 Ok(true) => Json(serde_json::json!({ "blocked": input.blocked })).into_response(),
-                Ok(false) => GolError::NotFound("contact not found".to_owned()).into_response(),
+                Ok(false) => RushError::NotFound("contact not found".to_owned()).into_response(),
                 Err(error) => error.into_response(),
             }
         }
@@ -11565,7 +11584,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 match get_message_detail_with_options(s.db.as_ref(), &scope, &id, false).await {
                     Ok(Some(detail)) => detail,
                     Ok(None) => {
-                        return GolError::NotFound("message not found".to_owned()).into_response();
+                        return RushError::NotFound("message not found".to_owned()).into_response();
                     }
                     Err(error) => return error.into_response(),
                 };
@@ -11630,7 +11649,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 || input.account_id.len() > 100
                 || input.base_url.len() > 500
             {
-                return GolError::BadRequest("invalid AI agent configuration".to_owned())
+                return RushError::BadRequest("invalid AI agent configuration".to_owned())
                     .into_response();
             }
             if let Err(error) =
@@ -11658,7 +11677,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             stored.monthly_token_budget = input.monthly_token_budget;
             let value = match serde_json::to_string(&stored) {
                 Ok(value) => value,
-                Err(error) => return GolError::Internal(error.to_string()).into_response(),
+                Err(error) => return RushError::Internal(error.to_string()).into_response(),
             };
             let sql = match s.db.dialect() {
                 SqlDialect::Mysql => "INSERT INTO app_settings (`key`, `value`, updated_at) VALUES ('ai_agent', ?, ?) ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), updated_at = VALUES(updated_at)",
@@ -11714,7 +11733,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             if !scope.contains(&mailbox_id) {
-                return GolError::Forbidden("mailbox access denied".to_owned()).into_response();
+                return RushError::Forbidden("mailbox access denied".to_owned()).into_response();
             }
             match s.db.query_one(
                 "SELECT enabled, instructions, allowed_tools_json, require_approval_send FROM mailbox_agent_settings WHERE mailbox_id = ?",
@@ -11762,7 +11781,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 || input.allowed_tools.len() > valid_tools.len()
                 || input.allowed_tools.iter().any(|tool| !valid_tools.contains(&tool.as_str()))
             {
-                return GolError::BadRequest("invalid mailbox agent settings".to_owned())
+                return RushError::BadRequest("invalid mailbox agent settings".to_owned())
                     .into_response();
             }
             let scope = match resolve_mailbox_scope(
@@ -11775,12 +11794,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             if !scope.contains(&input.mailbox_id) {
-                return GolError::Forbidden("full mailbox access required".to_owned())
+                return RushError::Forbidden("full mailbox access required".to_owned())
                     .into_response();
             }
             let tools = match serde_json::to_string(&input.allowed_tools) {
                 Ok(value) => value,
-                Err(error) => return GolError::Internal(error.to_string()).into_response(),
+                Err(error) => return RushError::Internal(error.to_string()).into_response(),
             };
             let sql = match s.db.dialect() {
                 SqlDialect::Mysql => "INSERT INTO mailbox_agent_settings (mailbox_id, enabled, instructions, allowed_tools_json, require_approval_send, updated_at) VALUES (?, ?, ?, ?, ?, ?) ON DUPLICATE KEY UPDATE enabled = VALUES(enabled), instructions = VALUES(instructions), allowed_tools_json = VALUES(allowed_tools_json), require_approval_send = VALUES(require_approval_send), updated_at = VALUES(updated_at)",
@@ -11861,7 +11880,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             if !scope.contains(&input.mailbox_id) {
-                return GolError::Forbidden("mailbox access denied".to_owned()).into_response();
+                return RushError::Forbidden("mailbox access denied".to_owned()).into_response();
             }
             let id = match password::generate_opaque_token("agc") {
                 Ok(id) => id,
@@ -11904,7 +11923,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 &[SqlValue::from(id), SqlValue::from(user.id.as_str())],
             ).await {
                 Ok(Some(row)) if scope.contains(&row.text("mailbox_id").unwrap_or_default()) => row,
-                Ok(_) => return GolError::NotFound("conversation not found".to_owned()).into_response(),
+                Ok(_) => return RushError::NotFound("conversation not found".to_owned()).into_response(),
                 Err(error) => return error.into_response(),
             };
             let rows = match s.db.query(
@@ -11973,11 +11992,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 &[SqlValue::from(id), SqlValue::from(user.id.as_str())],
             ).await {
                 Ok(Some(row)) => row,
-                Ok(None) => return GolError::NotFound("approval not found".to_owned()).into_response(),
+                Ok(None) => return RushError::NotFound("approval not found".to_owned()).into_response(),
                 Err(error) => return error.into_response(),
             };
             if approval.text("status").unwrap_or_default() != "pending" {
-                return GolError::Conflict("approval is no longer pending".to_owned()).into_response();
+                return RushError::Conflict("approval is no longer pending".to_owned()).into_response();
             }
             let send_scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::SendOnBehalf).await {
                 Ok(scope) => scope,
@@ -11985,26 +12004,26 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             let mailbox_id = approval.text("mailbox_id").unwrap_or_default();
             if !send_scope.contains(&mailbox_id) {
-                return GolError::Forbidden("send permission denied".to_owned()).into_response();
+                return RushError::Forbidden("send permission denied".to_owned()).into_response();
             }
             let now = s.clock.now_unix();
             if decision.approve {
                 let mut input: SendInput = match serde_json::from_str(&approval.text("request_json").unwrap_or_default()) {
                     Ok(input) => input,
-                    Err(_) => return GolError::BadRequest("stored send request is invalid".to_owned()).into_response(),
+                    Err(_) => return RushError::BadRequest("stored send request is invalid".to_owned()).into_response(),
                 };
                 if input.mailbox_id.is_empty() {
                     input.mailbox_id = mailbox_id;
                 }
                 if !send_scope.contains(&input.mailbox_id) {
-                    return GolError::Forbidden("send permission denied".to_owned()).into_response();
+                    return RushError::Forbidden("send permission denied".to_owned()).into_response();
                 }
                 match s.db.execute(
                     "UPDATE agent_send_approvals SET status = 'approving' WHERE id = ? AND user_id = ? AND status = 'pending'",
                     &[SqlValue::from(id), SqlValue::from(user.id.as_str())],
                 ).await {
                     Ok(1) => {}
-                    Ok(_) => return GolError::Conflict("approval is no longer pending".to_owned()).into_response(),
+                    Ok(_) => return RushError::Conflict("approval is no longer pending".to_owned()).into_response(),
                     Err(error) => return error.into_response(),
                 }
                 if let Err(error) = send_message(
@@ -12021,7 +12040,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     &[SqlValue::from(now), SqlValue::from(id), SqlValue::from(user.id.as_str())],
                 ).await {
                     Ok(1) => Json(serde_json::json!({"id":id,"status":"approved"})).into_response(),
-                    Ok(_) => GolError::Conflict("approval state changed during send".to_owned()).into_response(),
+                    Ok(_) => RushError::Conflict("approval state changed during send".to_owned()).into_response(),
                     Err(error) => error.into_response(),
                 }
             } else {
@@ -12030,7 +12049,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     &[SqlValue::from(now), SqlValue::from(id), SqlValue::from(user.id.as_str())],
                 ).await {
                     Ok(1) => Json(serde_json::json!({"id":id,"status":"rejected"})).into_response(),
-                    Ok(_) => GolError::Conflict("approval is no longer pending".to_owned()).into_response(),
+                    Ok(_) => RushError::Conflict("approval is no longer pending".to_owned()).into_response(),
                     Err(error) => error.into_response(),
                 }
             }
@@ -12071,7 +12090,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         Err(error) => return error.into_response(),
                     };
                     if !scope.contains(&row.text("mailbox_id").unwrap_or_default()) {
-                        return GolError::NotFound("agent job not found".to_owned())
+                        return RushError::NotFound("agent job not found".to_owned())
                             .into_response();
                     }
                     let status = row.text("status").unwrap_or_default();
@@ -12089,7 +12108,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     }))
                     .into_response()
                 }
-                Ok(None) => GolError::NotFound("agent job not found".to_owned()).into_response(),
+                Ok(None) => RushError::NotFound("agent job not found".to_owned()).into_response(),
                 Err(error) => error.into_response(),
             }
         }
@@ -12120,7 +12139,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             let prompt = payload.prompt.trim();
             if prompt.is_empty() || prompt.len() > 20_000 {
-                return GolError::BadRequest("prompt is required".to_owned()).into_response();
+                return RushError::BadRequest("prompt is required".to_owned()).into_response();
             }
             let scope = match resolve_mailbox_scope(
                 s.db.as_ref(),
@@ -12140,11 +12159,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Ok(Some(row)) => {
                         let id = row.text("mailbox_id").unwrap_or_default();
                         if !scope.contains(&id) {
-                            return GolError::NotFound("conversation not found".to_owned()).into_response();
+                            return RushError::NotFound("conversation not found".to_owned()).into_response();
                         }
                         id
                     }
-                    Ok(None) => return GolError::NotFound("conversation not found".to_owned()).into_response(),
+                    Ok(None) => return RushError::NotFound("conversation not found".to_owned()).into_response(),
                     Err(error) => return error.into_response(),
                 }
             } else {
@@ -12157,7 +12176,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .to_owned()
             };
             if mailbox_id.is_empty() {
-                return GolError::Forbidden("no accessible mailbox is available".to_owned())
+                return RushError::Forbidden("no accessible mailbox is available".to_owned())
                     .into_response();
             }
             let send_scope = match resolve_mailbox_scope(
@@ -12178,7 +12197,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             let enabled = mailbox_settings.as_ref().map(|row| row.bool("enabled").unwrap_or(true)).unwrap_or(true);
             if !enabled {
-                return GolError::Forbidden("AI assistant is disabled for this mailbox".to_owned())
+                return RushError::Forbidden("AI assistant is disabled for this mailbox".to_owned())
                     .into_response();
             }
             let instructions = mailbox_settings.as_ref()
@@ -12202,7 +12221,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     &[SqlValue::from(id), SqlValue::from(user.id.as_str())],
                 ).await {
                     Ok(Some(row)) if scope.contains(&row.text("mailbox_id").unwrap_or_default()) => id.to_owned(),
-                    Ok(_) => return GolError::NotFound("conversation not found".to_owned()).into_response(),
+                    Ok(_) => return RushError::NotFound("conversation not found".to_owned()).into_response(),
                     Err(error) => return error.into_response(),
                 }
             } else {
@@ -12270,7 +12289,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 if config.monthly_token_budget > 0
                     && used.saturating_add(estimated) > config.monthly_token_budget
                 {
-                    return GolError::BadRequest("monthly AI token budget reached".to_owned())
+                    return RushError::BadRequest("monthly AI token budget reached".to_owned())
                         .into_response();
                 }
                 let job_id = match password::generate_opaque_token("agj") {
@@ -12457,7 +12476,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             if provider_config.monthly_token_budget > 0
                 && usage.saturating_add(estimated_tokens) > provider_config.monthly_token_budget
             {
-                return GolError::BadRequest("monthly AI token budget reached".to_owned())
+                return RushError::BadRequest("monthly AI token budget reached".to_owned())
                     .into_response();
             }
             let mut tool_trace = Vec::new();
@@ -12469,7 +12488,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .collect::<Vec<_>>();
                 let mut messages = Vec::new();
                 let mut system = format!(
-                    "You are the mail-gol assistant for mailbox {mailbox_id}. Use only the tools provided."
+                    "You are the Mailer assistant for mailbox {mailbox_id}. Use only the tools provided."
                 );
                 if !instructions.trim().is_empty() {
                     system.push_str("\n\nMailbox instructions: ");
@@ -12522,7 +12541,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                             .saturating_add(u64::from(provider_config.max_tokens))
                             > provider_config.monthly_token_budget
                     {
-                        return GolError::BadRequest("monthly AI token budget reached".to_owned())
+                        return RushError::BadRequest("monthly AI token budget reached".to_owned())
                             .into_response();
                     }
                     let completion = match complete_agent_provider_detailed(
@@ -12629,7 +12648,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                                 request["mailbox_id"] = serde_json::Value::String(send_mailbox.to_owned());
                                 let input: SendInput = match serde_json::from_value(request) {
                                     Ok(input) => input,
-                                    Err(_) => return GolError::BadRequest("invalid send tool arguments".to_owned()).into_response(),
+                                    Err(_) => return RushError::BadRequest("invalid send tool arguments".to_owned()).into_response(),
                                 };
                                 match send_message(
                                     s.db.as_ref(), s.store.as_ref(), s.transport_resolver.as_ref(),
@@ -12736,7 +12755,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             match delete_contact(s.db.as_ref(), &user.id, &id).await {
                 Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),
-                Ok(false) => GolError::NotFound("contact not found".to_owned()).into_response(),
+                Ok(false) => RushError::NotFound("contact not found".to_owned()).into_response(),
                 Err(e) => e.into_response(),
             }
         }
@@ -12788,7 +12807,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 || slug.starts_with('-')
                 || slug.ends_with('-')
             {
-                return GolError::BadRequest(
+                return RushError::BadRequest(
                     "slug must use lowercase letters, numbers, and hyphens".to_owned(),
                 )
                 .into_response();
@@ -12798,14 +12817,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .query_one(
                     "SELECT id FROM users WHERE booking_slug = ? AND id <> ?",
                     &[
-                        gol::db::SqlValue::from(slug),
-                        gol::db::SqlValue::from(user.id.as_str()),
+                        rush::db::SqlValue::from(slug),
+                        rush::db::SqlValue::from(user.id.as_str()),
                     ],
                 )
                 .await
             {
                 Ok(Some(_)) => {
-                    return GolError::Conflict("booking URL is already in use".to_owned())
+                    return RushError::Conflict("booking URL is already in use".to_owned())
                         .into_response();
                 }
                 Err(error) => return error.into_response(),
@@ -12816,8 +12835,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .execute(
                     "UPDATE users SET booking_slug = ? WHERE id = ?",
                     &[
-                        gol::db::SqlValue::from(slug),
-                        gol::db::SqlValue::from(user.id.as_str()),
+                        rush::db::SqlValue::from(slug),
+                        rush::db::SqlValue::from(user.id.as_str()),
                     ],
                 )
                 .await
@@ -12914,7 +12933,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             match delete_booking_event(s.db.as_ref(), &user.id, &id).await {
                 Ok(true) => Json(serde_json::json!({"deleted":true})).into_response(),
                 Ok(false) => {
-                    GolError::NotFound("booking event not found".to_owned()).into_response()
+                    RushError::NotFound("booking event not found".to_owned()).into_response()
                 }
                 Err(error) => error.into_response(),
             }
@@ -13010,7 +13029,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 )
                 .await
             {
-                Ok(0) => GolError::NotFound("calendar event not found".to_owned()).into_response(),
+                Ok(0) => RushError::NotFound("calendar event not found".to_owned()).into_response(),
                 Ok(_) => Json(serde_json::json!({"updated":true})).into_response(),
                 Err(error) => error.into_response(),
             }
@@ -13033,7 +13052,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             match delete_calendar_event(s.db.as_ref(), &user.id, &id).await {
                 Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),
                 Ok(false) => {
-                    GolError::NotFound("calendar event not found".to_owned()).into_response()
+                    RushError::NotFound("calendar event not found".to_owned()).into_response()
                 }
                 Err(e) => e.into_response(),
             }
@@ -13142,7 +13161,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .db
                 .query_one(
                     "SELECT password_hash FROM users WHERE id = ?",
-                    &[gol::db::SqlValue::from(user.id.as_str())],
+                    &[rush::db::SqlValue::from(user.id.as_str())],
                 )
                 .await
             {
@@ -13150,13 +13169,15 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Ok(hash) => hash,
                     Err(error) => return error.into_response(),
                 },
-                Ok(None) => return GolError::NotFound("user not found".to_owned()).into_response(),
+                Ok(None) => {
+                    return RushError::NotFound("user not found".to_owned()).into_response();
+                }
                 Err(error) => return error.into_response(),
             };
             match password::verify_password(&input.current_password, &auth) {
                 Ok(true) => {}
                 Ok(false) => {
-                    return GolError::Unauthorized("current password is incorrect".to_owned())
+                    return RushError::Unauthorized("current password is incorrect".to_owned())
                         .into_response();
                 }
                 Err(error) => return error.into_response(),
@@ -13169,8 +13190,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 s.db.execute(
                     "UPDATE users SET password_hash = ? WHERE id = ?",
                     &[
-                        gol::db::SqlValue::from(hash.as_str()),
-                        gol::db::SqlValue::from(user.id.as_str()),
+                        rush::db::SqlValue::from(hash.as_str()),
+                        rush::db::SqlValue::from(user.id.as_str()),
                     ],
                 )
                 .await
@@ -13183,8 +13204,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 s.db.execute(
                     "DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?",
                     &[
-                        gol::db::SqlValue::from(user.id.as_str()),
-                        gol::db::SqlValue::from(current_hash.as_str()),
+                        rush::db::SqlValue::from(user.id.as_str()),
+                        rush::db::SqlValue::from(current_hash.as_str()),
                     ],
                 )
                 .await
@@ -13221,7 +13242,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .query(
                     "SELECT id, user_agent, ip, created_at, last_seen_at, token_hash
                  FROM sessions WHERE user_id = ? ORDER BY last_seen_at DESC",
-                    &[gol::db::SqlValue::from(user.id.as_str())],
+                    &[rush::db::SqlValue::from(user.id.as_str())],
                 )
                 .await
             {
@@ -13272,13 +13293,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .execute(
                     "DELETE FROM sessions WHERE id = ? AND user_id = ?",
                     &[
-                        gol::db::SqlValue::from(id.as_str()),
-                        gol::db::SqlValue::from(user.id.as_str()),
+                        rush::db::SqlValue::from(id.as_str()),
+                        rush::db::SqlValue::from(user.id.as_str()),
                     ],
                 )
                 .await
             {
-                Ok(0) => GolError::NotFound("session not found".to_owned()).into_response(),
+                Ok(0) => RushError::NotFound("session not found".to_owned()).into_response(),
                 Ok(_) => {
                     audit_request(
                         &s,
@@ -13305,7 +13326,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             let Some(token) = req.cookie(DEFAULT_SESSION_COOKIE) else {
-                return GolError::Unauthorized("cookie session required".to_owned())
+                return RushError::Unauthorized("cookie session required".to_owned())
                     .into_response();
             };
             let hash = password::hash_token_sha256(&token);
@@ -13314,8 +13335,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .execute(
                     "DELETE FROM sessions WHERE user_id = ? AND token_hash <> ?",
                     &[
-                        gol::db::SqlValue::from(user.id.as_str()),
-                        gol::db::SqlValue::from(hash.as_str()),
+                        rush::db::SqlValue::from(user.id.as_str()),
+                        rush::db::SqlValue::from(hash.as_str()),
                     ],
                 )
                 .await
@@ -13347,7 +13368,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             match s.db.query_one(
                 "SELECT enabled FROM user_mfa WHERE user_id = ?",
-                &[gol::db::SqlValue::from(user.id.as_str())],
+                &[rush::db::SqlValue::from(user.id.as_str())],
             ).await {
                 Ok(row) => Json(serde_json::json!({ "enabled": row.is_some_and(|row| row.bool("enabled").unwrap_or(false)) })).into_response(),
                 Err(error) => error.into_response(),
@@ -13404,7 +13425,9 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .await
             {
                 Ok(true) => Json(serde_json::json!({ "enabled": true })).into_response(),
-                Ok(false) => GolError::Unauthorized("invalid totp code".to_owned()).into_response(),
+                Ok(false) => {
+                    RushError::Unauthorized("invalid totp code".to_owned()).into_response()
+                }
                 Err(e) => e.into_response(),
             }
         }
@@ -13435,7 +13458,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     if let Err(error) =
                         s.db.execute(
                             "DELETE FROM user_mfa WHERE user_id = ?",
-                            &[gol::db::SqlValue::from(user.id.as_str())],
+                            &[rush::db::SqlValue::from(user.id.as_str())],
                         )
                         .await
                     {
@@ -13444,7 +13467,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     if let Err(error) =
                         s.db.execute(
                             "DELETE FROM mfa_recovery_codes WHERE user_id = ?",
-                            &[gol::db::SqlValue::from(user.id.as_str())],
+                            &[rush::db::SqlValue::from(user.id.as_str())],
                         )
                         .await
                     {
@@ -13462,7 +13485,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Json(serde_json::json!({ "enabled": false })).into_response()
                 }
                 Ok(false) => {
-                    GolError::Unauthorized("invalid verification code".to_owned()).into_response()
+                    RushError::Unauthorized("invalid verification code".to_owned()).into_response()
                 }
                 Err(error) => error.into_response(),
             }
@@ -13506,7 +13529,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Err(error) => error.into_response(),
                 },
                 Ok(false) => {
-                    GolError::Unauthorized("invalid verification code".to_owned()).into_response()
+                    RushError::Unauthorized("invalid verification code".to_owned()).into_response()
                 }
                 Err(error) => error.into_response(),
             }
@@ -13534,7 +13557,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .await
             {
                 Ok(true) => Json(serde_json::json!({ "verified": true })).into_response(),
-                Ok(false) => GolError::Unauthorized("invalid mfa code".to_owned()).into_response(),
+                Ok(false) => RushError::Unauthorized("invalid mfa code".to_owned()).into_response(),
                 Err(e) => e.into_response(),
             }
         }
@@ -13644,12 +13667,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             match s.db.execute(
                 "UPDATE passkey_credentials SET label = ? WHERE credential_id = ? AND user_id = ?",
                 &[
-                    gol::db::SqlValue::from(label),
-                    gol::db::SqlValue::from(credential_id.as_str()),
-                    gol::db::SqlValue::from(user.id.as_str()),
+                    rush::db::SqlValue::from(label),
+                    rush::db::SqlValue::from(credential_id.as_str()),
+                    rush::db::SqlValue::from(user.id.as_str()),
                 ],
             ).await {
-                Ok(0) => GolError::NotFound("passkey not found".to_owned()).into_response(),
+                Ok(0) => RushError::NotFound("passkey not found".to_owned()).into_response(),
                 Ok(_) => Json(serde_json::json!({ "renamed": true })).into_response(),
                 Err(error) => error.into_response(),
             }
@@ -13672,13 +13695,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .execute(
                     "DELETE FROM passkey_credentials WHERE credential_id = ? AND user_id = ?",
                     &[
-                        gol::db::SqlValue::from(credential_id.as_str()),
-                        gol::db::SqlValue::from(user.id.as_str()),
+                        rush::db::SqlValue::from(credential_id.as_str()),
+                        rush::db::SqlValue::from(user.id.as_str()),
                     ],
                 )
                 .await
             {
-                Ok(0) => GolError::NotFound("passkey not found".to_owned()).into_response(),
+                Ok(0) => RushError::NotFound("passkey not found".to_owned()).into_response(),
                 Ok(_) => Json(serde_json::json!({ "deleted": true })).into_response(),
                 Err(error) => error.into_response(),
             }
@@ -13772,7 +13795,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             match move_drive_file(s.db.as_ref(), &user.id, &id, input.parent_id.as_deref()).await {
                 Ok(true) => Json(serde_json::json!({"moved":true})).into_response(),
-                Ok(false) => GolError::NotFound("drive file not found".to_owned()).into_response(),
+                Ok(false) => RushError::NotFound("drive file not found".to_owned()).into_response(),
                 Err(error) => error.into_response(),
             }
         }
@@ -13808,7 +13831,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             .await
             {
                 Ok(true) => Json(serde_json::json!({"updated":true})).into_response(),
-                Ok(false) => GolError::NotFound("drive file not found".to_owned()).into_response(),
+                Ok(false) => RushError::NotFound("drive file not found".to_owned()).into_response(),
                 Err(error) => error.into_response(),
             }
         }
@@ -13851,7 +13874,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     }
                     .into_response()
                 }
-                Ok(None) => GolError::NotFound("drive file not found".to_owned()).into_response(),
+                Ok(None) => RushError::NotFound("drive file not found".to_owned()).into_response(),
                 Err(e) => e.into_response(),
             }
         }
@@ -13872,7 +13895,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             match delete_drive_file(s.db.as_ref(), s.store.as_ref(), &user.id, &id).await {
                 Ok(true) => Json(serde_json::json!({ "deleted": true })).into_response(),
-                Ok(false) => GolError::NotFound("drive file not found".to_owned()).into_response(),
+                Ok(false) => RushError::NotFound("drive file not found".to_owned()).into_response(),
                 Err(e) => e.into_response(),
             }
         }
@@ -13941,7 +13964,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             {
                 Some(part) => part,
                 None => {
-                    return GolError::BadRequest("part number must be an integer".to_owned())
+                    return RushError::BadRequest("part number must be an integer".to_owned())
                         .into_response();
                 }
             };
@@ -14007,7 +14030,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             match cancel_drive_upload(s.db.as_ref(), s.store.as_ref(), &user.id, &id).await {
                 Ok(true) => Json(serde_json::json!({"cancelled":true})).into_response(),
-                Ok(false) => GolError::NotFound("upload not found".to_owned()).into_response(),
+                Ok(false) => RushError::NotFound("upload not found".to_owned()).into_response(),
                 Err(error) => error.into_response(),
             }
         }
@@ -14032,7 +14055,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             if input.file_ids.is_empty() || input.file_ids.len() > 100 {
-                return GolError::BadRequest("select between 1 and 100 files".to_owned())
+                return RushError::BadRequest("select between 1 and 100 files".to_owned())
                     .into_response();
             }
             for id in &input.file_ids {
@@ -14041,7 +14064,9 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         match delete_drive_file(s.db.as_ref(), s.store.as_ref(), &user.id, id).await
                         {
                             Ok(true) => Ok(()),
-                            Ok(false) => Err(GolError::NotFound("drive file not found".to_owned())),
+                            Ok(false) => {
+                                Err(RushError::NotFound("drive file not found".to_owned()))
+                            }
                             Err(error) => Err(error),
                         }
                     }
@@ -14054,11 +14079,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .await
                     {
                         Ok(true) => Ok(()),
-                        Ok(false) => Err(GolError::NotFound("drive file not found".to_owned())),
+                        Ok(false) => Err(RushError::NotFound("drive file not found".to_owned())),
                         Err(error) => Err(error),
                     },
                     _ => {
-                        return GolError::BadRequest("action must be move or delete".to_owned())
+                        return RushError::BadRequest("action must be move or delete".to_owned())
                             .into_response();
                     }
                 };
@@ -14196,7 +14221,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             {
                 Ok(true) => Json(serde_json::json!({"updated":true})).into_response(),
                 Ok(false) => {
-                    GolError::NotFound("drive folder not found".to_owned()).into_response()
+                    RushError::NotFound("drive folder not found".to_owned()).into_response()
                 }
                 Err(error) => error.into_response(),
             }
@@ -14218,7 +14243,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             match delete_drive_folder(s.db.as_ref(), &user.id, &id).await {
                 Ok(true) => Json(serde_json::json!({"deleted":true})).into_response(),
                 Ok(false) => {
-                    GolError::NotFound("drive folder not found".to_owned()).into_response()
+                    RushError::NotFound("drive folder not found".to_owned()).into_response()
                 }
                 Err(error) => error.into_response(),
             }
@@ -14235,7 +14260,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             match s.db.query(
                 "SELECT id, display_name, email FROM users WHERE disabled = FALSE AND id <> ? ORDER BY display_name",
-                &[gol::db::SqlValue::from(user.id.as_str())],
+                &[rush::db::SqlValue::from(user.id.as_str())],
             ).await {
                 Ok(rows) => {
                     let users = rows.into_iter().map(|row| serde_json::json!({
@@ -14262,21 +14287,21 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(id) => id.to_owned(),
                 Err(error) => return error.into_response(),
             };
-            match s.db.query_one("SELECT id FROM drive_files WHERE id = ? AND user_id = ?", &[gol::db::SqlValue::from(file_id.as_str()), gol::db::SqlValue::from(user.id.as_str())]).await {
+            match s.db.query_one("SELECT id FROM drive_files WHERE id = ? AND user_id = ?", &[rush::db::SqlValue::from(file_id.as_str()), rush::db::SqlValue::from(user.id.as_str())]).await {
                 Ok(Some(_)) => {}
-                Ok(None) => return GolError::NotFound("drive file not found".to_owned()).into_response(),
+                Ok(None) => return RushError::NotFound("drive file not found".to_owned()).into_response(),
                 Err(error) => return error.into_response(),
             }
             let workspace_rows = match s.db.query(
                 "SELECT p.id, p.shared_with_user_id, u.display_name, u.email, p.permission, p.created_at FROM drive_permissions p JOIN users u ON u.id = p.shared_with_user_id WHERE p.file_id = ? AND p.owner_user_id = ? ORDER BY u.display_name",
-                &[gol::db::SqlValue::from(file_id.as_str()), gol::db::SqlValue::from(user.id.as_str())],
+                &[rush::db::SqlValue::from(file_id.as_str()), rush::db::SqlValue::from(user.id.as_str())],
             ).await {
                 Ok(rows) => rows,
                 Err(error) => return error.into_response(),
             };
             let public_rows = match s.db.query(
                 "SELECT id, expires_at, download_count, created_at, password_hash FROM drive_public_shares WHERE file_id = ? AND user_id = ? ORDER BY created_at DESC",
-                &[gol::db::SqlValue::from(file_id.as_str()), gol::db::SqlValue::from(user.id.as_str())],
+                &[rush::db::SqlValue::from(file_id.as_str()), rush::db::SqlValue::from(user.id.as_str())],
             ).await {
                 Ok(rows) => rows,
                 Err(error) => return error.into_response(),
@@ -14341,7 +14366,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 },
                 "workspace" => {
                     let Some(recipient) = input.user_id else {
-                        return GolError::BadRequest("choose a workspace user".to_owned())
+                        return RushError::BadRequest("choose a workspace user".to_owned())
                             .into_response();
                     };
                     match grant_drive_file_access(
@@ -14358,7 +14383,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         Err(error) => error.into_response(),
                     }
                 }
-                _ => GolError::BadRequest("visibility must be public or workspace".to_owned())
+                _ => RushError::BadRequest("visibility must be public or workspace".to_owned())
                     .into_response(),
             }
         }
@@ -14380,8 +14405,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 s.db.execute(
                     "DELETE FROM drive_permissions WHERE id = ? AND owner_user_id = ?",
                     &[
-                        gol::db::SqlValue::from(id.as_str()),
-                        gol::db::SqlValue::from(user.id.as_str()),
+                        rush::db::SqlValue::from(id.as_str()),
+                        rush::db::SqlValue::from(user.id.as_str()),
                     ],
                 )
                 .await;
@@ -14391,13 +14416,15 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .execute(
                         "DELETE FROM drive_public_shares WHERE id = ? AND user_id = ?",
                         &[
-                            gol::db::SqlValue::from(id.as_str()),
-                            gol::db::SqlValue::from(user.id.as_str()),
+                            rush::db::SqlValue::from(id.as_str()),
+                            rush::db::SqlValue::from(user.id.as_str()),
                         ],
                     )
                     .await
                 {
-                    Ok(0) => GolError::NotFound("drive share not found".to_owned()).into_response(),
+                    Ok(0) => {
+                        RushError::NotFound("drive share not found".to_owned()).into_response()
+                    }
                     Ok(_) => Json(serde_json::json!({"deleted":true})).into_response(),
                     Err(error) => error.into_response(),
                 },
@@ -14417,7 +14444,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             let share = match find_public_drive_share(s.db.as_ref(), &token, s.clock.now_unix()).await {
                 Ok(Some(share)) => share,
-                Ok(None) => return GolError::NotFound("share link not found".to_owned()).into_response(),
+                Ok(None) => return RushError::NotFound("share link not found".to_owned()).into_response(),
                 Err(error) => return error.into_response(),
             };
             let title = html_escape::encode_text(&share.file.filename);
@@ -14459,7 +14486,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                                 {
                                     Ok(Some(preview)) => preview,
                                     Ok(None) => {
-                                        return GolError::NotFound(
+                                        return RushError::NotFound(
                                             "share preview not found".to_owned(),
                                         )
                                         .into_response();
@@ -14539,10 +14566,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 }
                 .into_response(),
                 Ok(Some(_)) => {
-                    GolError::Forbidden("preview is unavailable for this file type".to_owned())
+                    RushError::Forbidden("preview is unavailable for this file type".to_owned())
                         .into_response()
                 }
-                Ok(None) => GolError::NotFound("share link not found".to_owned()).into_response(),
+                Ok(None) => RushError::NotFound("share link not found".to_owned()).into_response(),
                 Err(error) => error.into_response(),
             }
         }
@@ -14574,7 +14601,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     )),
                 }
                 .into_response(),
-                Ok(None) => GolError::NotFound("share link not found".to_owned()).into_response(),
+                Ok(None) => RushError::NotFound("share link not found".to_owned()).into_response(),
                 Err(error) => error.into_response(),
             }
         }
@@ -14614,7 +14641,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     )),
                 }
                 .into_response(),
-                Ok(None) => GolError::NotFound("share link not found".to_owned()).into_response(),
+                Ok(None) => RushError::NotFound("share link not found".to_owned()).into_response(),
                 Err(error) => error.into_response(),
             }
         }
@@ -14793,20 +14820,20 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .db
                 .query_one(
                     "SELECT storage_key FROM backup_jobs WHERE id = ?",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 )
                 .await
             {
                 Ok(Some(row)) => row,
                 Ok(None) => {
-                    return GolError::NotFound("backup not found".to_owned()).into_response();
+                    return RushError::NotFound("backup not found".to_owned()).into_response();
                 }
                 Err(error) => return error.into_response(),
             };
             let key = match row.opt_text("storage_key") {
                 Ok(Some(key)) => key,
                 Ok(None) => {
-                    return GolError::NotFound("backup file not found".to_owned()).into_response();
+                    return RushError::NotFound("backup file not found".to_owned()).into_response();
                 }
                 Err(error) => return error.into_response(),
             };
@@ -14817,7 +14844,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     content_disposition: Some(format!("attachment; filename=\"backup-{id}.json\"")),
                 }
                 .into_response(),
-                Ok(None) => GolError::NotFound("backup file not found".to_owned()).into_response(),
+                Ok(None) => RushError::NotFound("backup file not found".to_owned()).into_response(),
                 Err(error) => error.into_response(),
             }
         }
@@ -14838,13 +14865,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .db
                 .query_one(
                     "SELECT storage_key FROM backup_jobs WHERE id = ?",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 )
                 .await
             {
                 Ok(Some(row)) => row,
                 Ok(None) => {
-                    return GolError::NotFound("backup not found".to_owned()).into_response();
+                    return RushError::NotFound("backup not found".to_owned()).into_response();
                 }
                 Err(error) => return error.into_response(),
             };
@@ -14857,7 +14884,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .db
                 .execute(
                     "DELETE FROM backup_jobs WHERE id = ?",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 )
                 .await
             {
@@ -14993,7 +15020,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             match s.db.query(
                 "SELECT id, mailbox_id, source, status, filename, progress, error, cursor, total, imported, skipped, failed, created_at, updated_at
                  FROM import_jobs WHERE user_id = ? ORDER BY created_at DESC",
-                &[gol::db::SqlValue::from(user.id.as_str())],
+                &[rush::db::SqlValue::from(user.id.as_str())],
             ).await {
                 Ok(rows) => Json(serde_json::json!({ "jobs": rows.into_iter().map(|row| serde_json::json!({
                     "id": row.text("id").unwrap_or_default(), "mailbox_id": row.text("mailbox_id").unwrap_or_default(),
@@ -15020,7 +15047,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
                 Ok(scope) => scope, Err(error) => return error.into_response(),
             };
-            if !scope.contains(&mailbox_id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            if !scope.contains(&mailbox_id) { return RushError::NotFound("mailbox not found".to_owned()).into_response(); }
             if req.body().is_empty() || req.body().len() > 100 * 1024 * 1024 {
                 return settings_validation_response("file", "must be non-empty and no larger than 100 MB");
             }
@@ -15038,10 +15065,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 "INSERT INTO import_jobs (id, user_id, mailbox_id, source, status, filename, progress, error, cursor, total, imported, skipped, created_at, updated_at)
                  VALUES (?, ?, ?, ?, 'queued', ?, 0, NULL, 0, ?, 0, 0, ?, ?)",
                 &[
-                    gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(user.id.as_str()),
-                    gol::db::SqlValue::from(mailbox_id.as_str()), gol::db::SqlValue::from(source.as_str()),
-                    gol::db::SqlValue::from(filename.as_str()), gol::db::SqlValue::from(total as i64),
-                    gol::db::SqlValue::from(now), gol::db::SqlValue::from(now),
+                    rush::db::SqlValue::from(id.as_str()), rush::db::SqlValue::from(user.id.as_str()),
+                    rush::db::SqlValue::from(mailbox_id.as_str()), rush::db::SqlValue::from(source.as_str()),
+                    rush::db::SqlValue::from(filename.as_str()), rush::db::SqlValue::from(total as i64),
+                    rush::db::SqlValue::from(now), rush::db::SqlValue::from(now),
                 ],
             ).await { return error.into_response(); }
             if let Err(error) = dispatch_import_job(Arc::clone(&s), id.clone()).await {
@@ -15059,15 +15086,15 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         async move {
             let user = match authenticate(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
             let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
-            let Some(row) = s.db.query_one("SELECT mailbox_id, source, total FROM import_jobs WHERE id = ? AND user_id = ?", &[gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(user.id.as_str())]).await.map_err(|e| e.into_response()).ok().flatten() else { return GolError::NotFound("import job not found".to_owned()).into_response(); };
+            let Some(row) = s.db.query_one("SELECT mailbox_id, source, total FROM import_jobs WHERE id = ? AND user_id = ?", &[rush::db::SqlValue::from(id.as_str()), rush::db::SqlValue::from(user.id.as_str())]).await.map_err(|e| e.into_response()).ok().flatten() else { return RushError::NotFound("import job not found".to_owned()).into_response(); };
             if row.text("source").ok().as_deref() == Some("imap") && row.i64("total").unwrap_or_default() == 0 {
                 return settings_validation_response("job", "IMAP staging was interrupted; start a new import with credentials");
             }
             let mailbox_id = row.text("mailbox_id").unwrap_or_default();
             let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await { Ok(scope) => scope, Err(error) => return error.into_response() };
-            if !scope.contains(&mailbox_id) { return GolError::NotFound("import job not found".to_owned()).into_response(); }
-            match s.db.execute("UPDATE import_jobs SET status = 'queued', error = NULL, updated_at = ? WHERE id = ? AND user_id = ? AND status IN ('paused', 'cancelled', 'failed')", &[gol::db::SqlValue::from(s.clock.now_unix()), gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(user.id.as_str())]).await {
-                Ok(0) => GolError::BadRequest("job cannot be resumed".to_owned()).into_response(),
+            if !scope.contains(&mailbox_id) { return RushError::NotFound("import job not found".to_owned()).into_response(); }
+            match s.db.execute("UPDATE import_jobs SET status = 'queued', error = NULL, updated_at = ? WHERE id = ? AND user_id = ? AND status IN ('paused', 'cancelled', 'failed')", &[rush::db::SqlValue::from(s.clock.now_unix()), rush::db::SqlValue::from(id.as_str()), rush::db::SqlValue::from(user.id.as_str())]).await {
+                Ok(0) => RushError::BadRequest("job cannot be resumed".to_owned()).into_response(),
                 Ok(_) => match dispatch_import_job(Arc::clone(&s), id.clone()).await {
                     Ok(()) => {
                         audit_request(
@@ -15093,8 +15120,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         async move {
             let user = match authenticate(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
             let id = match req.path_params().require("id") { Ok(id) => id.to_owned(), Err(error) => return error.into_response() };
-            match s.db.execute("UPDATE import_jobs SET status = 'cancelled', updated_at = ? WHERE id = ? AND user_id = ? AND status NOT IN ('completed', 'cancelled')", &[gol::db::SqlValue::from(s.clock.now_unix()), gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(user.id.as_str())]).await {
-                Ok(0) => GolError::NotFound("import job not found".to_owned()).into_response(),
+            match s.db.execute("UPDATE import_jobs SET status = 'cancelled', updated_at = ? WHERE id = ? AND user_id = ? AND status NOT IN ('completed', 'cancelled')", &[rush::db::SqlValue::from(s.clock.now_unix()), rush::db::SqlValue::from(id.as_str()), rush::db::SqlValue::from(user.id.as_str())]).await {
+                Ok(0) => RushError::NotFound("import job not found".to_owned()).into_response(),
                 Ok(_) => {
                     audit_request(
                         &s,
@@ -15144,7 +15171,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Err(error) => return error.into_response(),
                 };
             if !scope.contains(&input.mailbox_id) {
-                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+                return RushError::NotFound("mailbox not found".to_owned()).into_response();
             }
             #[cfg(all(not(target_arch = "wasm32"), feature = "serve"))]
             {
@@ -15176,7 +15203,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
                 Ok(scope) => scope, Err(error) => return error.into_response(),
             };
-            if !scope.contains(&input.mailbox_id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            if !scope.contains(&input.mailbox_id) { return RushError::NotFound("mailbox not found".to_owned()).into_response(); }
             #[cfg(all(not(target_arch = "wasm32"), feature = "serve"))]
             {
                 let session = match crate::imap::connect(&input).await {
@@ -15192,12 +15219,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     "INSERT INTO import_jobs (id, user_id, mailbox_id, source, status, filename, progress, error, cursor, total, imported, skipped, created_at, updated_at)
                      VALUES (?, ?, ?, 'imap', 'fetching', ?, 0, NULL, 0, 0, 0, 0, ?, ?)",
                     &[
-                        gol::db::SqlValue::from(id.as_str()),
-                        gol::db::SqlValue::from(user.id.as_str()),
-                        gol::db::SqlValue::from(input.mailbox_id.as_str()),
-                        gol::db::SqlValue::from(input.folder.as_str()),
-                        gol::db::SqlValue::from(now),
-                        gol::db::SqlValue::from(now),
+                        rush::db::SqlValue::from(id.as_str()),
+                        rush::db::SqlValue::from(user.id.as_str()),
+                        rush::db::SqlValue::from(input.mailbox_id.as_str()),
+                        rush::db::SqlValue::from(input.folder.as_str()),
+                        rush::db::SqlValue::from(now),
+                        rush::db::SqlValue::from(now),
                     ],
                 ).await {
                     return error.into_response();
@@ -15217,7 +15244,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         Ok(_) => {
                             let queued = state.db.query_one(
                                 "SELECT status FROM import_jobs WHERE id = ?",
-                                &[gol::db::SqlValue::from(job_id.as_str())],
+                                &[rush::db::SqlValue::from(job_id.as_str())],
                             ).await.ok().flatten().and_then(|row| row.text("status").ok());
                             if queued.as_deref() == Some("queued") {
                                 let _ = dispatch_import_job(state, job_id).await;
@@ -15227,9 +15254,9 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                             let _ = state.db.execute(
                                 "UPDATE import_jobs SET status = 'failed', error = ?, updated_at = ? WHERE id = ? AND status != 'cancelled'",
                                 &[
-                                    gol::db::SqlValue::from(error.to_string()),
-                                    gol::db::SqlValue::from(state.clock.now_unix()),
-                                    gol::db::SqlValue::from(job_id.as_str()),
+                                    rush::db::SqlValue::from(error.to_string()),
+                                    rush::db::SqlValue::from(state.clock.now_unix()),
+                                    rush::db::SqlValue::from(job_id.as_str()),
                                 ],
                             ).await;
                         }
@@ -15403,15 +15430,15 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(value) => value.to_owned(),
                 Err(error) => return error.into_response(),
             };
-            let booking = match find_public_booking_event(s.db.as_ref(), &user_slug, &event_slug)
-                .await
-            {
-                Ok(Some(booking)) => booking,
-                Ok(None) => {
-                    return GolError::NotFound("booking page not found".to_owned()).into_response();
-                }
-                Err(error) => return error.into_response(),
-            };
+            let booking =
+                match find_public_booking_event(s.db.as_ref(), &user_slug, &event_slug).await {
+                    Ok(Some(booking)) => booking,
+                    Ok(None) => {
+                        return RushError::NotFound("booking page not found".to_owned())
+                            .into_response();
+                    }
+                    Err(error) => return error.into_response(),
+                };
             if user_slug != booking.user_slug {
                 return Redirect::found(format!(
                     "/book/{}/{}",
@@ -15445,21 +15472,22 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .date
                 .and_then(|value| NaiveDate::parse_from_str(&value, "%Y-%m-%d").ok())
             else {
-                return GolError::BadRequest("date must use YYYY-MM-DD".to_owned()).into_response();
-            };
-            let Some(timezone) = query.timezone.and_then(|value| value.parse::<Tz>().ok()) else {
-                return GolError::BadRequest("timezone must be a valid IANA timezone".to_owned())
+                return RushError::BadRequest("date must use YYYY-MM-DD".to_owned())
                     .into_response();
             };
-            let booking = match find_public_booking_event(s.db.as_ref(), &user_slug, &event_slug)
-                .await
-            {
-                Ok(Some(booking)) => booking,
-                Ok(None) => {
-                    return GolError::NotFound("booking page not found".to_owned()).into_response();
-                }
-                Err(error) => return error.into_response(),
+            let Some(timezone) = query.timezone.and_then(|value| value.parse::<Tz>().ok()) else {
+                return RushError::BadRequest("timezone must be a valid IANA timezone".to_owned())
+                    .into_response();
             };
+            let booking =
+                match find_public_booking_event(s.db.as_ref(), &user_slug, &event_slug).await {
+                    Ok(Some(booking)) => booking,
+                    Ok(None) => {
+                        return RushError::NotFound("booking page not found".to_owned())
+                            .into_response();
+                    }
+                    Err(error) => return error.into_response(),
+                };
             let host_timezone =
                 match booking_host_timezone(s.db.as_ref(), &booking.event.user_id).await {
                     Ok(timezone) => timezone,
@@ -15518,9 +15546,9 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let email = input.email.trim().to_ascii_lowercase();
             if input.name.trim().is_empty()
                 || input.name.trim().len() > 120
-                || !gol::validation::is_valid_email(&email)
+                || !rush::validation::is_valid_email(&email)
             {
-                return GolError::BadRequest("enter a name and valid email address".to_owned())
+                return RushError::BadRequest("enter a name and valid email address".to_owned())
                     .into_response();
             }
             let visitor_ip = request_ip(&req).unwrap_or("unknown");
@@ -15539,30 +15567,32 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             if !input.website.trim().is_empty() {
                 return Json(serde_json::json!({"confirmed":true})).into_response();
             }
-            let booking = match find_public_booking_event(s.db.as_ref(), &user_slug, &event_slug)
-                .await
-            {
-                Ok(Some(booking)) => booking,
-                Ok(None) => {
-                    return GolError::NotFound("booking page not found".to_owned()).into_response();
-                }
-                Err(error) => return error.into_response(),
-            };
+            let booking =
+                match find_public_booking_event(s.db.as_ref(), &user_slug, &event_slug).await {
+                    Ok(Some(booking)) => booking,
+                    Ok(None) => {
+                        return RushError::NotFound("booking page not found".to_owned())
+                            .into_response();
+                    }
+                    Err(error) => return error.into_response(),
+                };
             let host_timezone =
                 match booking_host_timezone(s.db.as_ref(), &booking.event.user_id).await {
                     Ok(timezone) => timezone,
                     Err(error) => return error.into_response(),
                 };
             let Ok(timezone) = input.timezone.parse::<Tz>() else {
-                return GolError::BadRequest("timezone must be a valid IANA timezone".to_owned())
+                return RushError::BadRequest("timezone must be a valid IANA timezone".to_owned())
                     .into_response();
             };
             let Some(instant) = chrono::DateTime::<Utc>::from_timestamp(input.starts_at, 0) else {
-                return GolError::BadRequest("invalid appointment time".to_owned()).into_response();
+                return RushError::BadRequest("invalid appointment time".to_owned())
+                    .into_response();
             };
             let date = instant.with_timezone(&timezone).date_naive();
             let Some((day_start, day_end)) = local_day_bounds(date, timezone) else {
-                return GolError::BadRequest("invalid appointment date".to_owned()).into_response();
+                return RushError::BadRequest("invalid appointment date".to_owned())
+                    .into_response();
             };
             let before = i64::from(booking.event.buffer_minutes) * 60;
             let after =
@@ -15592,7 +15622,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .into_iter()
                 .find(|slot| slot.starts_at == input.starts_at && slot.starts_at > now)
             else {
-                return GolError::BadRequest(
+                return RushError::BadRequest(
                     "that appointment time is no longer available".to_owned(),
                 )
                 .into_response();
@@ -15644,7 +15674,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .await
                 {
                     tracing::warn!(%error, "booking confirmation email failed");
-                    return GolError::Internal("could not send booking confirmation".to_owned())
+                    return RushError::Internal("could not send booking confirmation".to_owned())
                         .into_response();
                 }
             }
@@ -15741,7 +15771,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             let storage_used = s.db.query_one(
                 "SELECT COALESCE(SUM(size_bytes), 0) AS bytes FROM drive_files WHERE user_id = ?",
-                &[gol::db::SqlValue::from(user.id.as_str())],
+                &[rush::db::SqlValue::from(user.id.as_str())],
             ).await.ok().flatten().and_then(|row| row.opt_i64("bytes").ok().flatten()).unwrap_or(0).max(0) as u64;
             let ctx = ShellContext {
                 user: &user,
@@ -15835,10 +15865,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             match s.db.execute(
                 "INSERT INTO admin_api_keys (id, name, key_hash, key_prefix, scopes_json, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
                 &[
-                    gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(name),
-                    gol::db::SqlValue::from(key_hash.as_str()), gol::db::SqlValue::from(key_prefix.as_str()),
-                    gol::db::SqlValue::from(scopes_json.as_str()), gol::db::SqlValue::from(now),
-                    gol::db::SqlValue::from(expires_at),
+                    rush::db::SqlValue::from(id.as_str()), rush::db::SqlValue::from(name),
+                    rush::db::SqlValue::from(key_hash.as_str()), rush::db::SqlValue::from(key_prefix.as_str()),
+                    rush::db::SqlValue::from(scopes_json.as_str()), rush::db::SqlValue::from(now),
+                    rush::db::SqlValue::from(expires_at),
                 ],
             ).await {
                 Ok(_) => {
@@ -15868,13 +15898,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .execute(
                     "UPDATE admin_api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
                     &[
-                        gol::db::SqlValue::from(s.clock.now_unix()),
-                        gol::db::SqlValue::from(id.as_str()),
+                        rush::db::SqlValue::from(s.clock.now_unix()),
+                        rush::db::SqlValue::from(id.as_str()),
                     ],
                 )
                 .await
             {
-                Ok(0) => GolError::NotFound("admin API key not found".to_owned()).into_response(),
+                Ok(0) => RushError::NotFound("admin API key not found".to_owned()).into_response(),
                 Ok(_) => {
                     audit_request(
                         &s,
@@ -15954,10 +15984,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             match s.db.execute(
                 "INSERT INTO webhooks (id, name, target_url, secret_box, events_json, enabled, retry_limit, created_at, updated_at) VALUES (?, ?, ?, ?, ?, TRUE, 6, ?, ?)",
                 &[
-                    gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(name),
-                    gol::db::SqlValue::from(endpoint), gol::db::SqlValue::from(encrypted.as_str()),
-                    gol::db::SqlValue::from(events_json.as_str()), gol::db::SqlValue::from(now),
-                    gol::db::SqlValue::from(now),
+                    rush::db::SqlValue::from(id.as_str()), rush::db::SqlValue::from(name),
+                    rush::db::SqlValue::from(endpoint), rush::db::SqlValue::from(encrypted.as_str()),
+                    rush::db::SqlValue::from(events_json.as_str()), rush::db::SqlValue::from(now),
+                    rush::db::SqlValue::from(now),
                 ],
             ).await {
                 Ok(_) => {
@@ -16001,12 +16031,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             match s.db.execute(
                 "UPDATE webhooks SET name = ?, target_url = ?, events_json = ?, enabled = ?, updated_at = ? WHERE id = ?",
                 &[
-                    gol::db::SqlValue::from(name), gol::db::SqlValue::from(endpoint),
-                    gol::db::SqlValue::from(events_json.as_str()), gol::db::SqlValue::from(enabled),
-                    gol::db::SqlValue::from(s.clock.now_unix()), gol::db::SqlValue::from(id.as_str()),
+                    rush::db::SqlValue::from(name), rush::db::SqlValue::from(endpoint),
+                    rush::db::SqlValue::from(events_json.as_str()), rush::db::SqlValue::from(enabled),
+                    rush::db::SqlValue::from(s.clock.now_unix()), rush::db::SqlValue::from(id.as_str()),
                 ],
             ).await {
-                Ok(0) => GolError::NotFound("webhook not found".to_owned()).into_response(),
+                Ok(0) => RushError::NotFound("webhook not found".to_owned()).into_response(),
                 Ok(_) => {
                     audit_request(&s, &req, Some(&actor.id), "admin.webhook.update", Some(("webhook", &id)), serde_json::json!({ "enabled": enabled })).await;
                     Json(serde_json::json!({ "updated": true })).into_response()
@@ -16031,11 +16061,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .db
                 .execute(
                     "DELETE FROM webhooks WHERE id = ?",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 )
                 .await
             {
-                Ok(0) => GolError::NotFound("webhook not found".to_owned()).into_response(),
+                Ok(0) => RushError::NotFound("webhook not found".to_owned()).into_response(),
                 Ok(_) => {
                     audit_request(
                         &s,
@@ -16065,7 +16095,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             match s.db.query(
                 "SELECT id, event_type, payload_json, status, attempts, next_attempt_at, response_code, response_body, created_at, delivered_at FROM webhook_deliveries WHERE webhook_id = ? ORDER BY created_at DESC LIMIT 100",
-                &[gol::db::SqlValue::from(id.as_str())],
+                &[rush::db::SqlValue::from(id.as_str())],
             ).await {
                 Ok(rows) => Json(serde_json::json!({ "deliveries": rows.into_iter().map(|row| serde_json::json!({
                     "id": row.text("id").unwrap_or_default(), "event": row.text("event_type").unwrap_or_default(),
@@ -16100,8 +16130,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             match s.db.execute(
                 "INSERT INTO webhook_deliveries (id, webhook_id, event_type, payload_json, status, attempts, next_attempt_at, created_at) VALUES (?, ?, 'ping', ?, 'pending', 0, ?, ?)",
                 &[
-                    gol::db::SqlValue::from(delivery_id.as_str()), gol::db::SqlValue::from(webhook_id.as_str()),
-                    gol::db::SqlValue::from(payload.as_str()), gol::db::SqlValue::from(now), gol::db::SqlValue::from(now),
+                    rush::db::SqlValue::from(delivery_id.as_str()), rush::db::SqlValue::from(webhook_id.as_str()),
+                    rush::db::SqlValue::from(payload.as_str()), rush::db::SqlValue::from(now), rush::db::SqlValue::from(now),
                 ],
             ).await {
                 Ok(_) => match crate::webhooks::runtime_http_client() {
@@ -16133,9 +16163,9 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let now = s.clock.now_unix();
             match s.db.execute(
                 "UPDATE webhook_deliveries SET status = 'pending', next_attempt_at = ?, attempts = 0 WHERE id = ? AND status != 'delivered'",
-                &[gol::db::SqlValue::from(now), gol::db::SqlValue::from(id.as_str())],
+                &[rush::db::SqlValue::from(now), rush::db::SqlValue::from(id.as_str())],
             ).await {
-                Ok(0) => return GolError::NotFound("retryable webhook delivery not found".to_owned()).into_response(),
+                Ok(0) => return RushError::NotFound("retryable webhook delivery not found".to_owned()).into_response(),
                 Ok(_) => {}
                 Err(error) => return error.into_response(),
             }
@@ -16251,7 +16281,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let kind = input["kind"].as_str().unwrap_or_default();
             let pattern = input["pattern"].as_str().unwrap_or_default().trim().to_ascii_lowercase();
             if !matches!(kind, "allow_sender" | "block_sender")
-                || !gol::validation::is_valid_email(&pattern)
+                || !rush::validation::is_valid_email(&pattern)
             {
                 return settings_validation_response("pattern", "must be a valid sender email address");
             }
@@ -16262,10 +16292,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             match s.db.execute(
                 "INSERT INTO spam_rules (id, field, pattern, action, priority, enabled, created_at) VALUES (?, ?, ?, 'mark', 100, TRUE, ?)",
                 &[
-                    gol::db::SqlValue::from(id.as_str()),
-                    gol::db::SqlValue::from(kind),
-                    gol::db::SqlValue::from(pattern.as_str()),
-                    gol::db::SqlValue::from(s.clock.now_unix()),
+                    rush::db::SqlValue::from(id.as_str()),
+                    rush::db::SqlValue::from(kind),
+                    rush::db::SqlValue::from(pattern.as_str()),
+                    rush::db::SqlValue::from(s.clock.now_unix()),
                 ],
             ).await {
                 Ok(_) => {
@@ -16299,9 +16329,9 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             };
             match s.db.execute(
                 "DELETE FROM spam_rules WHERE id = ? AND field IN ('allow_sender', 'block_sender')",
-                &[gol::db::SqlValue::from(id.as_str())],
+                &[rush::db::SqlValue::from(id.as_str())],
             ).await {
-                Ok(0) => GolError::NotFound("spam list entry not found".to_owned()).into_response(),
+                Ok(0) => RushError::NotFound("spam list entry not found".to_owned()).into_response(),
                 Ok(_) => {
                     audit_request(
                         &s,
@@ -16352,7 +16382,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             if user.role != UserRole::Admin {
-                return GolError::Forbidden("admin role required".to_owned()).into_response();
+                return RushError::Forbidden("admin role required".to_owned()).into_response();
             }
             match load_general(s.db.as_ref()).await {
                 Ok(settings) => Json(settings).into_response(),
@@ -16369,7 +16399,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             if user.role != UserRole::Admin {
-                return GolError::Forbidden("admin role required".to_owned()).into_response();
+                return RushError::Forbidden("admin role required".to_owned()).into_response();
             }
             let input: GeneralSettings = match req.json() {
                 Ok(input) => input,
@@ -16402,8 +16432,9 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         async move {
             let actor = match authenticate_admin(&s, &req).await {
                 Ok(user) => user,
-                Err(GolError::Forbidden(_)) => {
-                    return GolError::Forbidden("admin access required".to_owned()).into_response();
+                Err(RushError::Forbidden(_)) => {
+                    return RushError::Forbidden("admin access required".to_owned())
+                        .into_response();
                 }
                 Err(_) => return Redirect::found("/login").into_response(),
             };
@@ -16415,14 +16446,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .db
                 .query_one(
                     "SELECT id, address, display_name, catch_all FROM mailboxes WHERE id = ?",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 )
                 .await
             {
                 Ok(row) => row,
                 Err(error) => return error.into_response(),
             }) else {
-                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+                return RushError::NotFound("mailbox not found".to_owned()).into_response();
             };
             let users = match list_users(s.db.as_ref(), &actor).await {
                 Ok(users) => users,
@@ -16488,14 +16519,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .query_one(
                         "SELECT id, email, display_name, role, disabled, is_primary, deleted_at
                      FROM users WHERE id = ?",
-                        &[gol::db::SqlValue::from(id.as_str())],
+                        &[rush::db::SqlValue::from(id.as_str())],
                     )
                     .await
                 {
                     Ok(row) => row,
                     Err(error) => return error.into_response(),
                 }) else {
-                    return GolError::NotFound("account not found".to_owned()).into_response();
+                    return RushError::NotFound("account not found".to_owned()).into_response();
                 };
                 let target = User {
                     id: row.text("id").unwrap_or_default(),
@@ -16510,7 +16541,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 let current_is_primary =
                     s.db.query_one(
                         "SELECT is_primary FROM users WHERE id = ?",
-                        &[gol::db::SqlValue::from(actor.id.as_str())],
+                        &[rush::db::SqlValue::from(actor.id.as_str())],
                     )
                     .await
                     .ok()
@@ -16706,7 +16737,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let mut clauses = vec![range];
             if let Some(action) = action.as_deref() {
                 clauses.push("l.action LIKE ?".to_owned());
-                params.push(gol::db::SqlValue::from(action));
+                params.push(rush::db::SqlValue::from(action));
             }
             let sql = format!(
                 "SELECT l.id, l.actor_user_id, u.email AS actor, l.action, l.target_type, l.target_id, l.ip, l.created_at
@@ -16714,10 +16745,10 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                  WHERE {} ORDER BY l.created_at DESC LIMIT ? OFFSET ?",
                 clauses.join(" AND ")
             );
-            params.push(gol::db::SqlValue::from(
+            params.push(rush::db::SqlValue::from(
                 i64::try_from(limit.saturating_add(1)).unwrap_or(101),
             ));
-            params.push(gol::db::SqlValue::from(
+            params.push(rush::db::SqlValue::from(
                 i64::try_from(offset).unwrap_or(i64::MAX),
             ));
             let rows = match s.db.query(&sql, &params).await {
@@ -16840,7 +16871,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Ok(actor) => actor,
                     Err(error) => return error.into_response(),
                 };
-                match gol::db::run_migrations(s.db.as_ref(), crate::schema::MIGRATIONS).await {
+                match rush::db::run_migrations(s.db.as_ref(), crate::schema::MIGRATIONS).await {
                     Ok(applied) => {
                         audit_request(
                             &s,
@@ -17098,12 +17129,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             if !scope.contains(&query.mailbox_id) {
-                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+                return RushError::NotFound("mailbox not found".to_owned()).into_response();
             }
             match s.db.query(
                 "SELECT id, mailbox_id, name, enabled, priority, match_mode, conditions_json, actions_json
                  FROM inbox_rules WHERE mailbox_id = ? ORDER BY priority, created_at, id",
-                &[gol::db::SqlValue::from(query.mailbox_id.as_str())],
+                &[rush::db::SqlValue::from(query.mailbox_id.as_str())],
             ).await {
                 Ok(rows) => {
                     let mut rules = Vec::with_capacity(rows.len());
@@ -17139,13 +17170,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             if !scope.contains(&input.mailbox_id) {
-                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+                return RushError::NotFound("mailbox not found".to_owned()).into_response();
             }
             for action in &input.actions {
                 if action.kind == RuleActionKind::MoveToFolder {
                     let folder = s.db.query_one(
                         "SELECT id FROM folders WHERE mailbox_id = ? AND (id = ? OR slug = ?)",
-                        &[gol::db::SqlValue::from(input.mailbox_id.as_str()), gol::db::SqlValue::from(action.value.as_str()), gol::db::SqlValue::from(action.value.as_str())],
+                        &[rush::db::SqlValue::from(input.mailbox_id.as_str()), rush::db::SqlValue::from(action.value.as_str()), rush::db::SqlValue::from(action.value.as_str())],
                     ).await;
                     if !matches!(folder, Ok(Some(_))) {
                         return settings_validation_response("actions", "move target must be a folder in this mailbox");
@@ -17164,11 +17195,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 "INSERT INTO inbox_rules (id, user_id, mailbox_id, name, enabled, priority, match_mode, conditions_json, actions_json, created_at, updated_at)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 &[
-                    gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(user.id.as_str()),
-                    gol::db::SqlValue::from(input.mailbox_id.as_str()), gol::db::SqlValue::from(input.name.trim()),
-                    gol::db::SqlValue::from(input.enabled), gol::db::SqlValue::from(input.priority),
-                    gol::db::SqlValue::from(mode), gol::db::SqlValue::from(conditions.as_str()),
-                    gol::db::SqlValue::from(actions.as_str()), gol::db::SqlValue::from(now), gol::db::SqlValue::from(now),
+                    rush::db::SqlValue::from(id.as_str()), rush::db::SqlValue::from(user.id.as_str()),
+                    rush::db::SqlValue::from(input.mailbox_id.as_str()), rush::db::SqlValue::from(input.name.trim()),
+                    rush::db::SqlValue::from(input.enabled), rush::db::SqlValue::from(input.priority),
+                    rush::db::SqlValue::from(mode), rush::db::SqlValue::from(conditions.as_str()),
+                    rush::db::SqlValue::from(actions.as_str()), rush::db::SqlValue::from(now), rush::db::SqlValue::from(now),
                 ],
             ).await {
                 Ok(_) => {
@@ -17195,12 +17226,12 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
                 Ok(scope) => scope, Err(error) => return error.into_response(),
             };
-            if !scope.contains(&input.mailbox_id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            if !scope.contains(&input.mailbox_id) { return RushError::NotFound("mailbox not found".to_owned()).into_response(); }
             for action in &input.actions {
                 if action.kind == RuleActionKind::MoveToFolder {
                     let folder = s.db.query_one(
                         "SELECT id FROM folders WHERE mailbox_id = ? AND (id = ? OR slug = ?)",
-                        &[gol::db::SqlValue::from(input.mailbox_id.as_str()), gol::db::SqlValue::from(action.value.as_str()), gol::db::SqlValue::from(action.value.as_str())],
+                        &[rush::db::SqlValue::from(input.mailbox_id.as_str()), rush::db::SqlValue::from(action.value.as_str()), rush::db::SqlValue::from(action.value.as_str())],
                     ).await;
                     if !matches!(folder, Ok(Some(_))) {
                         return settings_validation_response("actions", "move target must be a folder in this mailbox");
@@ -17214,14 +17245,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 "UPDATE inbox_rules SET name = ?, enabled = ?, priority = ?, match_mode = ?, conditions_json = ?, actions_json = ?, updated_at = ?
                  WHERE id = ? AND mailbox_id = ?",
                 &[
-                    gol::db::SqlValue::from(input.name.trim()), gol::db::SqlValue::from(input.enabled),
-                    gol::db::SqlValue::from(input.priority), gol::db::SqlValue::from(mode),
-                    gol::db::SqlValue::from(conditions.as_str()), gol::db::SqlValue::from(actions.as_str()),
-                    gol::db::SqlValue::from(s.clock.now_unix()), gol::db::SqlValue::from(id.as_str()),
-                    gol::db::SqlValue::from(input.mailbox_id.as_str()),
+                    rush::db::SqlValue::from(input.name.trim()), rush::db::SqlValue::from(input.enabled),
+                    rush::db::SqlValue::from(input.priority), rush::db::SqlValue::from(mode),
+                    rush::db::SqlValue::from(conditions.as_str()), rush::db::SqlValue::from(actions.as_str()),
+                    rush::db::SqlValue::from(s.clock.now_unix()), rush::db::SqlValue::from(id.as_str()),
+                    rush::db::SqlValue::from(input.mailbox_id.as_str()),
                 ],
             ).await {
-                Ok(0) => GolError::NotFound("rule not found".to_owned()).into_response(),
+                Ok(0) => RushError::NotFound("rule not found".to_owned()).into_response(),
                 Ok(_) => {
                     audit_request(&s, &req, Some(&user.id), "settings.rule.update", Some(("rule", &id)), serde_json::json!({})).await;
                     Json(serde_json::json!({ "saved": true })).into_response()
@@ -17246,14 +17277,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .db
                 .query_one(
                     "SELECT mailbox_id FROM inbox_rules WHERE id = ?",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 )
                 .await
             {
                 Ok(rule) => rule,
                 Err(error) => return error.into_response(),
             }) else {
-                return GolError::NotFound("rule not found".to_owned()).into_response();
+                return RushError::NotFound("rule not found".to_owned()).into_response();
             };
             let mailbox_id = match rule.text("mailbox_id") {
                 Ok(id) => id,
@@ -17267,15 +17298,15 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Err(error) => return error.into_response(),
                 };
             if !scope.contains(&mailbox_id) {
-                return GolError::NotFound("rule not found".to_owned()).into_response();
+                return RushError::NotFound("rule not found".to_owned()).into_response();
             }
             match s
                 .db
                 .execute(
                     "DELETE FROM inbox_rules WHERE id = ? AND mailbox_id = ?",
                     &[
-                        gol::db::SqlValue::from(id.as_str()),
-                        gol::db::SqlValue::from(mailbox_id.as_str()),
+                        rush::db::SqlValue::from(id.as_str()),
+                        rush::db::SqlValue::from(mailbox_id.as_str()),
                     ],
                 )
                 .await
@@ -17305,8 +17336,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
                 Ok(scope) => scope, Err(error) => return error.into_response(),
             };
-            if !scope.contains(&input.mailbox_id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
-            let rows = match s.db.query("SELECT id FROM inbox_rules WHERE mailbox_id = ?", &[gol::db::SqlValue::from(input.mailbox_id.as_str())]).await {
+            if !scope.contains(&input.mailbox_id) { return RushError::NotFound("mailbox not found".to_owned()).into_response(); }
+            let rows = match s.db.query("SELECT id FROM inbox_rules WHERE mailbox_id = ?", &[rush::db::SqlValue::from(input.mailbox_id.as_str())]).await {
                 Ok(rows) => rows, Err(error) => return error.into_response(),
             };
             let current: BTreeSet<String> = rows.iter().filter_map(|row| row.text("id").ok()).collect();
@@ -17317,8 +17348,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             for (index, id) in input.ids.iter().enumerate() {
                 let priority = i64::try_from(index).unwrap_or(0).saturating_mul(10);
                 if let Err(error) = s.db.execute("UPDATE inbox_rules SET priority = ?, updated_at = ? WHERE id = ? AND mailbox_id = ?", &[
-                    gol::db::SqlValue::from(priority), gol::db::SqlValue::from(s.clock.now_unix()),
-                    gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(input.mailbox_id.as_str()),
+                    rush::db::SqlValue::from(priority), rush::db::SqlValue::from(s.clock.now_unix()),
+                    rush::db::SqlValue::from(id.as_str()), rush::db::SqlValue::from(input.mailbox_id.as_str()),
                 ]).await { return error.into_response(); }
             }
             audit_request(&s, &req, Some(&user.id), "settings.rule.reorder", Some(("mailbox", &input.mailbox_id)), serde_json::json!({ "count": input.ids.len() })).await;
@@ -17335,13 +17366,13 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             let scope = match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::FullAccess).await {
                 Ok(scope) => scope, Err(error) => return error.into_response(),
             };
-            if !scope.contains(&input.mailbox_id) { return GolError::NotFound("mailbox not found".to_owned()).into_response(); }
+            if !scope.contains(&input.mailbox_id) { return RushError::NotFound("mailbox not found".to_owned()).into_response(); }
             let row = match s.db.query_one(
                 "SELECT id, mailbox_id, name, enabled, priority, match_mode, conditions_json, actions_json
                  FROM inbox_rules WHERE id = ? AND mailbox_id = ?",
-                &[gol::db::SqlValue::from(id.as_str()), gol::db::SqlValue::from(input.mailbox_id.as_str())],
+                &[rush::db::SqlValue::from(id.as_str()), rush::db::SqlValue::from(input.mailbox_id.as_str())],
             ).await {
-                Ok(Some(row)) => row, Ok(None) => return GolError::NotFound("rule not found".to_owned()).into_response(),
+                Ok(Some(row)) => row, Ok(None) => return RushError::NotFound("rule not found".to_owned()).into_response(),
                 Err(error) => return error.into_response(),
             };
             let rule = match decode_inbox_rule(&row) { Ok(rule) => rule, Err(error) => return error.into_response() };
@@ -17349,7 +17380,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 "SELECT m.id, m.folder_id, m.sender_address, m.recipient_addresses, m.cc_addresses, m.subject, m.body_text, m.is_read, m.is_starred,
                         EXISTS(SELECT 1 FROM attachments a WHERE a.message_id = m.id) AS has_attachment
                  FROM messages m WHERE m.mailbox_id = ? ORDER BY m.received_at, m.id",
-                &[gol::db::SqlValue::from(input.mailbox_id.as_str())],
+                &[rush::db::SqlValue::from(input.mailbox_id.as_str())],
             ).await {
                 Ok(rows) => rows, Err(error) => return error.into_response(),
             };
@@ -17376,9 +17407,9 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 if let Err(error) = s.db.execute(
                     "UPDATE messages SET folder_id = ?, is_read = ?, is_starred = ? WHERE id = ? AND mailbox_id = ?",
                     &[
-                        gol::db::SqlValue::from(effects.folder_id.as_str()), gol::db::SqlValue::from(effects.is_read),
-                        gol::db::SqlValue::from(effects.is_starred), gol::db::SqlValue::from(message_id.as_str()),
-                        gol::db::SqlValue::from(input.mailbox_id.as_str()),
+                        rush::db::SqlValue::from(effects.folder_id.as_str()), rush::db::SqlValue::from(effects.is_read),
+                        rush::db::SqlValue::from(effects.is_starred), rush::db::SqlValue::from(message_id.as_str()),
+                        rush::db::SqlValue::from(input.mailbox_id.as_str()),
                     ],
                 ).await { return error.into_response(); }
                 applied = applied.saturating_add(1);
@@ -17418,19 +17449,19 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     Err(error) => return error.into_response(),
                 };
             if !scope.contains(&id) {
-                return GolError::NotFound("mailbox not found".to_owned()).into_response();
+                return RushError::NotFound("mailbox not found".to_owned()).into_response();
             }
             let mailbox = match s
                 .db
                 .query_one(
                     "SELECT address, display_name FROM mailboxes WHERE id = ?",
-                    &[gol::db::SqlValue::from(id.as_str())],
+                    &[rush::db::SqlValue::from(id.as_str())],
                 )
                 .await
             {
                 Ok(Some(mailbox)) => mailbox,
                 Ok(None) => {
-                    return GolError::NotFound("mailbox not found".to_owned()).into_response();
+                    return RushError::NotFound("mailbox not found".to_owned()).into_response();
                 }
                 Err(error) => return error.into_response(),
             };
@@ -17441,8 +17472,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .query_one(
                     "SELECT permission FROM mailbox_members WHERE mailbox_id = ? AND user_id = ?",
                     &[
-                        gol::db::SqlValue::from(id.as_str()),
-                        gol::db::SqlValue::from(user.id.as_str()),
+                        rush::db::SqlValue::from(id.as_str()),
+                        rush::db::SqlValue::from(user.id.as_str()),
                     ],
                 )
                 .await
@@ -17505,7 +17536,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             ]
             .contains(&section.as_str())
             {
-                return GolError::NotFound("settings page not found".to_owned()).into_response();
+                return RushError::NotFound("settings page not found".to_owned()).into_response();
             }
             let scope =
                 match resolve_mailbox_scope(s.db.as_ref(), &user.id, MailboxPermission::ReadOnly)
@@ -17556,14 +17587,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     "SELECT id FROM login_mfa_challenges
                      WHERE token_hash = ? AND used_at IS NULL AND expires_at > ? AND attempts < 5",
                     &[
-                        gol::db::SqlValue::from(hash.as_str()),
-                        gol::db::SqlValue::from(s.clock.now_unix()),
+                        rush::db::SqlValue::from(hash.as_str()),
+                        rush::db::SqlValue::from(s.clock.now_unix()),
                     ],
                 )
                 .await
             {
                 Ok(Some(_)) => Html(
-                    r#"<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Verify sign-in — mail-gol</title><link rel="stylesheet" href="/static/app.css"></head><body><main class="login-shell"><section class="login-card"><h1>Verify it’s you</h1><p class="login-sub">Enter an authenticator code or a recovery code to finish signing in.</p><form method="post" action="/login/mfa" class="form-stack"><label class="field-label" for="code">Verification code</label><input class="input" id="code" name="code" autocomplete="one-time-code" inputmode="numeric" required autofocus><button class="pill-btn primary" type="submit">Continue</button></form><button class="pill-btn" type="button" id="mfa-passkey" data-mfa="true">Use a passkey</button><p class="login-sub" id="passkey-login-status" role="status" aria-live="polite"></p></section></main><script src="/static/app.js" defer></script></body></html>"#.to_owned(),
+                    r#"<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Verify sign-in — Mailer</title><link rel="stylesheet" href="/static/app.css"></head><body><main class="login-shell"><section class="login-card"><h1>Verify it’s you</h1><p class="login-sub">Enter an authenticator code or a recovery code to finish signing in.</p><form method="post" action="/login/mfa" class="form-stack"><label class="field-label" for="code">Verification code</label><input class="input" id="code" name="code" autocomplete="one-time-code" inputmode="numeric" required autofocus><button class="pill-btn primary" type="submit">Continue</button></form><button class="pill-btn" type="button" id="mfa-passkey" data-mfa="true">Use a passkey</button><p class="login-sub" id="passkey-login-status" role="status" aria-live="polite"></p></section></main><script src="/static/app.js" defer></script></body></html>"#.to_owned(),
                 )
                 .into_response(),
                 Ok(None) => Redirect::see_other("/login").into_response(),

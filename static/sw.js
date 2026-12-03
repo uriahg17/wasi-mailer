@@ -4,9 +4,9 @@ self.addEventListener("push", (event) => {
   event.waitUntil((async () => {
     const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
     if (windows.some((client) => client.visibilityState === "visible")) return;
-    await self.registration.showNotification(payload.title || "mail-gol", {
+    await self.registration.showNotification(payload.title || "Mailer", {
       body: payload.body || "You have a new notification.",
-      tag: payload.tag || "mail-gol",
+      tag: payload.tag || "mailer",
       data: { url: payload.url || "/inbox" }
     });
   })());

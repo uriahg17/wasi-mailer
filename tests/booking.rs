@@ -6,14 +6,14 @@
 
 use base64::Engine;
 use bytes::Bytes;
-use gol::db::{Database, SqlValue};
 use http::{Method, StatusCode};
-use mail_gol::backup::BackupDocument;
-use mail_gol::booking::{
+use mailer::backup::BackupDocument;
+use mailer::booking::{
     AvailabilityRange, BookingEventInput, WeeklyAvailability, ensure_booking_slug,
     save_booking_event,
 };
-use mail_gol::seed::DEMO_ALICE_EMAIL;
+use mailer::seed::DEMO_ALICE_EMAIL;
+use rush::db::{Database, SqlValue};
 
 #[path = "support/phase5.rs"]
 mod support;

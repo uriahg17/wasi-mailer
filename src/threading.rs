@@ -1,8 +1,8 @@
 //! Clean-room RFC 5322 email threading, subject normalization, and Message-ID helpers.
 
-use gol::auth::password::generate_opaque_token;
-use gol::db::{Database, SqlValue};
-use gol::error::Result;
+use rush::auth::password::generate_opaque_token;
+use rush::db::{Database, SqlValue};
+use rush::error::Result;
 
 /// Normalizes an email subject by repeatedly stripping leading `Re:`, `Fwd:`, and `Fw:` prefixes
 /// (case-insensitively) and collapsing outer whitespace.

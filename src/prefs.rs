@@ -1,7 +1,7 @@
 //! User-scoped interface preferences with forward-compatible JSON storage.
 
-use gol::db::{Database, SqlDialect, SqlValue};
-use gol::error::{GolError, Result};
+use rush::db::{Database, SqlDialect, SqlValue};
+use rush::error::{Result, RushError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -118,7 +118,7 @@ pub async fn get_prefs(db: &dyn Database, user_id: &str) -> Result<UserPreferenc
     };
     let serialized = row.text("prefs_json")?;
     serde_json::from_str(&serialized).map_err(|error| {
-        GolError::Internal(format!("stored user preferences are invalid: {error}"))
+        RushError::Internal(format!("stored user preferences are invalid: {error}"))
     })
 }
 
@@ -130,13 +130,15 @@ pub async fn put_prefs(
     now: i64,
 ) -> Result<UserPreferences> {
     let current = get_prefs(db, user_id).await?;
-    let mut merged = serde_json::to_value(current)
-        .map_err(|error| GolError::Internal(format!("could not serialize preferences: {error}")))?;
+    let mut merged = serde_json::to_value(current).map_err(|error| {
+        RushError::Internal(format!("could not serialize preferences: {error}"))
+    })?;
     merge_patch(&mut merged, patch);
     let preferences: UserPreferences = serde_json::from_value(merged)
-        .map_err(|error| GolError::BadRequest(format!("invalid preference patch: {error}")))?;
-    let serialized = serde_json::to_string(&preferences)
-        .map_err(|error| GolError::Internal(format!("could not serialize preferences: {error}")))?;
+        .map_err(|error| RushError::BadRequest(format!("invalid preference patch: {error}")))?;
+    let serialized = serde_json::to_string(&preferences).map_err(|error| {
+        RushError::Internal(format!("could not serialize preferences: {error}"))
+    })?;
     let sql = match db.dialect() {
         SqlDialect::Mysql => {
             "INSERT INTO user_preferences (user_id, prefs_json, updated_at) VALUES (?, ?, ?)

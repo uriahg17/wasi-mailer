@@ -2,11 +2,11 @@
 //!
 //! All capabilities are standard role/ACL-controlled features with no external license gates.
 
-use gol::auth::password::{PASSKEY_ONLY_SENTINEL, generate_opaque_token, hash_password};
-use gol::authz::{Decision, Policy, require};
-use gol::db::{Database, SqlDialect, SqlValue};
-use gol::error::{GolError, Result, ValidationErrors};
-use gol::validation::{Validate, finish_validation, is_valid_email};
+use rush::auth::password::{PASSKEY_ONLY_SENTINEL, generate_opaque_token, hash_password};
+use rush::authz::{Decision, Policy, require};
+use rush::db::{Database, SqlDialect, SqlValue};
+use rush::error::{Result, RushError, ValidationErrors};
+use rush::validation::{Validate, finish_validation, is_valid_email};
 use serde::{Deserialize, Serialize};
 
 use crate::access::{MailboxPermission, MailboxScope, UserRole};
@@ -172,8 +172,9 @@ pub async fn create_user_with_mailbox(
         onboarding_complete: false,
         ..crate::prefs::UserPreferences::default()
     };
-    let prefs_json = serde_json::to_string(&preferences)
-        .map_err(|error| GolError::Internal(format!("could not serialize preferences: {error}")))?;
+    let prefs_json = serde_json::to_string(&preferences).map_err(|error| {
+        RushError::Internal(format!("could not serialize preferences: {error}"))
+    })?;
     db.execute(
         "INSERT INTO user_preferences (user_id, prefs_json, updated_at) VALUES (?, ?, ?)",
         &[
@@ -232,7 +233,7 @@ pub async fn grant_mailbox_access(
         .await?
         .is_none()
     {
-        return Err(GolError::NotFound("active account not found".to_owned()));
+        return Err(RushError::NotFound("active account not found".to_owned()));
     }
     if db
         .query_one(
@@ -242,7 +243,7 @@ pub async fn grant_mailbox_access(
         .await?
         .is_none()
     {
-        return Err(GolError::NotFound("mailbox not found".to_owned()));
+        return Err(RushError::NotFound("mailbox not found".to_owned()));
     }
 
     let sql = match db.dialect() {
@@ -384,7 +385,7 @@ pub async fn upsert_domain_branding(
     })
 }
 
-/// Fetches branding for `domain_id` (returns default `mail-gol` branding if unset).
+/// Fetches branding for `domain_id` (returns default Mailer branding if unset).
 pub async fn get_domain_branding(db: &dyn Database, domain_id: &str) -> Result<DomainBranding> {
     if let Some(row) = db
         .query_one(
@@ -402,7 +403,7 @@ pub async fn get_domain_branding(db: &dyn Database, domain_id: &str) -> Result<D
     }
     Ok(DomainBranding {
         domain_id: domain_id.to_owned(),
-        app_name: "mail-gol".to_owned(),
+        app_name: "Mailer".to_owned(),
         logo_url: None,
         accent_color: default_accent(),
     })
@@ -446,7 +447,7 @@ pub async fn create_forwarding_rule(
     now_unix: i64,
 ) -> Result<ForwardingRule> {
     if !full_scope.contains(mailbox_id) {
-        return Err(GolError::Forbidden(
+        return Err(RushError::Forbidden(
             "full_access permission required to manage forwarding".to_owned(),
         ));
     }
@@ -487,7 +488,7 @@ pub async fn list_forwarding_rules(
     mailbox_id: &str,
 ) -> Result<Vec<ForwardingRule>> {
     if !full_scope.contains(mailbox_id) {
-        return Err(GolError::Forbidden(
+        return Err(RushError::Forbidden(
             "full_access permission required to view forwarding".to_owned(),
         ));
     }

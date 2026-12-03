@@ -1,7 +1,7 @@
 //! Mailbox-scoped inbox rules and their pure condition evaluator.
 
-use gol::db::{Database, SqlValue};
-use gol::error::{GolError, Result};
+use rush::db::{Database, SqlValue};
+use rush::error::{Result, RushError};
 use serde::{Deserialize, Serialize};
 
 /// Condition matching mode for a rule.
@@ -268,7 +268,7 @@ async fn system_folder_id(db: &dyn Database, mailbox_id: &str, role: &str) -> Re
         )
         .await?
     else {
-        return Err(GolError::NotFound(format!(
+        return Err(RushError::NotFound(format!(
             "mailbox `{mailbox_id}` has no {role} folder"
         )));
     };

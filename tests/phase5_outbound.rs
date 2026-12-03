@@ -3,13 +3,13 @@
 #![allow(missing_docs)]
 
 use bytes::Bytes;
-use gol::db::{Database, SqlValue};
-use gol::error::{GolError, Result};
-use gol::mail::{OutboundEmail, SendReceipt};
 use http::{Method, StatusCode};
-use mail_gol::outbound::process_outbound_job;
-use mail_gol::providers::MailTransportResolver;
-use mail_gol::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
+use mailer::outbound::process_outbound_job;
+use mailer::providers::MailTransportResolver;
+use mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
+use rush::db::{Database, SqlValue};
+use rush::error::{Result, RushError};
+use rush::mail::{OutboundEmail, SendReceipt};
 
 #[path = "support/phase5.rs"]
 mod support;
@@ -24,7 +24,7 @@ impl MailTransportResolver for FailingResolver {
         _sender_domain: &str,
         _email: OutboundEmail,
     ) -> Result<SendReceipt> {
-        Err(GolError::BadRequest("mock delivery failure".to_owned()))
+        Err(RushError::BadRequest("mock delivery failure".to_owned()))
     }
 }
 

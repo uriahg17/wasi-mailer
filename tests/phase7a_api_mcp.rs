@@ -1,10 +1,10 @@
 #![allow(missing_docs)]
 
-use gol::auth::password::hash_token_sha256;
-use gol::db::{Database, SqlValue};
-use gol::testing::TestApp;
 use http::{Method, StatusCode};
-use mail_gol::seed::DEMO_ALICE_EMAIL;
+use mailer::seed::DEMO_ALICE_EMAIL;
+use rush::auth::password::hash_token_sha256;
+use rush::db::{Database, SqlValue};
+use rush::testing::TestApp;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[path = "support/phase5.rs"]
@@ -53,14 +53,14 @@ async fn issue_key(harness: &support::Harness, scopes: &str, mailbox_ids: Option
     token
 }
 
-async fn bearer_get(app: &TestApp, path: &str, token: &str) -> gol::response::Response {
+async fn bearer_get(app: &TestApp, path: &str, token: &str) -> rush::response::Response {
     let authorization = format!("Bearer {token}");
     app.get(path, &[("authorization", authorization.as_str())])
         .await
 }
 
 #[expect(clippy::expect_used, reason = "MCP requests need valid JSON fixtures")]
-async fn post_mcp(app: &TestApp, token: &str, body: serde_json::Value) -> gol::response::Response {
+async fn post_mcp(app: &TestApp, token: &str, body: serde_json::Value) -> rush::response::Response {
     let authorization = format!("Bearer {token}");
     let headers = [
         ("authorization", authorization.as_str()),
@@ -112,7 +112,7 @@ async fn api_scope_mailbox_and_cursor_pagination() {
         StatusCode::FORBIDDEN
     );
 
-    let alice_mailboxes = mail_gol::repo::list_accessible_mailboxes(
+    let alice_mailboxes = mailer::repo::list_accessible_mailboxes(
         harness.db.as_ref(),
         &harness
             .db
@@ -320,7 +320,7 @@ async fn mcp_initialize_tools_call_scope_and_foreign_mailbox() {
         .expect("Alice row")
         .text("id")
         .expect("Alice ID");
-    let alice_mailboxes = mail_gol::repo::list_accessible_mailboxes(harness.db.as_ref(), &alice_id)
+    let alice_mailboxes = mailer::repo::list_accessible_mailboxes(harness.db.as_ref(), &alice_id)
         .await
         .expect("Alice mailboxes");
     assert!(

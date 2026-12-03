@@ -1,8 +1,8 @@
 //! Clean-room 3-dialect (`SQLite`/`D1`, `PostgreSQL`, `MySQL`) embedded forward-only migrations.
 
-use gol::db::Migration;
+use rush::db::Migration;
 
-/// Embedded forward-only migrations for `mail-gol`.
+/// Embedded forward-only migrations for `mailer`.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: "0001",

@@ -1,4 +1,4 @@
-//! `mail-gol` — Clean-room pure-Rust WebAssembly webmail server built on `gol`.
+//! `mailer` — Clean-room pure-Rust WebAssembly webmail server built on `rush`.
 
 pub mod access;
 pub mod admin;

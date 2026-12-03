@@ -1,7 +1,7 @@
 #![allow(missing_docs)]
 
-use gol::db::{Database, SqlValue};
-use mail_gol::scheduler::run_scheduled;
+use mailer::scheduler::run_scheduled;
+use rush::db::{Database, SqlValue};
 
 #[path = "support/phase5.rs"]
 mod support;

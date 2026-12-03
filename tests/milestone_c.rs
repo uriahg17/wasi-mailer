@@ -5,20 +5,20 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use gol::db::sqlite::SqliteDatabase;
-use gol::db::{Database, SqlValue, run_migrations};
-use gol::mail::MemoryMailTransport;
-use gol::queue::{MemoryQueue, QueueProducer};
-use gol::storage::{MemoryObjectStore, ObjectStore};
-use mail_gol::access::{MailboxPermission, resolve_mailbox_scope};
-use mail_gol::import::process_import_job_chunk;
-use mail_gol::inbound::{
+use mailer::access::{MailboxPermission, resolve_mailbox_scope};
+use mailer::import::process_import_job_chunk;
+use mailer::inbound::{
     INBOUND_QUEUE_NAME, InboundConsumer, InboundJob, ingest_raw_email,
     process_inbound_job_with_transport,
 };
-use mail_gol::repo::{MailView, get_attachment, get_message_detail, list_messages};
-use mail_gol::schema::MIGRATIONS;
-use mail_gol::seed::seed_demo_data;
+use mailer::repo::{MailView, get_attachment, get_message_detail, list_messages};
+use mailer::schema::MIGRATIONS;
+use mailer::seed::seed_demo_data;
+use rush::db::sqlite::SqliteDatabase;
+use rush::db::{Database, SqlValue, run_migrations};
+use rush::mail::MemoryMailTransport;
+use rush::queue::{MemoryQueue, QueueProducer};
+use rush::storage::{MemoryObjectStore, ObjectStore};
 
 const MULTIPART_RAW_EML: &[u8] = concat!(
     "From: External Sender <ext@sender.test>\r\n",
@@ -355,7 +355,7 @@ async fn inbound_mime_parse_threading_attachments_and_idempotency() {
         &scope,
         &MailView::Inbox,
         Some("mb_alice"),
-        gol::PageRequest::default(),
+        rush::PageRequest::default(),
         1_764_676_001,
     )
     .await
@@ -471,7 +471,7 @@ async fn routing_rules_move_star_mark_read_and_reject() {
         &scope,
         &MailView::Archived,
         Some("mb_alice"),
-        gol::PageRequest::default(),
+        rush::PageRequest::default(),
         1_764_676_001,
     )
     .await
@@ -487,7 +487,7 @@ async fn routing_rules_move_star_mark_read_and_reject() {
         &scope,
         &MailView::Inbox,
         Some("mb_alice"),
-        gol::PageRequest::default(),
+        rush::PageRequest::default(),
         1_764_676_001,
     )
     .await
@@ -546,7 +546,7 @@ async fn inbound_spam_signals_file_to_spam_and_persist_score() {
         &scope,
         &MailView::Spam,
         Some("mb_alice"),
-        gol::PageRequest::default(),
+        rush::PageRequest::default(),
         1_764_680_000,
     )
     .await

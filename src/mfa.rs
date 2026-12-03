@@ -2,15 +2,15 @@
 
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use gol::auth::password::{generate_opaque_token, hash_token_sha256};
-use gol::db::{Database, SqlValue};
-use gol::error::{GolError, Result};
 use hmac::{Hmac, Mac};
 use p256::ecdsa::signature::Verifier;
 use p256::ecdsa::{Signature as P256Signature, VerifyingKey as P256VerifyingKey};
 use p256::pkcs8::DecodePublicKey as P256DecodePublicKey;
 use rsa::RsaPublicKey;
 use rsa::pkcs1v15::VerifyingKey as RsaVerifyingKey;
+use rush::auth::password::{generate_opaque_token, hash_token_sha256};
+use rush::db::{Database, SqlValue};
+use rush::error::{Result, RushError};
 use serde::{Deserialize, Serialize};
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -71,7 +71,7 @@ pub fn base32_decode(input: &str) -> Option<Vec<u8>> {
 pub fn generate_totp(secret_bytes: &[u8], unix_secs: i64) -> Result<String> {
     let counter = u64::try_from(unix_secs.max(0)).unwrap_or(0) / 30;
     let mut mac = HmacSha1::new_from_slice(secret_bytes)
-        .map_err(|_| GolError::Internal("invalid hmac key".to_owned()))?;
+        .map_err(|_| RushError::Internal("invalid hmac key".to_owned()))?;
     mac.update(&counter.to_be_bytes());
     let hash = mac.finalize().into_bytes();
     let offset = usize::from(hash[19] & 0x0f);
@@ -122,7 +122,7 @@ pub async fn enroll_totp(
     let raw_secret = generate_opaque_token("totp")?;
     let secret_b32 = base32_encode(&raw_secret.as_bytes()[..20]);
     let otpauth_uri = format!(
-        "otpauth://totp/mail-gol:{user_email}?secret={secret_b32}&issuer=mail-gol&digits=6&period=30"
+        "otpauth://totp/mailer:{user_email}?secret={secret_b32}&issuer=mailer&digits=6&period=30"
     );
 
     db.execute(
@@ -187,7 +187,7 @@ pub async fn verify_and_enable_totp(
         )
         .await?
     else {
-        return Err(GolError::NotFound("mfa enrollment not found".to_owned()));
+        return Err(RushError::NotFound("mfa enrollment not found".to_owned()));
     };
     let secret = row.text("totp_secret_b32")?;
     if !verify_totp(&secret, code, now_unix)? {
@@ -244,10 +244,10 @@ pub async fn regenerate_recovery_codes(db: &dyn Database, user_id: &str) -> Resu
         )
         .await?
     else {
-        return Err(GolError::Conflict("TOTP is not enabled".to_owned()));
+        return Err(RushError::Conflict("TOTP is not enabled".to_owned()));
     };
     if !row.bool("enabled")? {
-        return Err(GolError::Conflict("TOTP is not enabled".to_owned()));
+        return Err(RushError::Conflict("TOTP is not enabled".to_owned()));
     }
     db.execute(
         "DELETE FROM mfa_recovery_codes WHERE user_id = ?",
@@ -375,7 +375,7 @@ pub async fn verify_passkey_assertion(
     rp_id: &str,
     now_unix: i64,
 ) -> Result<PasskeyAssertionResult> {
-    let unauthorized = || GolError::Unauthorized("invalid passkey assertion".to_owned());
+    let unauthorized = || RushError::Unauthorized("invalid passkey assertion".to_owned());
     let challenge_row = db
         .query_one(
             "SELECT user_id, purpose FROM webauthn_challenges
@@ -515,7 +515,7 @@ pub async fn register_passkey(
         )
         .await?;
     if deleted == 0 {
-        return Err(GolError::BadRequest(
+        return Err(RushError::BadRequest(
             "invalid or expired passkey challenge".to_owned(),
         ));
     }

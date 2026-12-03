@@ -4,7 +4,7 @@
 
 use hmac::{Hmac, Mac};
 use http::{Method, StatusCode};
-use mail_gol::providers::verify_relay_signature;
+use mailer::providers::verify_relay_signature;
 use sha2::Sha256;
 
 #[path = "support/phase5.rs"]
@@ -40,8 +40,8 @@ async fn signed_relay_accepts_valid_mime_and_rejects_tampered_or_expired_request
             Method::POST,
             "/api/inbound",
             &[
-                ("x-mailgol-signature", &signature),
-                ("x-mailgol-timestamp", timestamp),
+                ("x-mailer-signature", &signature),
+                ("x-mailer-timestamp", timestamp),
             ],
             body.clone(),
         )
@@ -55,8 +55,8 @@ async fn signed_relay_accepts_valid_mime_and_rejects_tampered_or_expired_request
             Method::POST,
             "/api/inbound",
             &[
-                ("x-mailgol-signature", "sha256=00"),
-                ("x-mailgol-timestamp", timestamp),
+                ("x-mailer-signature", "sha256=00"),
+                ("x-mailer-timestamp", timestamp),
             ],
             body.clone(),
         )
@@ -71,8 +71,8 @@ async fn signed_relay_accepts_valid_mime_and_rejects_tampered_or_expired_request
             Method::POST,
             "/api/inbound",
             &[
-                ("x-mailgol-signature", &expired_signature),
-                ("x-mailgol-timestamp", expired_timestamp),
+                ("x-mailer-signature", &expired_signature),
+                ("x-mailer-timestamp", expired_timestamp),
             ],
             body,
         )

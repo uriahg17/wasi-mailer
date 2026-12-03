@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use gol::http_client::{HttpClient, HttpRequest, HttpResponse};
+use rush::http_client::{HttpClient, HttpRequest, HttpResponse};
 use serde::{Deserialize, Serialize};
 
 const API_BASE: &str = "https://api.cloudflare.com/client/v4";
@@ -320,7 +320,7 @@ impl CloudflareApi {
                 "POST",
                 &format!("/zones/{}/email/routing/rules", path_segment(zone_id)),
                 Some(serde_json::json!({
-                    "name": format!("Mail-Gol {recipient}"),
+                    "name": format!("Mailer {recipient}"),
                     "enabled": true,
                     "matchers": [{"type":"literal","field":"to","value":recipient}],
                     "actions": [{"type":"worker","value":worker}]
@@ -513,7 +513,7 @@ fn query_component(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gol::http_client::{HttpResponse, MemoryHttpClient};
+    use rush::http_client::{HttpResponse, MemoryHttpClient};
 
     fn response(value: serde_json::Value) -> HttpResponse {
         HttpResponse {
@@ -587,7 +587,7 @@ mod tests {
             serde_json::json!({"success":true,"result":{"id":"dns_1","type":"TXT","name":"example.test","content":"v=spf2","ttl":1,"proxied":false}}),
             serde_json::json!({"success":true,"result":{"id":"dns_1"}}),
             serde_json::json!({"success":true,"result":[]}),
-            serde_json::json!({"success":true,"result":{"id":"rule_1","name":"Mail user@example.test","enabled":true,"matchers":[{"type":"literal","field":"to","value":"user@example.test"}],"actions":[{"type":"worker","value":"mail-gol"}]}}),
+            serde_json::json!({"success":true,"result":{"id":"rule_1","name":"Mail user@example.test","enabled":true,"matchers":[{"type":"literal","field":"to","value":"user@example.test"}],"actions":[{"type":"worker","value":"mailer"}]}}),
             serde_json::json!({"success":true,"result":{"id":"rule_1"}}),
         ] {
             http.push_response(response(value))
@@ -620,7 +620,7 @@ mod tests {
         assert!(api.delete_dns_record("zone_1", "dns_1").await.is_ok());
         assert!(api.list_email_routing_rules("zone_1").await.is_ok());
         assert!(
-            api.create_worker_rule("zone_1", "user@example.test", "mail-gol")
+            api.create_worker_rule("zone_1", "user@example.test", "mailer")
                 .await
                 .is_ok()
         );

@@ -3,13 +3,13 @@
 use std::collections::BTreeMap;
 
 use bytes::Bytes;
-use gol::auth::password::generate_opaque_token;
-use gol::authz::require;
-use gol::db::SqlDialect;
-use gol::db::{Database, SqlValue};
-use gol::error::{GolError, Result};
-use gol::queue::MemoryQueue;
-use gol::storage::ObjectStore;
+use rush::auth::password::generate_opaque_token;
+use rush::authz::require;
+use rush::db::SqlDialect;
+use rush::db::{Database, SqlValue};
+use rush::error::{Result, RushError};
+use rush::queue::MemoryQueue;
+use rush::storage::ObjectStore;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -125,7 +125,7 @@ pub async fn save_backup_settings(
     now: i64,
 ) -> Result<()> {
     let value = serde_json::to_string(settings)
-        .map_err(|error| GolError::Internal(format!("serialize backup settings: {error}")))?;
+        .map_err(|error| RushError::Internal(format!("serialize backup settings: {error}")))?;
     let sql = if db.dialect() == SqlDialect::Mysql {
         "INSERT INTO app_settings (`key`, `value`, updated_at) VALUES ('backup', ?, ?) ON DUPLICATE KEY UPDATE `value` = VALUES(`value`), updated_at = VALUES(updated_at)"
     } else {
@@ -139,7 +139,7 @@ pub async fn save_backup_settings(
 /// Returns per-table row counts after validating the backup's table allowlist and shape.
 pub fn preview_backup(doc: &BackupDocument) -> Result<BTreeMap<String, usize>> {
     if doc.format_version != 1 {
-        return Err(GolError::BadRequest(
+        return Err(RushError::BadRequest(
             "unsupported backup format version".to_owned(),
         ));
     }
@@ -160,7 +160,7 @@ pub fn preview_backup(doc: &BackupDocument) -> Result<BTreeMap<String, usize>> {
             .iter()
             .find(|(name, _)| *name == table.table)
         else {
-            return Err(GolError::BadRequest(format!(
+            return Err(RushError::BadRequest(format!(
                 "backup contains an unsupported table: {}",
                 table.table
             )));
@@ -175,7 +175,7 @@ pub fn preview_backup(doc: &BackupDocument) -> Result<BTreeMap<String, usize>> {
                 .iter()
                 .any(|row| row.len() != table.columns.len())
         {
-            return Err(GolError::BadRequest(format!(
+            return Err(RushError::BadRequest(format!(
                 "backup table shape is invalid: {}",
                 table.table
             )));
@@ -194,12 +194,12 @@ pub async fn create_backup_job(
 ) -> Result<BackupJob> {
     let doc = export_backup_contents(db, now).await?;
     let bytes = serde_json::to_vec(&doc)
-        .map_err(|error| GolError::Internal(format!("serialize backup: {error}")))?;
+        .map_err(|error| RushError::Internal(format!("serialize backup: {error}")))?;
     let id = generate_opaque_token("bkp")?;
     let storage_key = format!("backups/{id}.json");
     let checksum = hex::encode(Sha256::digest(&bytes));
     let size_bytes = i64::try_from(bytes.len())
-        .map_err(|_| GolError::Internal("backup size is too large".to_owned()))?;
+        .map_err(|_| RushError::Internal("backup size is too large".to_owned()))?;
     store
         .put(&storage_key, Bytes::from(bytes), Some("application/json"))
         .await?;
@@ -1215,7 +1215,7 @@ async fn export_backup_contents(db: &dyn Database, now_unix: i64) -> Result<Back
                         serde_json::Value::String(format!("hex:{}", hex::encode(value)))
                     }
                     None => {
-                        return Err(GolError::Internal(format!(
+                        return Err(RushError::Internal(format!(
                             "backup row for {table} omitted {column}"
                         )));
                     }
@@ -1491,7 +1491,7 @@ pub async fn restore_backup(
             .iter()
             .find(|(name, _)| *name == table.table)
         else {
-            return Err(GolError::BadRequest(format!(
+            return Err(RushError::BadRequest(format!(
                 "backup contains an unsupported table: {}",
                 table.table
             )));
@@ -1502,7 +1502,7 @@ pub async fn restore_backup(
             .map(String::as_str)
             .ne(expected_columns.iter().copied())
         {
-            return Err(GolError::BadRequest(format!(
+            return Err(RushError::BadRequest(format!(
                 "backup columns do not match table {}",
                 table.table
             )));
@@ -1535,14 +1535,14 @@ pub async fn restore_backup(
                 .iter()
                 .position(|column| column == "id")
                 .ok_or_else(|| {
-                    GolError::BadRequest("backup drive_folders table has no id column".to_owned())
+                    RushError::BadRequest("backup drive_folders table has no id column".to_owned())
                 })?;
             let parent_index = table
                 .columns
                 .iter()
                 .position(|column| column == "parent_id")
                 .ok_or_else(|| {
-                    GolError::BadRequest(
+                    RushError::BadRequest(
                         "backup drive_folders table has no parent_id column".to_owned(),
                     )
                 })?;
@@ -1553,7 +1553,7 @@ pub async fn restore_backup(
         let mut folder_parents = Vec::new();
         for row in &table.rows {
             if row.len() != table.columns.len() {
-                return Err(GolError::BadRequest(format!(
+                return Err(RushError::BadRequest(format!(
                     "backup row has an invalid column count for {}",
                     table.table
                 )));
@@ -1570,7 +1570,7 @@ pub async fn restore_backup(
                     serde_json::Value::String(value) => {
                         if let Some(encoded) = value.strip_prefix("hex:") {
                             SqlValue::from(hex::decode(encoded).map_err(|error| {
-                                GolError::BadRequest(format!(
+                                RushError::BadRequest(format!(
                                     "backup contains invalid binary data: {error}"
                                 ))
                             })?)
@@ -1579,7 +1579,7 @@ pub async fn restore_backup(
                         }
                     }
                     serde_json::Value::Array(_) | serde_json::Value::Object(_) => {
-                        return Err(GolError::BadRequest(
+                        return Err(RushError::BadRequest(
                             "backup table values must be scalar".to_owned(),
                         ));
                     }
@@ -1589,7 +1589,7 @@ pub async fn restore_backup(
                 let id = row[id_index]
                     .as_str()
                     .ok_or_else(|| {
-                        GolError::BadRequest("backup drive folder id must be text".to_owned())
+                        RushError::BadRequest("backup drive folder id must be text".to_owned())
                     })?
                     .to_owned();
                 let parent_id = row[parent_index].as_str().map(str::to_owned);
@@ -1653,7 +1653,7 @@ pub async fn import_mbox(
     now_unix: i64,
 ) -> Result<usize> {
     if !full_scope.contains(mailbox_id) {
-        return Err(GolError::Forbidden(
+        return Err(RushError::Forbidden(
             "full_access permission required to import mbox".to_owned(),
         ));
     }
@@ -1664,7 +1664,7 @@ pub async fn import_mbox(
         )
         .await?
     else {
-        return Err(GolError::NotFound("mailbox not found".to_owned()));
+        return Err(RushError::NotFound("mailbox not found".to_owned()));
     };
     let address = mb.text("address")?;
     let queue = MemoryQueue::new();

@@ -4,14 +4,14 @@ use std::io;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use gol::error::{GolError, Result};
-use gol::mail::{MailTransport, OutboundEmail, SendReceipt};
 use lettre::AsyncTransport;
 use lettre::Tokio1Executor;
 use lettre::address::{Address, Envelope};
 use lettre::transport::smtp::AsyncSmtpTransport;
 use lettre::transport::smtp::authentication::Credentials;
 use lettre::transport::smtp::client::{Tls, TlsParameters};
+use rush::error::{Result, RushError};
+use rush::mail::{MailTransport, OutboundEmail, SendReceipt};
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
@@ -33,7 +33,7 @@ pub(crate) struct SmtpSettings {
 impl SmtpSettings {
     pub(crate) fn from_value(value: &serde_json::Value) -> Result<Self> {
         let settings: Self = serde_json::from_value(value.clone())
-            .map_err(|_| GolError::BadRequest("invalid SMTP provider settings".to_owned()))?;
+            .map_err(|_| RushError::BadRequest("invalid SMTP provider settings".to_owned()))?;
         if settings.host.trim().is_empty()
             || settings.host.bytes().any(|byte| {
                 byte.is_ascii_whitespace() || matches!(byte, b'/' | b'\\' | b'@' | b':')
@@ -50,7 +50,7 @@ impl SmtpSettings {
                 .as_ref()
                 .is_some_and(|password| password.is_empty())
         {
-            return Err(GolError::BadRequest(
+            return Err(RushError::BadRequest(
                 "SMTP requires a host, port, TLS mode, and paired authentication credentials"
                     .to_owned(),
             ));
@@ -69,14 +69,14 @@ impl SmtpMailTransport {
             "none" => Tls::None,
             "starttls" => Tls::Required(
                 TlsParameters::new(settings.host.clone())
-                    .map_err(|_| GolError::BadRequest("invalid SMTP TLS host".to_owned()))?,
+                    .map_err(|_| RushError::BadRequest("invalid SMTP TLS host".to_owned()))?,
             ),
             "tls" => Tls::Wrapper(
                 TlsParameters::new(settings.host.clone())
-                    .map_err(|_| GolError::BadRequest("invalid SMTP TLS host".to_owned()))?,
+                    .map_err(|_| RushError::BadRequest("invalid SMTP TLS host".to_owned()))?,
             ),
             _ => {
-                return Err(GolError::BadRequest(
+                return Err(RushError::BadRequest(
                     "SMTP TLS mode must be starttls, tls, or none".to_owned(),
                 ));
             }
@@ -99,22 +99,22 @@ impl MailTransport for SmtpMailTransport {
         let from = email
             .envelope_from
             .parse::<Address>()
-            .map_err(|_| GolError::BadRequest("invalid SMTP envelope sender".to_owned()))?;
+            .map_err(|_| RushError::BadRequest("invalid SMTP envelope sender".to_owned()))?;
         let recipients = email
             .envelope_to
             .iter()
             .map(|recipient| {
                 recipient
                     .parse::<Address>()
-                    .map_err(|_| GolError::BadRequest("invalid SMTP recipient".to_owned()))
+                    .map_err(|_| RushError::BadRequest("invalid SMTP recipient".to_owned()))
             })
             .collect::<Result<Vec<_>>>()?;
         let envelope = Envelope::new(Some(from), recipients)
-            .map_err(|_| GolError::BadRequest("invalid SMTP envelope".to_owned()))?;
+            .map_err(|_| RushError::BadRequest("invalid SMTP envelope".to_owned()))?;
         self.transport
             .send_raw(&envelope, &email.raw_mime)
             .await
-            .map_err(|_| GolError::Internal("SMTP delivery failed".to_owned()))?;
+            .map_err(|_| RushError::Internal("SMTP delivery failed".to_owned()))?;
         Ok(SendReceipt {
             provider_message_id: email.message_id,
         })
@@ -144,7 +144,7 @@ where
 {
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = BufReader::new(reader);
-    write_reply(&mut writer, "220 mail-gol ESMTP ready\r\n").await?;
+    write_reply(&mut writer, "220 mailer ESMTP ready\r\n").await?;
     let mut greeted = false;
     let mut envelope_from: Option<String> = None;
     let mut recipients = Vec::new();
@@ -163,7 +163,7 @@ where
                 envelope_from = None;
                 recipients.clear();
                 writer
-                    .write_all(b"250-mail-gol\r\n250 SIZE 26214400\r\n")
+                    .write_all(b"250-mailer\r\n250 SIZE 26214400\r\n")
                     .await?;
             }
             "NOOP" => write_reply(&mut writer, "250 OK\r\n").await?,
@@ -177,7 +177,7 @@ where
                     write_reply(&mut writer, "501 invalid sender\r\n").await?;
                     continue;
                 };
-                if !sender.is_empty() && !gol::validation::is_valid_email(&sender) {
+                if !sender.is_empty() && !rush::validation::is_valid_email(&sender) {
                     write_reply(&mut writer, "501 invalid sender\r\n").await?;
                     continue;
                 }
@@ -190,7 +190,7 @@ where
                     write_reply(&mut writer, "501 invalid recipient\r\n").await?;
                     continue;
                 };
-                if !gol::validation::is_valid_email(&recipient) {
+                if !rush::validation::is_valid_email(&recipient) {
                     write_reply(&mut writer, "501 invalid recipient\r\n").await?;
                     continue;
                 }

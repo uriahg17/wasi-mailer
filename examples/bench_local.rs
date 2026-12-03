@@ -1,4 +1,4 @@
-//! Reproducible local release benchmark suite for `mail-gol` (Milestones A–C).
+//! Reproducible local release benchmark suite for `mailer` (Milestones A–C).
 //!
 //! Run with: `cargo run --release --example bench_local`
 
@@ -8,22 +8,22 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
-use gol::auth::DEFAULT_SESSION_COOKIE;
-use gol::db::sqlite::SqliteDatabase;
-use gol::db::{Database, run_migrations};
-use gol::mail::MemoryMailTransport;
-use gol::queue::MemoryQueue;
-use gol::rate_limit::MemoryRateLimiter;
-use gol::realtime::MemoryEventBus;
-use gol::storage::{MemoryObjectStore, ObjectStore};
-use gol::testing::TestApp;
-use mail_gol::inbound::{InboundConsumer, ingest_raw_email};
-use mail_gol::outbound::{SendInput, build_outbound_mime};
-use mail_gol::providers::MailTransportResolver;
-use mail_gol::routes::{AppState, Clock, build_router};
-use mail_gol::sanitize::sanitize_email_html;
-use mail_gol::schema::MIGRATIONS;
-use mail_gol::seed::{DEMO_ALICE_EMAIL, DEMO_PASSWORD, seed_demo_data};
+use mailer::inbound::{InboundConsumer, ingest_raw_email};
+use mailer::outbound::{SendInput, build_outbound_mime};
+use mailer::providers::MailTransportResolver;
+use mailer::routes::{AppState, Clock, build_router};
+use mailer::sanitize::sanitize_email_html;
+use mailer::schema::MIGRATIONS;
+use mailer::seed::{DEMO_ALICE_EMAIL, DEMO_PASSWORD, seed_demo_data};
+use rush::auth::DEFAULT_SESSION_COOKIE;
+use rush::db::sqlite::SqliteDatabase;
+use rush::db::{Database, run_migrations};
+use rush::mail::MemoryMailTransport;
+use rush::queue::MemoryQueue;
+use rush::rate_limit::MemoryRateLimiter;
+use rush::realtime::MemoryEventBus;
+use rush::storage::{MemoryObjectStore, ObjectStore};
+use rush::testing::TestApp;
 
 struct FixedClock(i64);
 impl Clock for FixedClock {
@@ -58,9 +58,9 @@ async fn main() {
     let state = Arc::new(AppState {
         db: Arc::clone(&db) as Arc<dyn Database>,
         store: Arc::clone(&store) as Arc<dyn ObjectStore>,
-        queue: Arc::new(gol::queue::MemoryQueue::new()),
+        queue: Arc::new(rush::queue::MemoryQueue::new()),
         transport_resolver: Arc::clone(&transport) as Arc<dyn MailTransportResolver>,
-        provider_http: Arc::new(gol::http_client::MemoryHttpClient::new()),
+        provider_http: Arc::new(rush::http_client::MemoryHttpClient::new()),
         vapid_subject: None,
         relay_secret: None,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),

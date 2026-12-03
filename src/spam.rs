@@ -2,8 +2,8 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use gol::db::{Database, SqlValue};
-use gol::error::{GolError, Result};
+use rush::db::{Database, SqlValue};
+use rush::error::{Result, RushError};
 use serde::{Deserialize, Serialize};
 
 /// Spam analyzer configuration.
@@ -112,8 +112,8 @@ pub struct SpamResult {
 /// Loads spam policy from application settings, falling back to safe defaults.
 pub async fn load_settings(db: &dyn Database) -> Result<SpamSettings> {
     let sql = match db.dialect() {
-        gol::db::SqlDialect::Mysql => "SELECT value FROM app_settings WHERE `key` = ?",
-        gol::db::SqlDialect::Sqlite | gol::db::SqlDialect::Postgres => {
+        rush::db::SqlDialect::Mysql => "SELECT value FROM app_settings WHERE `key` = ?",
+        rush::db::SqlDialect::Sqlite | rush::db::SqlDialect::Postgres => {
             "SELECT value FROM app_settings WHERE key = ?"
         }
     };
@@ -124,18 +124,18 @@ pub async fn load_settings(db: &dyn Database) -> Result<SpamSettings> {
         return Ok(SpamSettings::default());
     };
     serde_json::from_str(&row.text("value")?)
-        .map_err(|error| GolError::Internal(format!("invalid spam settings: {error}")))
+        .map_err(|error| RushError::Internal(format!("invalid spam settings: {error}")))
 }
 
 /// Persists spam policy.
 pub async fn save_settings(db: &dyn Database, settings: &SpamSettings, now: i64) -> Result<()> {
     let value = serde_json::to_string(settings)
-        .map_err(|error| GolError::Internal(format!("serialize spam settings: {error}")))?;
+        .map_err(|error| RushError::Internal(format!("serialize spam settings: {error}")))?;
     let sql = match db.dialect() {
-        gol::db::SqlDialect::Mysql => {
+        rush::db::SqlDialect::Mysql => {
             "INSERT INTO app_settings (`key`, value, updated_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE value = VALUES(value), updated_at = VALUES(updated_at)"
         }
-        gol::db::SqlDialect::Sqlite | gol::db::SqlDialect::Postgres => {
+        rush::db::SqlDialect::Sqlite | rush::db::SqlDialect::Postgres => {
             "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
         }
     };
@@ -228,7 +228,7 @@ pub async fn train_message(
     now: i64,
 ) -> Result<()> {
     if !matches!(label, "spam" | "ham") {
-        return Err(GolError::BadRequest(
+        return Err(RushError::BadRequest(
             "invalid spam training label".to_owned(),
         ));
     }
@@ -239,7 +239,7 @@ pub async fn train_message(
         )
         .await?
     else {
-        return Err(GolError::NotFound("message not found".to_owned()));
+        return Err(RushError::NotFound("message not found".to_owned()));
     };
     let id = message.text("id")?;
     db.execute(

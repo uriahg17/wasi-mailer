@@ -4,10 +4,10 @@ use std::collections::BTreeMap;
 
 use chrono::{NaiveDate, NaiveTime, TimeZone, Timelike};
 use chrono_tz::Tz;
-use gol::auth::password::generate_opaque_token;
-use gol::db::{Database, SqlValue};
-use gol::error::{GolError, Result, ValidationErrors};
-use gol::validation::{Validate, finish_validation};
+use rush::auth::password::generate_opaque_token;
+use rush::db::{Database, SqlValue};
+use rush::error::{Result, RushError, ValidationErrors};
+use rush::validation::{Validate, finish_validation};
 use serde::{Deserialize, Serialize};
 
 /// A time interval in the host's local weekly availability.
@@ -173,7 +173,7 @@ pub async fn save_booking_event(
 ) -> Result<BookingEvent> {
     input.validate()?;
     let availability = serde_json::to_string(&input.availability)
-        .map_err(|error| GolError::Internal(format!("serialize booking availability: {error}")))?;
+        .map_err(|error| RushError::Internal(format!("serialize booking availability: {error}")))?;
     let id = match id {
         Some(id) => {
             let changed = db
@@ -195,7 +195,7 @@ pub async fn save_booking_event(
                 )
                 .await?;
             if changed == 0 {
-                return Err(GolError::NotFound("booking event not found".to_owned()));
+                return Err(RushError::NotFound("booking event not found".to_owned()));
             }
             id.to_owned()
         }
@@ -316,7 +316,7 @@ pub async fn ensure_booking_slug(db: &dyn Database, user_id: &str) -> Result<Str
         )
         .await?
     else {
-        return Err(GolError::NotFound("user not found".to_owned()));
+        return Err(RushError::NotFound("user not found".to_owned()));
     };
     if let Some(slug) = user
         .opt_text("booking_slug")?
@@ -356,7 +356,7 @@ pub async fn ensure_booking_slug(db: &dyn Database, user_id: &str) -> Result<Str
         .await?;
         return Ok(candidate);
     }
-    Err(GolError::Conflict(
+    Err(RushError::Conflict(
         "could not create a unique booking slug".to_owned(),
     ))
 }
@@ -534,9 +534,9 @@ fn resolve_local(timezone: Tz, local: chrono::NaiveDateTime, latest: bool) -> Op
     }
 }
 
-fn read_booking_event(row: gol::db::Row) -> Result<BookingEvent> {
+fn read_booking_event(row: rush::db::Row) -> Result<BookingEvent> {
     let availability: WeeklyAvailability = serde_json::from_str(&row.text("availability")?)
-        .map_err(|error| GolError::Internal(format!("parse booking availability: {error}")))?;
+        .map_err(|error| RushError::Internal(format!("parse booking availability: {error}")))?;
     Ok(BookingEvent {
         id: row.text("id")?,
         user_id: row.text("user_id")?,

@@ -1,9 +1,9 @@
 # Third-Party Licenses & Clean-Room Notice
 
-`mail-gol` is licensed under the **MIT License** as a **clean-room Rust/WebAssembly implementation** of a self-hosted webmail server.
+`mailer` is licensed under the **MIT License** as a **clean-room Rust/WebAssembly implementation** of a self-hosted webmail server.
 
 - No source code, SQL migrations, HTML/CSS templates, or assets are copied from `hexuria/mailflare` (AGPL-3.0).
-- `mail-gol` implements standard open email/web protocols (RFC 5322, MIME, JMAP, WebAuthn, TOTP) and independent schema/UI designs.
+- `mailer` implements standard open email/web protocols (RFC 5322, MIME, JMAP, WebAuthn, TOTP) and independent schema/UI designs.
 
 ## Vendored Skills (`.devin/skills/`)
 

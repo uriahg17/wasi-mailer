@@ -4,15 +4,15 @@ use std::sync::Arc;
 use worker::wasm_bindgen;
 
 use bytes::Bytes;
-use gol::db::Database;
-use gol::db::d1::D1Adapter;
-use gol::error::{GolError, Result};
-use gol::mail::{MailTransport, OutboundEmail, SendReceipt};
-use gol::queue::{QueueOutcome, QueueProducer, WorkersQueueProducer};
-use gol::rate_limit::{MemoryRateLimiter, RateLimitDecision, RateLimiter};
-use gol::realtime::{EventPublisher, MemoryEventBus, RealtimeEvent};
-use gol::runtime::workers::handle_worker_request;
-use gol::storage::{ObjectStore, r2::R2Store};
+use rush::db::Database;
+use rush::db::d1::D1Adapter;
+use rush::error::{Result, RushError};
+use rush::mail::{MailTransport, OutboundEmail, SendReceipt};
+use rush::queue::{QueueOutcome, QueueProducer, WorkersQueueProducer};
+use rush::rate_limit::{MemoryRateLimiter, RateLimitDecision, RateLimiter};
+use rush::realtime::{EventPublisher, MemoryEventBus, RealtimeEvent};
+use rush::runtime::workers::handle_worker_request;
+use rush::storage::{ObjectStore, r2::R2Store};
 use worker::MessageExt;
 
 use crate::import::process_import_job_chunk;
@@ -40,14 +40,15 @@ impl QueueProducer for WorkersQueueRouter {
             "inbound" => &self.inbound,
             "outbound" => &self.outbound,
             "agent" => &self.agent,
-            _ => return Err(GolError::BadRequest("unknown Workers queue".to_owned())),
+            _ => return Err(RushError::BadRequest("unknown Workers queue".to_owned())),
         };
-        let id = gol::auth::password::generate_opaque_token("qmsg")?;
+        let id = rush::auth::password::generate_opaque_token("qmsg")?;
         let text = String::from_utf8(payload.to_vec()).map_err(|error| {
-            GolError::BadRequest(format!("queue payload is not UTF-8: {error}"))
+            RushError::BadRequest(format!("queue payload is not UTF-8: {error}"))
         })?;
-        let value: serde_json::Value = serde_json::from_str(&text)
-            .map_err(|error| GolError::BadRequest(format!("queue payload is not JSON: {error}")))?;
+        let value: serde_json::Value = serde_json::from_str(&text).map_err(|error| {
+            RushError::BadRequest(format!("queue payload is not JSON: {error}"))
+        })?;
         let delay = value
             .get("delaySeconds")
             .and_then(serde_json::Value::as_u64)
@@ -69,7 +70,7 @@ impl QueueProducer for WorkersQueueRouter {
             queue.send(envelope).await
         };
         result
-            .map_err(|error| GolError::Internal(format!("Workers queue send failed: {error}")))?;
+            .map_err(|error| RushError::Internal(format!("Workers queue send failed: {error}")))?;
         Ok(id)
     }
 }
@@ -88,7 +89,7 @@ async fn enqueue_outbound_retry(
         .enqueue(
             "outbound",
             Bytes::from(serde_json::to_vec(&payload).map_err(|error| {
-                GolError::Internal(format!("serialize outbound retry: {error}"))
+                RushError::Internal(format!("serialize outbound retry: {error}"))
             })?),
             Some(message_id),
         )
@@ -108,7 +109,7 @@ impl RateLimiter for WorkersRateLimiter {
         _now_unix: i64,
     ) -> Result<RateLimitDecision> {
         let outcome = self.0.limit(key.to_owned()).await.map_err(|error| {
-            GolError::Internal(format!("Workers rate-limit check failed: {error}"))
+            RushError::Internal(format!("Workers rate-limit check failed: {error}"))
         })?;
         Ok(RateLimitDecision {
             allowed: outcome.success,
@@ -133,33 +134,33 @@ impl EventPublisher for WorkersEventPublisher {
             .db
             .query(
                 "SELECT DISTINCT user_id FROM mailbox_members WHERE mailbox_id = ?",
-                &[gol::db::SqlValue::from(mailbox_id)],
+                &[rush::db::SqlValue::from(mailbox_id)],
             )
             .await?;
         let payload = serde_json::to_string(&event)
-            .map_err(|error| GolError::Internal(format!("serialize realtime event: {error}")))?;
+            .map_err(|error| RushError::Internal(format!("serialize realtime event: {error}")))?;
         for user in users {
             let user_id = user.text("user_id")?;
             let stub = self.namespace.get_by_name(&user_id).map_err(|error| {
-                GolError::Internal(format!("resolve realtime Durable Object: {error}"))
+                RushError::Internal(format!("resolve realtime Durable Object: {error}"))
             })?;
             let mut init = worker::RequestInit::new();
             init.with_method(worker::Method::Post)
                 .with_body(Some(worker::wasm_bindgen::JsValue::from_str(&payload)));
             let mut request =
                 worker::Request::new_with_init("https://mailbox-realtime/publish", &init).map_err(
-                    |error| GolError::Internal(format!("build realtime request: {error}")),
+                    |error| RushError::Internal(format!("build realtime request: {error}")),
                 )?;
             request
                 .headers_mut()
-                .map_err(|error| GolError::Internal(format!("set realtime headers: {error}")))?
+                .map_err(|error| RushError::Internal(format!("set realtime headers: {error}")))?
                 .set("content-type", "application/json")
                 .map_err(|error| {
-                    GolError::Internal(format!("set realtime content type: {error}"))
+                    RushError::Internal(format!("set realtime content type: {error}"))
                 })?;
             stub.fetch_with_request(request)
                 .await
-                .map_err(|error| GolError::Internal(format!("publish realtime event: {error}")))?;
+                .map_err(|error| RushError::Internal(format!("publish realtime event: {error}")))?;
         }
         Ok(())
     }
@@ -227,20 +228,20 @@ async fn realtime_upgrade(
         .unwrap_or_default();
     let token = cookie.split(';').find_map(|cookie| {
         let (name, value) = cookie.trim().split_once('=')?;
-        (name == gol::auth::DEFAULT_SESSION_COOKIE).then_some(value)
+        (name == rush::auth::DEFAULT_SESSION_COOKIE).then_some(value)
     });
     let Some(token) = token else {
         return worker::Response::error("unauthorized", 401);
     };
-    let token_hash = gol::auth::password::hash_token_sha256(token);
+    let token_hash = rush::auth::password::hash_token_sha256(token);
     let now = (worker::Date::now().as_millis() / 1_000) as i64;
     let user = db
         .query_one(
             "SELECT s.user_id FROM sessions s JOIN users u ON u.id = s.user_id
              WHERE s.token_hash = ? AND s.expires_at > ? AND u.disabled = FALSE",
             &[
-                gol::db::SqlValue::from(token_hash),
-                gol::db::SqlValue::from(now),
+                rush::db::SqlValue::from(token_hash),
+                rush::db::SqlValue::from(now),
             ],
         )
         .await
@@ -265,13 +266,13 @@ fn worker_env_value(env: &worker::Env, name: &str) -> Option<String> {
 }
 
 fn configured_store(env: &worker::Env) -> worker::Result<Arc<dyn ObjectStore>> {
-    let storage = worker_env_value(env, "MAIL_GOL_STORAGE").unwrap_or_default();
+    let storage = worker_env_value(env, "MAILER_STORAGE").unwrap_or_default();
     if storage.is_empty() || storage.eq_ignore_ascii_case("r2") {
         return Ok(Arc::new(R2Store::new(env.bucket("BUCKET")?)));
     }
     if !storage.eq_ignore_ascii_case("s3") {
         return Err(worker::Error::RustError(
-            "MAIL_GOL_STORAGE must be `r2` or `s3`".to_owned(),
+            "MAILER_STORAGE must be `r2` or `s3`".to_owned(),
         ));
     }
     let required = |name: &str| {
@@ -287,7 +288,8 @@ fn configured_store(env: &worker::Env) -> worker::Result<Arc<dyn ObjectStore>> {
         &worker_env_value(env, "S3_PATH_STYLE").unwrap_or_else(|| "false".to_owned()),
     )
     .map_err(|error| worker::Error::RustError(error.to_string()))?;
-    let http: Arc<dyn gol::http_client::HttpClient> = Arc::new(gol::http_client::WorkersHttpClient);
+    let http: Arc<dyn rush::http_client::HttpClient> =
+        Arc::new(rush::http_client::WorkersHttpClient);
     Ok(Arc::new(S3Store::new(http, config)))
 }
 
@@ -302,15 +304,15 @@ impl MailTransport for WorkersMailTransport {
         for recipient in &email.envelope_to {
             let message = worker::EmailMessage::new(&email.envelope_from, recipient, &raw_mime)
                 .map_err(|error| {
-                    GolError::Internal(format!("create worker email failed: {error:?}"))
+                    RushError::Internal(format!("create worker email failed: {error:?}"))
                 })?;
             let receipt = self.0.send(&message).await.map_err(|error| {
-                GolError::Internal(format!("send worker email failed: {error:?}"))
+                RushError::Internal(format!("send worker email failed: {error:?}"))
             })?;
             provider_message_id = Some(receipt.message_id());
         }
         let Some(provider_message_id) = provider_message_id else {
-            return Err(GolError::BadRequest(
+            return Err(RushError::BadRequest(
                 "outbound email must have at least one recipient".to_owned(),
             ));
         };
@@ -328,7 +330,7 @@ impl Clock for WorkersClock {
     }
 }
 
-/// Cloudflare Workers HTTP `fetch` handler for `mail-gol`.
+/// Cloudflare Workers HTTP `fetch` handler for `mailer`.
 #[worker::event(fetch)]
 pub async fn fetch(
     req: worker::Request,
@@ -350,8 +352,8 @@ pub async fn fetch(
         agent: env.queue("AGENT_QUEUE")?,
     });
     let db = Arc::new(D1Adapter::new(d1));
-    let provider_http: Arc<dyn gol::http_client::HttpClient> =
-        Arc::new(gol::http_client::WorkersHttpClient);
+    let provider_http: Arc<dyn rush::http_client::HttpClient> =
+        Arc::new(rush::http_client::WorkersHttpClient);
     let secret_key = crate::secret_box::key_from_secret(app_secret.as_deref());
     let relay_secret = env
         .secret("RELAY_SECRET")
@@ -371,7 +373,7 @@ pub async fn fetch(
             .map_err(|error| worker::Error::RustError(error.to_string()))?;
     }
     let rate_limiter: Arc<dyn RateLimiter> = env
-        .rate_limiter("MAIL_GOL_RATE_LIMIT")
+        .rate_limiter("MAILER_RATE_LIMIT")
         .map(|binding| Arc::new(WorkersRateLimiter(binding)) as Arc<dyn RateLimiter>)
         .unwrap_or_else(|_| Arc::new(MemoryRateLimiter::new()));
     let events: Arc<dyn EventPublisher> = env
@@ -390,7 +392,7 @@ pub async fn fetch(
         transport_resolver,
         provider_http,
         workers_ai: env.ai("AI").ok(),
-        vapid_subject: worker_env_value(&env, "MAIL_GOL_VAPID_SUBJECT"),
+        vapid_subject: worker_env_value(&env, "MAILER_VAPID_SUBJECT"),
         cloudflare_api_token: worker_env_value(&env, "CLOUDFLARE_API_TOKEN"),
         rate_limiter,
         events,
@@ -438,7 +440,7 @@ pub async fn email(
             let Some(destination) = decision
                 .forward_to
                 .as_deref()
-                .filter(|address| gol::validation::is_valid_email(address))
+                .filter(|address| rush::validation::is_valid_email(address))
             else {
                 message.set_reject("Message forwarding destination is not configured");
                 return Ok(());
@@ -496,8 +498,8 @@ pub async fn queue(
         .map(|value| value.to_string())
         .or_else(|| env.var("APP_SECRET").ok().map(|value| value.to_string()));
     let secret_key = crate::secret_box::key_from_secret(app_secret.as_deref());
-    let provider_http: Arc<dyn gol::http_client::HttpClient> =
-        Arc::new(gol::http_client::WorkersHttpClient);
+    let provider_http: Arc<dyn rush::http_client::HttpClient> =
+        Arc::new(rush::http_client::WorkersHttpClient);
     let workers_ai = env.ai("AI").ok();
     let transport_resolver = DomainTransportResolver::with_runtime(
         Arc::clone(&db) as Arc<dyn Database>,
@@ -512,7 +514,7 @@ pub async fn queue(
     }
 
     let queue_name = batch.queue();
-    if queue_name == "mail-gol-agent" {
+    if queue_name == "mailer-agent" {
         for msg in batch.messages()? {
             let payload_str = msg
                 .body()
@@ -567,7 +569,7 @@ pub async fn queue(
             let Some(row) = db
                 .query_one(
                     "SELECT status, next_attempt_at FROM outbound_jobs WHERE message_id = ?",
-                    &[gol::db::SqlValue::from(message_id)],
+                    &[rush::db::SqlValue::from(message_id)],
                 )
                 .await
                 .ok()
@@ -611,7 +613,7 @@ pub async fn queue(
                     let next = db
                         .query_one(
                             "SELECT next_attempt_at FROM outbound_jobs WHERE message_id = ?",
-                            &[gol::db::SqlValue::from(message_id)],
+                            &[rush::db::SqlValue::from(message_id)],
                         )
                         .await
                         .ok()
@@ -643,7 +645,7 @@ pub async fn queue(
             let now = (worker::Date::now().as_millis() / 1_000) as i64;
             let Some(row) = db.query_one(
                 "SELECT next_attempt_at FROM webhook_deliveries WHERE id = ? AND status = 'pending'",
-                &[gol::db::SqlValue::from(delivery_id)],
+                &[rush::db::SqlValue::from(delivery_id)],
             ).await.ok().flatten() else {
                 msg.ack();
                 continue;
@@ -657,7 +659,7 @@ pub async fn queue(
                 msg.retry();
                 continue;
             }
-            let http = gol::http_client::WorkersHttpClient;
+            let http = rush::http_client::WorkersHttpClient;
             match crate::webhooks::dispatch_delivery(
                 db.as_ref(),
                 &http,
@@ -670,7 +672,7 @@ pub async fn queue(
                 Ok(()) => {
                     if let Ok(Some(next)) = db.query_one(
                         "SELECT next_attempt_at FROM webhook_deliveries WHERE id = ? AND status = 'pending'",
-                        &[gol::db::SqlValue::from(delivery_id)],
+                        &[rush::db::SqlValue::from(delivery_id)],
                     ).await {
                         let delay = next.opt_i64("next_attempt_at").ok().flatten()
                             .map(|due| due.saturating_sub(now).max(0)).unwrap_or(0);
@@ -721,7 +723,7 @@ pub async fn queue(
             msg.ack();
             continue;
         };
-        let push_subject = worker_env_value(&env, "MAIL_GOL_VAPID_SUBJECT");
+        let push_subject = worker_env_value(&env, "MAILER_VAPID_SUBJECT");
         let result = crate::inbound::process_inbound_job_with_resolver_and_secret_and_push(
             db.as_ref(),
             store.as_ref(),
@@ -765,8 +767,8 @@ async fn scheduled_inner(event: worker::ScheduledEvent, env: worker::Env) -> wor
     let store = configured_store(&env)?;
     let app_secret = worker_env_value(&env, "APP_SECRET");
     let secret_key = crate::secret_box::key_from_secret(app_secret.as_deref());
-    let provider_http: Arc<dyn gol::http_client::HttpClient> =
-        Arc::new(gol::http_client::WorkersHttpClient);
+    let provider_http: Arc<dyn rush::http_client::HttpClient> =
+        Arc::new(rush::http_client::WorkersHttpClient);
     let fallback: Arc<dyn MailTransport> =
         Arc::new(WorkersMailTransport(env.send_email("OUTBOUND_EMAIL")?));
     let resolver = Arc::new(DomainTransportResolver::with_runtime(
@@ -791,7 +793,7 @@ async fn scheduled_inner(event: worker::ScheduledEvent, env: worker::Env) -> wor
         transport_resolver: resolver,
         provider_http,
         workers_ai: env.ai("AI").ok(),
-        vapid_subject: worker_env_value(&env, "MAIL_GOL_VAPID_SUBJECT"),
+        vapid_subject: worker_env_value(&env, "MAILER_VAPID_SUBJECT"),
         cloudflare_api_token: worker_env_value(&env, "CLOUDFLARE_API_TOKEN"),
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),

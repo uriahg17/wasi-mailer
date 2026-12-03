@@ -5,11 +5,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
-use gol::error::{GolError, Result};
-use gol::http_client::{HttpClient, HttpRequest};
-use gol::mail::{MailTransport, OutboundEmail, SendReceipt};
 use rsa::pkcs1v15::Pkcs1v15Sign;
 use rsa::{BigUint, RsaPublicKey};
+use rush::error::{Result, RushError};
+use rush::http_client::{HttpClient, HttpRequest};
+use rush::mail::{MailTransport, OutboundEmail, SendReceipt};
 use serde::Deserialize;
 use sha1::Sha1;
 use sha2::{Digest, Sha256};
@@ -30,12 +30,12 @@ pub(crate) struct AwsCredentials {
 impl AwsCredentials {
     pub(crate) fn from_value(value: &serde_json::Value) -> Result<Self> {
         let credentials: Self = serde_json::from_value(value.clone())
-            .map_err(|_| GolError::BadRequest("invalid SES credentials".to_owned()))?;
+            .map_err(|_| RushError::BadRequest("invalid SES credentials".to_owned()))?;
         if credentials.access_key_id.trim().is_empty()
             || credentials.secret_access_key.trim().is_empty()
             || credentials.region.trim().is_empty()
         {
-            return Err(GolError::BadRequest(
+            return Err(RushError::BadRequest(
                 "SES access key, secret key, and region are required".to_owned(),
             ));
         }
@@ -44,7 +44,7 @@ impl AwsCredentials {
             .bytes()
             .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         {
-            return Err(GolError::BadRequest("invalid AWS region".to_owned()));
+            return Err(RushError::BadRequest("invalid AWS region".to_owned()));
         }
         Ok(credentials)
     }
@@ -61,14 +61,14 @@ impl AwsCredentials {
 pub(crate) fn validate_sns_url(url: &str, region: &str) -> Result<()> {
     let uri: http::Uri = url
         .parse()
-        .map_err(|_| GolError::Unauthorized("invalid SNS URL".to_owned()))?;
+        .map_err(|_| RushError::Unauthorized("invalid SNS URL".to_owned()))?;
     let expected_host = format!("sns.{region}.amazonaws.com");
     if uri.scheme_str() != Some("https")
         || uri.authority().is_none_or(|authority| {
             authority.host() != expected_host || authority.port_u16().is_some()
         })
     {
-        return Err(GolError::Unauthorized(
+        return Err(RushError::Unauthorized(
             "SNS URL must use the configured regional HTTPS endpoint".to_owned(),
         ));
     }
@@ -79,12 +79,12 @@ pub(crate) fn validate_sns_certificate_url(url: &str, region: &str) -> Result<()
     validate_sns_url(url, region)?;
     let uri: http::Uri = url
         .parse()
-        .map_err(|_| GolError::Unauthorized("invalid SNS certificate URL".to_owned()))?;
+        .map_err(|_| RushError::Unauthorized("invalid SNS certificate URL".to_owned()))?;
     if !uri.path().starts_with("/SimpleNotificationService-")
         || !uri.path().ends_with(".pem")
         || uri.query().is_some()
     {
-        return Err(GolError::Unauthorized(
+        return Err(RushError::Unauthorized(
             "invalid SNS certificate path".to_owned(),
         ));
     }
@@ -97,7 +97,7 @@ pub(crate) fn s3_object_url(bucket: &str, object_key: &str, region: &str) -> Res
             byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-')
         })
     {
-        return Err(GolError::BadRequest(
+        return Err(RushError::BadRequest(
             "invalid SES S3 bucket name".to_owned(),
         ));
     }
@@ -128,11 +128,11 @@ fn decode_form_component(value: &str) -> Result<Vec<u8>> {
                 let high = bytes
                     .get(index + 1)
                     .and_then(|byte| hex_nibble(*byte))
-                    .ok_or_else(|| GolError::BadRequest("invalid SES S3 object key".to_owned()))?;
+                    .ok_or_else(|| RushError::BadRequest("invalid SES S3 object key".to_owned()))?;
                 let low = bytes
                     .get(index + 2)
                     .and_then(|byte| hex_nibble(*byte))
-                    .ok_or_else(|| GolError::BadRequest("invalid SES S3 object key".to_owned()))?;
+                    .ok_or_else(|| RushError::BadRequest("invalid SES S3 object key".to_owned()))?;
                 decoded.push((high << 4) | low);
                 index += 3;
             }
@@ -157,11 +157,11 @@ fn hex_nibble(byte: u8) -> Option<u8> {
 pub(crate) fn sns_region(url: &str) -> Result<String> {
     let uri: http::Uri = url
         .parse()
-        .map_err(|_| GolError::Unauthorized("invalid SNS certificate URL".to_owned()))?;
+        .map_err(|_| RushError::Unauthorized("invalid SNS certificate URL".to_owned()))?;
     let host = uri
         .authority()
         .map(http::uri::Authority::host)
-        .ok_or_else(|| GolError::Unauthorized("SNS certificate URL has no host".to_owned()))?;
+        .ok_or_else(|| RushError::Unauthorized("SNS certificate URL has no host".to_owned()))?;
     let region = host
         .strip_prefix("sns.")
         .and_then(|host| host.strip_suffix(".amazonaws.com"))
@@ -171,7 +171,7 @@ pub(crate) fn sns_region(url: &str) -> Result<String> {
                     .bytes()
                     .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         })
-        .ok_or_else(|| GolError::Unauthorized("invalid SNS certificate host".to_owned()))?;
+        .ok_or_else(|| RushError::Unauthorized("invalid SNS certificate host".to_owned()))?;
     Ok(region.to_owned())
 }
 
@@ -199,7 +199,7 @@ pub(crate) fn sns_canonical_string(message: &serde_json::Value) -> Result<Vec<u8
         ]
         .as_slice(),
         _ => {
-            return Err(GolError::BadRequest(
+            return Err(RushError::BadRequest(
                 "unsupported SNS message type".to_owned(),
             ));
         }
@@ -212,7 +212,7 @@ pub(crate) fn sns_canonical_string(message: &serde_json::Value) -> Result<Vec<u8
             canonical.extend_from_slice(value.as_bytes());
             canonical.push(b'\n');
         } else if *key == "Message" || *key == "MessageId" || *key == "Type" {
-            return Err(GolError::BadRequest(format!(
+            return Err(RushError::BadRequest(format!(
                 "SNS message is missing {key}"
             )));
         }
@@ -228,24 +228,24 @@ pub(crate) fn verify_sns_signature(
     let signature = required_sns_field(message, "Signature")?;
     let signature = STANDARD
         .decode(signature)
-        .map_err(|_| GolError::Unauthorized("invalid SNS signature encoding".to_owned()))?;
+        .map_err(|_| RushError::Unauthorized("invalid SNS signature encoding".to_owned()))?;
     let (_, pem) = x509_parser::pem::parse_x509_pem(certificate_pem)
-        .map_err(|_| GolError::Unauthorized("invalid SNS signing certificate".to_owned()))?;
+        .map_err(|_| RushError::Unauthorized("invalid SNS signing certificate".to_owned()))?;
     if pem.label != "CERTIFICATE" {
-        return Err(GolError::Unauthorized(
+        return Err(RushError::Unauthorized(
             "invalid SNS signing certificate".to_owned(),
         ));
     }
     let (_, certificate) = x509_parser::parse_x509_certificate(&pem.contents)
-        .map_err(|_| GolError::Unauthorized("invalid SNS signing certificate".to_owned()))?;
+        .map_err(|_| RushError::Unauthorized("invalid SNS signing certificate".to_owned()))?;
     let public_key = match certificate
         .public_key()
         .parsed()
-        .map_err(|_| GolError::Unauthorized("invalid SNS signing certificate".to_owned()))?
+        .map_err(|_| RushError::Unauthorized("invalid SNS signing certificate".to_owned()))?
     {
         x509_parser::public_key::PublicKey::RSA(public_key) => public_key,
         _ => {
-            return Err(GolError::Unauthorized(
+            return Err(RushError::Unauthorized(
                 "SNS signing certificate is not RSA".to_owned(),
             ));
         }
@@ -254,13 +254,13 @@ pub(crate) fn verify_sns_signature(
         BigUint::from_bytes_be(public_key.modulus),
         BigUint::from_bytes_be(public_key.exponent),
     )
-    .map_err(|_| GolError::Unauthorized("invalid SNS RSA public key".to_owned()))?;
+    .map_err(|_| RushError::Unauthorized("invalid SNS RSA public key".to_owned()))?;
     let canonical = sns_canonical_string(message)?;
     let signature_scheme = match version {
         "1" => Pkcs1v15Sign::new::<Sha1>(),
         "2" => Pkcs1v15Sign::new::<Sha256>(),
         _ => {
-            return Err(GolError::Unauthorized(
+            return Err(RushError::Unauthorized(
                 "unsupported SNS signature version".to_owned(),
             ));
         }
@@ -272,7 +272,7 @@ pub(crate) fn verify_sns_signature(
     };
     rsa_key
         .verify(signature_scheme, &digest, &signature)
-        .map_err(|_| GolError::Unauthorized("invalid SNS signature".to_owned()))
+        .map_err(|_| RushError::Unauthorized("invalid SNS signature".to_owned()))
 }
 
 fn required_sns_field<'a>(message: &'a serde_json::Value, field: &str) -> Result<&'a str> {
@@ -280,7 +280,7 @@ fn required_sns_field<'a>(message: &'a serde_json::Value, field: &str) -> Result
         .get(field)
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| GolError::BadRequest(format!("SNS message is missing {field}")))
+        .ok_or_else(|| RushError::BadRequest(format!("SNS message is missing {field}")))
 }
 
 pub(crate) async fn validate_credentials(
@@ -303,7 +303,7 @@ pub(crate) async fn validate_credentials(
     if !(200..300).contains(&response.status)
         || !String::from_utf8_lossy(&response.body).contains("<Arn>")
     {
-        return Err(GolError::BadRequest(
+        return Err(RushError::BadRequest(
             "AWS STS credential validation failed".to_owned(),
         ));
     }
@@ -366,7 +366,7 @@ pub(crate) fn signed_request_with_headers(
 
 pub(crate) fn timestamp_from_unix(unix_seconds: i64) -> Result<String> {
     if unix_seconds < 0 {
-        return Err(GolError::Internal(
+        return Err(RushError::Internal(
             "AWS signing clock is before the Unix epoch".to_owned(),
         ));
     }
@@ -409,7 +409,7 @@ impl SesMailTransport {
 impl MailTransport for SesMailTransport {
     async fn send(&self, email: OutboundEmail) -> Result<SendReceipt> {
         if email.envelope_to.is_empty() {
-            return Err(GolError::BadRequest(
+            return Err(RushError::BadRequest(
                 "outbound email must have at least one recipient".to_owned(),
             ));
         }
@@ -419,7 +419,7 @@ impl MailTransport for SesMailTransport {
             "Content": { "Raw": { "Data": STANDARD.encode(&email.raw_mime) } },
         });
         let body = serde_json::to_vec(&payload)
-            .map_err(|error| GolError::Internal(format!("serialize SES request: {error}")))?;
+            .map_err(|error| RushError::Internal(format!("serialize SES request: {error}")))?;
         let url = format!(
             "https://email.{}.amazonaws.com/v2/email/outbound-emails",
             self.credentials.region
@@ -435,18 +435,18 @@ impl MailTransport for SesMailTransport {
         )?;
         let response = self.http.send(request).await?;
         if !(200..300).contains(&response.status) {
-            return Err(GolError::Internal(format!(
+            return Err(RushError::Internal(format!(
                 "SES send failed with HTTP {}",
                 response.status
             )));
         }
         let parsed: serde_json::Value = serde_json::from_slice(&response.body)
-            .map_err(|_| GolError::Internal("invalid SES response".to_owned()))?;
+            .map_err(|_| RushError::Internal("invalid SES response".to_owned()))?;
         let provider_message_id = parsed
             .get("MessageId")
             .and_then(serde_json::Value::as_str)
             .filter(|id| !id.is_empty())
-            .ok_or_else(|| GolError::Internal("SES response omitted MessageId".to_owned()))?;
+            .ok_or_else(|| RushError::Internal("SES response omitted MessageId".to_owned()))?;
         Ok(SendReceipt {
             provider_message_id: provider_message_id.to_owned(),
         })
@@ -457,10 +457,10 @@ pub(crate) fn current_unix() -> Result<i64> {
     i64::try_from(
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map_err(|_| GolError::Internal("system clock before Unix epoch".to_owned()))?
+            .map_err(|_| RushError::Internal("system clock before Unix epoch".to_owned()))?
             .as_secs(),
     )
-    .map_err(|_| GolError::Internal("system clock out of range".to_owned()))
+    .map_err(|_| RushError::Internal("system clock out of range".to_owned()))
 }
 
 #[cfg(test)]

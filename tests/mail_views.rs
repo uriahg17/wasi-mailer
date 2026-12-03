@@ -2,20 +2,20 @@
 
 use std::sync::Arc;
 
-use gol::auth::DEFAULT_SESSION_COOKIE;
-use gol::db::sqlite::SqliteDatabase;
-use gol::db::{Database, run_migrations};
-use gol::mail::MemoryMailTransport;
-use gol::rate_limit::MemoryRateLimiter;
-use gol::realtime::MemoryEventBus;
-use gol::storage::{MemoryObjectStore, ObjectStore};
-use gol::testing::TestApp;
 use http::StatusCode;
-use mail_gol::access::{MailboxPermission, resolve_mailbox_scope};
-use mail_gol::repo::{MailView, list_messages, message_counts, set_message_read};
-use mail_gol::routes::{AppState, Clock, build_router};
-use mail_gol::schema::MIGRATIONS;
-use mail_gol::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL, DEMO_PASSWORD, seed_demo_data};
+use mailer::access::{MailboxPermission, resolve_mailbox_scope};
+use mailer::repo::{MailView, list_messages, message_counts, set_message_read};
+use mailer::routes::{AppState, Clock, build_router};
+use mailer::schema::MIGRATIONS;
+use mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL, DEMO_PASSWORD, seed_demo_data};
+use rush::auth::DEFAULT_SESSION_COOKIE;
+use rush::db::sqlite::SqliteDatabase;
+use rush::db::{Database, run_migrations};
+use rush::mail::MemoryMailTransport;
+use rush::rate_limit::MemoryRateLimiter;
+use rush::realtime::MemoryEventBus;
+use rush::storage::{MemoryObjectStore, ObjectStore};
+use rush::testing::TestApp;
 use serde_json::Value;
 
 struct FixedClock(i64);
@@ -26,7 +26,7 @@ impl Clock for FixedClock {
     }
 }
 
-async fn seeded_db() -> gol::error::Result<Arc<SqliteDatabase>> {
+async fn seeded_db() -> rush::error::Result<Arc<SqliteDatabase>> {
     let db = Arc::new(SqliteDatabase::in_memory()?);
     run_migrations(db.as_ref(), MIGRATIONS).await?;
     let store = MemoryObjectStore::new();
@@ -40,14 +40,14 @@ async fn add_message(
     mailbox_id: &str,
     folder_role: &str,
     received_at: i64,
-) -> gol::error::Result<()> {
+) -> rush::error::Result<()> {
     let folder_id = db
         .query_one(
             "SELECT id FROM folders WHERE mailbox_id = ? AND system_role = ?",
             &[mailbox_id.into(), folder_role.into()],
         )
         .await?
-        .ok_or_else(|| gol::error::GolError::NotFound("test folder not found".to_owned()))?
+        .ok_or_else(|| rush::error::RushError::NotFound("test folder not found".to_owned()))?
         .text("id")?;
     db.execute(
         "INSERT INTO messages
@@ -82,16 +82,16 @@ async fn seeded_app() -> (TestApp, Arc<SqliteDatabase>, Arc<MemoryObjectStore>) 
     let state = Arc::new(AppState {
         db: db_state,
         store: store_state,
-        queue: Arc::new(gol::queue::MemoryQueue::new()),
+        queue: Arc::new(rush::queue::MemoryQueue::new()),
         transport_resolver: Arc::new(MemoryMailTransport::new()),
-        provider_http: Arc::new(gol::http_client::MemoryHttpClient::new()),
+        provider_http: Arc::new(rush::http_client::MemoryHttpClient::new()),
         vapid_subject: None,
         relay_secret: None,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(FixedClock(1_764_671_000)),
         secure_cookies: false,
-        secret_key: mail_gol::secret_box::key_from_secret(None),
+        secret_key: mailer::secret_box::key_from_secret(None),
         allowed_origins: vec!["http://localhost:8787".to_owned()],
     });
     (
@@ -135,7 +135,7 @@ fn rendered_bulk_toolbar(html: &str) -> &str {
 }
 
 #[tokio::test]
-async fn message_rows_render_actions_for_each_folder_role() -> gol::error::Result<()> {
+async fn message_rows_render_actions_for_each_folder_role() -> rush::error::Result<()> {
     let (app, db, _) = seeded_app().await;
     let cookie = login(&app, DEMO_ALICE_EMAIL).await;
     for (id, role) in [
@@ -257,7 +257,8 @@ async fn message_rows_render_actions_for_each_folder_role() -> gol::error::Resul
 }
 
 #[tokio::test]
-async fn empty_mail_views_render_specific_states_without_empty_actions() -> gol::error::Result<()> {
+async fn empty_mail_views_render_specific_states_without_empty_actions() -> rush::error::Result<()>
+{
     let (app, db, _) = seeded_app().await;
     let cookie = login(&app, DEMO_ALICE_EMAIL).await;
     db.execute(
@@ -290,7 +291,7 @@ async fn empty_mail_views_render_specific_states_without_empty_actions() -> gol:
 }
 
 #[tokio::test]
-async fn bulk_star_and_unstar_update_message_state() -> gol::error::Result<()> {
+async fn bulk_star_and_unstar_update_message_state() -> rush::error::Result<()> {
     let (app, db, _) = seeded_app().await;
     add_message(
         db.as_ref(),
@@ -322,7 +323,7 @@ async fn bulk_star_and_unstar_update_message_state() -> gol::error::Result<()> {
             )
             .await?
         else {
-            return Err(gol::error::GolError::NotFound(
+            return Err(rush::error::RushError::NotFound(
                 "test message not found".to_owned(),
             ));
         };
@@ -333,7 +334,7 @@ async fn bulk_star_and_unstar_update_message_state() -> gol::error::Result<()> {
 }
 
 #[tokio::test]
-async fn unread_counts_change_for_starred_snoozed_archive_and_trash() -> gol::error::Result<()> {
+async fn unread_counts_change_for_starred_snoozed_archive_and_trash() -> rush::error::Result<()> {
     let (_, db, _) = seeded_app().await;
     let scope =
         resolve_mailbox_scope(db.as_ref(), "usr_alice", MailboxPermission::ReadOnly).await?;
@@ -557,7 +558,7 @@ async fn api_responses_are_not_cached_and_static_policy_is_preserved() {
 }
 
 #[tokio::test]
-async fn mail_views_apply_folder_snooze_and_star_filters() -> gol::error::Result<()> {
+async fn mail_views_apply_folder_snooze_and_star_filters() -> rush::error::Result<()> {
     let db = seeded_db().await?;
     for (id, role, received_at) in [
         ("view_sent", "sent", 1_764_670_300),
@@ -580,7 +581,7 @@ async fn mail_views_apply_folder_snooze_and_star_filters() -> gol::error::Result
         &scope,
         &MailView::Inbox,
         Some("mb_alice"),
-        gol::PageRequest::default(),
+        rush::PageRequest::default(),
         now,
     )
     .await?;
@@ -607,7 +608,7 @@ async fn mail_views_apply_folder_snooze_and_star_filters() -> gol::error::Result
         &scope,
         &MailView::Starred,
         Some("mb_alice"),
-        gol::PageRequest::default(),
+        rush::PageRequest::default(),
         now,
     )
     .await?;
@@ -628,7 +629,7 @@ async fn mail_views_apply_folder_snooze_and_star_filters() -> gol::error::Result
         &scope,
         &MailView::Snoozed,
         Some("mb_alice"),
-        gol::PageRequest::default(),
+        rush::PageRequest::default(),
         now,
     )
     .await?;
@@ -639,7 +640,7 @@ async fn mail_views_apply_folder_snooze_and_star_filters() -> gol::error::Result
         &scope,
         &MailView::Spam,
         Some("mb_alice"),
-        gol::PageRequest::default(),
+        rush::PageRequest::default(),
         now,
     )
     .await?;
@@ -649,7 +650,7 @@ async fn mail_views_apply_folder_snooze_and_star_filters() -> gol::error::Result
         &scope,
         &MailView::Folder("receipts".to_owned()),
         Some("mb_alice"),
-        gol::PageRequest::default(),
+        rush::PageRequest::default(),
         now,
     )
     .await?;
@@ -667,7 +668,7 @@ async fn mail_views_apply_folder_snooze_and_star_filters() -> gol::error::Result
             &scope,
             &view,
             Some("mb_alice"),
-            gol::PageRequest::default(),
+            rush::PageRequest::default(),
             now,
         )
         .await?;
@@ -685,7 +686,7 @@ async fn mail_views_apply_folder_snooze_and_star_filters() -> gol::error::Result
 }
 
 #[tokio::test]
-async fn typed_views_reject_mailboxes_outside_the_resolved_scope() -> gol::error::Result<()> {
+async fn typed_views_reject_mailboxes_outside_the_resolved_scope() -> rush::error::Result<()> {
     let db = seeded_db().await?;
     let scope = resolve_mailbox_scope(db.as_ref(), "usr_bob", MailboxPermission::ReadOnly).await?;
     let result = list_messages(
@@ -693,7 +694,7 @@ async fn typed_views_reject_mailboxes_outside_the_resolved_scope() -> gol::error
         &scope,
         &MailView::Inbox,
         Some("mb_alice"),
-        gol::PageRequest::default(),
+        rush::PageRequest::default(),
         1_764_670_100,
     )
     .await;
@@ -702,7 +703,7 @@ async fn typed_views_reject_mailboxes_outside_the_resolved_scope() -> gol::error
 }
 
 #[tokio::test]
-async fn mail_view_apis_cover_folder_snooze_spam_and_message_metadata() -> gol::error::Result<()> {
+async fn mail_view_apis_cover_folder_snooze_spam_and_message_metadata() -> rush::error::Result<()> {
     let (app, db, store) = seeded_app().await;
     add_message(
         db.as_ref(),

@@ -1,10 +1,10 @@
 #![allow(missing_docs)]
 
 use bytes::Bytes;
-use gol::db::Database;
-use gol::http_client::HttpResponse;
 use http::StatusCode;
-use mail_gol::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
+use mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
+use rush::db::Database;
+use rush::http_client::HttpResponse;
 
 #[path = "support/phase5.rs"]
 mod support;

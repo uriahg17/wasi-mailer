@@ -4,7 +4,7 @@ use hmac::{Hmac, Mac};
 use http::Uri;
 use sha2::{Digest, Sha256};
 
-use gol::error::{GolError, Result};
+use rush::error::{Result, RushError};
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -50,19 +50,19 @@ pub fn sign_request(
     timestamp: &str,
 ) -> Result<SignedRequest> {
     if timestamp.len() != 16 || !timestamp.is_ascii() {
-        return Err(GolError::BadRequest(
+        return Err(RushError::BadRequest(
             "invalid AWS signing timestamp".to_owned(),
         ));
     }
     let date = timestamp
         .get(..8)
-        .ok_or_else(|| GolError::BadRequest("invalid AWS signing timestamp".to_owned()))?;
+        .ok_or_else(|| RushError::BadRequest("invalid AWS signing timestamp".to_owned()))?;
     let uri: Uri = url
         .parse()
-        .map_err(|_| GolError::BadRequest("invalid AWS signing URL".to_owned()))?;
+        .map_err(|_| RushError::BadRequest("invalid AWS signing URL".to_owned()))?;
     let authority = uri
         .authority()
-        .ok_or_else(|| GolError::BadRequest("AWS signing URL has no host".to_owned()))?;
+        .ok_or_else(|| RushError::BadRequest("AWS signing URL has no host".to_owned()))?;
     let mut normalized_headers = headers
         .iter()
         .map(|(name, value)| (name.to_ascii_lowercase(), normalize_header_value(value)))
@@ -154,13 +154,13 @@ fn canonical_uri(path: &str) -> Result<String> {
                 .get(index + 1)
                 .and_then(|value| hex_nibble(*value))
                 .ok_or_else(|| {
-                    GolError::BadRequest("invalid percent escape in AWS path".to_owned())
+                    RushError::BadRequest("invalid percent escape in AWS path".to_owned())
                 })?;
             let low = bytes
                 .get(index + 2)
                 .and_then(|value| hex_nibble(*value))
                 .ok_or_else(|| {
-                    GolError::BadRequest("invalid percent escape in AWS path".to_owned())
+                    RushError::BadRequest("invalid percent escape in AWS path".to_owned())
                 })?;
             let decoded = (high << 4) | low;
             if is_unreserved(decoded) || decoded == b'/' {
@@ -212,13 +212,13 @@ fn percent_decode(value: &str) -> Result<Vec<u8>> {
                 .get(index + 1)
                 .and_then(|byte| hex_nibble(*byte))
                 .ok_or_else(|| {
-                    GolError::BadRequest("invalid percent escape in AWS query".to_owned())
+                    RushError::BadRequest("invalid percent escape in AWS query".to_owned())
                 })?;
             let low = bytes
                 .get(index + 2)
                 .and_then(|byte| hex_nibble(*byte))
                 .ok_or_else(|| {
-                    GolError::BadRequest("invalid percent escape in AWS query".to_owned())
+                    RushError::BadRequest("invalid percent escape in AWS query".to_owned())
                 })?;
             result.push((high << 4) | low);
             index += 3;
@@ -257,7 +257,7 @@ fn is_unreserved(byte: u8) -> bool {
 
 fn signing_key(secret: &str, date: &str, region: &str, service: &str) -> Result<Vec<u8>> {
     let mut date_key = HmacSha256::new_from_slice(format!("AWS4{secret}").as_bytes())
-        .map_err(|_| GolError::Internal("invalid AWS signing key".to_owned()))?;
+        .map_err(|_| RushError::Internal("invalid AWS signing key".to_owned()))?;
     date_key.update(date.as_bytes());
     let region_key = hmac_bytes(&date_key.finalize().into_bytes(), region.as_bytes())?;
     let service_key = hmac_bytes(&region_key, service.as_bytes())?;
@@ -266,7 +266,7 @@ fn signing_key(secret: &str, date: &str, region: &str, service: &str) -> Result<
 
 fn hmac_bytes(key: &[u8], data: &[u8]) -> Result<Vec<u8>> {
     let mut mac = HmacSha256::new_from_slice(key)
-        .map_err(|_| GolError::Internal("invalid AWS signing key".to_owned()))?;
+        .map_err(|_| RushError::Internal("invalid AWS signing key".to_owned()))?;
     mac.update(data);
     Ok(mac.finalize().into_bytes().to_vec())
 }

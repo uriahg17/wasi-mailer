@@ -1,8 +1,8 @@
 //! Persistent workspace policy and message size/attachment enforcement.
 
-use gol::db::{Database, SqlDialect, SqlValue};
-use gol::error::{GolError, Result, ValidationErrors};
-use gol::validation::{Validate, finish_validation};
+use rush::db::{Database, SqlDialect, SqlValue};
+use rush::error::{Result, RushError, ValidationErrors};
+use rush::validation::{Validate, finish_validation};
 use serde::{Deserialize, Serialize};
 
 /// Administrator-controlled defaults for all mailboxes.
@@ -30,7 +30,7 @@ pub struct GeneralSettings {
 impl Default for GeneralSettings {
     fn default() -> Self {
         Self {
-            workspace_name: "mail-gol".to_owned(),
+            workspace_name: "mailer".to_owned(),
             app_url: "http://localhost:8787".to_owned(),
             signup_mode: "closed".to_owned(),
             trash_retention_days: 30,
@@ -173,7 +173,7 @@ pub async fn load_general(db: &dyn Database) -> Result<GeneralSettings> {
         return Ok(GeneralSettings::default());
     };
     serde_json::from_str(&row.text("setting_value")?)
-        .map_err(|error| GolError::Internal(format!("parse general settings failed: {error}")))
+        .map_err(|error| RushError::Internal(format!("parse general settings failed: {error}")))
 }
 
 /// Updates the workspace policy in the existing app_settings table.
@@ -185,7 +185,7 @@ pub async fn save_general(
     let settings = settings.normalized();
     settings.validate()?;
     let json = serde_json::to_string(&settings).map_err(|error| {
-        GolError::Internal(format!("serialize general settings failed: {error}"))
+        RushError::Internal(format!("serialize general settings failed: {error}"))
     })?;
     let query = match db.dialect() {
         SqlDialect::Mysql => {

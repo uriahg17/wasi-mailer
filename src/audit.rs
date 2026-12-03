@@ -1,8 +1,8 @@
 //! Best-effort audit event recording for security-relevant actions.
 
-use gol::auth::password::generate_opaque_token;
-use gol::db::{Database, SqlValue};
-use gol::error::Result;
+use rush::auth::password::generate_opaque_token;
+use rush::db::{Database, SqlValue};
+use rush::error::Result;
 use serde_json::Value;
 
 /// Records an audit event without allowing storage failures to fail the request.

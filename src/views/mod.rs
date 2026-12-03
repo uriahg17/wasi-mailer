@@ -1,4 +1,4 @@
-//! Server-rendered HTML views for `mail-gol`.
+//! Server-rendered HTML views for Mailer.
 
 use crate::admin::DomainBranding;
 use crate::repo::{FolderSummary, MailboxSummary, User};

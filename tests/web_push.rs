@@ -1,17 +1,17 @@
 #![allow(missing_docs)]
 
 use bytes::Bytes;
-use gol::db::{Database, SqlValue};
-use gol::http_client::HttpResponse;
-use gol::queue::QueueProducer;
 use http::{Method, StatusCode};
-use mail_gol::general::{load_general, save_general};
-use mail_gol::inbound::{
+use mailer::general::{load_general, save_general};
+use mailer::inbound::{
     InboundConsumer, InboundJob, process_inbound_job_with_resolver_and_secret_and_http,
 };
-use mail_gol::push::{resolve_vapid_subject, save_subscription, send_to_user};
-use mail_gol::scheduler::run_scheduled;
-use mail_gol::seed::DEMO_ALICE_EMAIL;
+use mailer::push::{resolve_vapid_subject, save_subscription, send_to_user};
+use mailer::scheduler::run_scheduled;
+use mailer::seed::DEMO_ALICE_EMAIL;
+use rush::db::{Database, SqlValue};
+use rush::http_client::HttpResponse;
+use rush::queue::QueueProducer;
 
 #[path = "support/phase5.rs"]
 mod support;

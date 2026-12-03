@@ -1,8 +1,8 @@
 //! RFC 8620 / RFC 8621 JMAP Core & Mail subset (`/.well-known/jmap` and `POST /api/jmap`).
 
-use gol::PageRequest;
-use gol::db::Database;
-use gol::error::Result;
+use rush::PageRequest;
+use rush::db::Database;
+use rush::error::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

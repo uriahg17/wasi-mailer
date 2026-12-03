@@ -1,24 +1,24 @@
 [package]
-name = "mail-gol"
+name = "mailer"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT"
-description = "Clean-room pure-Rust WebAssembly webmail server built on gol"
+description = "Clean-room pure-Rust WebAssembly webmail server built on rush"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [[bin]]
-name = "mail-gol-server"
+name = "mailer-server"
 path = "src/main.rs"
 required-features = ["serve"]
 
 [features]
 default = ["serve"]
-serve = ["gol/serve", "gol/native-sqlite", "dep:tokio", "dep:async-imap", "dep:futures-util", "dep:tokio-rustls", "dep:webpki-roots", "dep:reqwest", "dep:lettre"]
-workers = ["gol/workers", "dep:worker"]
-wasip2 = ["gol/wasip2"]
+serve = ["rush/serve", "rush/native-sqlite", "dep:tokio", "dep:async-imap", "dep:futures-util", "dep:tokio-rustls", "dep:webpki-roots", "dep:reqwest", "dep:lettre"]
+workers = ["rush/workers", "dep:worker"]
+wasip2 = ["rush/wasip2"]
 
 [dependencies]
 ammonia = "4"
@@ -28,7 +28,7 @@ base64 = "0.22"
 bytes = "1.11"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = { version = "0.10", features = ["serde"] }
-gol = { path = "../gol", default-features = false }
+rush = { path = "../rush", default-features = false }
 hex = "0.4"
 hmac = "0.12"
 hkdf = "0.12"

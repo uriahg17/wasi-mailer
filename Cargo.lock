@@ -910,45 +910,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "gol"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bcrypt",
- "bytes",
- "cookie",
- "email_address",
- "futures",
- "getrandom 0.2.17",
- "getrandom 0.3.4",
- "getrandom 0.4.3",
- "hex",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "js-sys",
- "mime_guess",
- "routefinder",
- "rusqlite",
- "sea-query",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sha2",
- "subtle",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "url",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "worker",
- "worker-sys",
- "zeroize",
-]
-
-[[package]]
 name = "group"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1457,7 +1418,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "900998f307338c4013a28ab14d760b784067324b164448c6d98a89e44810473b"
 
 [[package]]
-name = "mail-gol"
+name = "mail-parser"
+version = "0.11.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ec00bda90c6e645a54506c630c2820cd6b1890cfd2b0a169b50f74b2b8c7c86"
+dependencies = [
+ "hashify",
+]
+
+[[package]]
+name = "mailer"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
@@ -1470,7 +1440,6 @@ dependencies = [
  "chrono-tz",
  "futures-util",
  "getrandom 0.2.17",
- "gol",
  "hex",
  "hkdf",
  "hmac",
@@ -1485,6 +1454,7 @@ dependencies = [
  "rand_core 0.6.4",
  "reqwest",
  "rsa",
+ "rush",
  "serde",
  "serde_json",
  "sha1",
@@ -1497,15 +1467,6 @@ dependencies = [
  "worker",
  "x509-parser",
  "zip",
-]
-
-[[package]]
-name = "mail-parser"
-version = "0.11.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4ec00bda90c6e645a54506c630c2820cd6b1890cfd2b0a169b50f74b2b8c7c86"
-dependencies = [
- "hashify",
 ]
 
 [[package]]
@@ -2213,6 +2174,45 @@ dependencies = [
  "signature",
  "spki",
  "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "rush"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bcrypt",
+ "bytes",
+ "cookie",
+ "email_address",
+ "futures",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "getrandom 0.4.3",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "js-sys",
+ "mime_guess",
+ "routefinder",
+ "rusqlite",
+ "sea-query",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "worker",
+ "worker-sys",
  "zeroize",
 ]
 

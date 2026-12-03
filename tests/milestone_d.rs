@@ -5,21 +5,21 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use gol::auth::DEFAULT_SESSION_COOKIE;
-use gol::config::SecretString;
-use gol::db::run_migrations;
-use gol::db::sqlite::SqliteDatabase;
-use gol::http_client::{HttpClient, HttpResponse, MemoryHttpClient};
-use gol::mail::{MailTransport, MemoryMailTransport, OutboundEmail};
-use gol::rate_limit::MemoryRateLimiter;
-use gol::realtime::MemoryEventBus;
-use gol::storage::MemoryObjectStore;
-use gol::testing::TestApp;
 use http::StatusCode;
-use mail_gol::providers::ResendMailTransport;
-use mail_gol::routes::{AppState, Clock, build_router};
-use mail_gol::schema::MIGRATIONS;
-use mail_gol::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL, DEMO_PASSWORD, seed_demo_data};
+use mailer::providers::ResendMailTransport;
+use mailer::routes::{AppState, Clock, build_router};
+use mailer::schema::MIGRATIONS;
+use mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL, DEMO_PASSWORD, seed_demo_data};
+use rush::auth::DEFAULT_SESSION_COOKIE;
+use rush::config::SecretString;
+use rush::db::run_migrations;
+use rush::db::sqlite::SqliteDatabase;
+use rush::http_client::{HttpClient, HttpResponse, MemoryHttpClient};
+use rush::mail::{MailTransport, MemoryMailTransport, OutboundEmail};
+use rush::rate_limit::MemoryRateLimiter;
+use rush::realtime::MemoryEventBus;
+use rush::storage::MemoryObjectStore;
+use rush::testing::TestApp;
 use serde_json::Value;
 
 struct FixedClock(i64);
@@ -42,16 +42,16 @@ async fn setup_app() -> TestApp {
     let state = Arc::new(AppState {
         db,
         store,
-        queue: Arc::new(gol::queue::MemoryQueue::new()),
+        queue: Arc::new(rush::queue::MemoryQueue::new()),
         transport_resolver: Arc::new(MemoryMailTransport::new()),
-        provider_http: Arc::new(gol::http_client::MemoryHttpClient::new()),
+        provider_http: Arc::new(rush::http_client::MemoryHttpClient::new()),
         vapid_subject: None,
         relay_secret: None,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(FixedClock(1_764_690_000)),
         secure_cookies: false,
-        secret_key: mail_gol::secret_box::key_from_secret(None),
+        secret_key: mailer::secret_box::key_from_secret(None),
         allowed_origins: vec!["http://localhost:8787".to_owned()],
     });
     let router = build_router(state).ok().unwrap_or_default();

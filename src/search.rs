@@ -1,8 +1,8 @@
 //! Mailbox-scoped SQLite FTS5 full-text search.
 
-use gol::db::{Database, SqlValue};
-use gol::error::Result;
-use gol::{Page, PageRequest};
+use rush::db::{Database, SqlValue};
+use rush::error::Result;
+use rush::{Page, PageRequest};
 
 use crate::access::MailboxScope;
 use crate::repo::MessageSummary;

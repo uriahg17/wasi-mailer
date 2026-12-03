@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use gol::auth::password::generate_opaque_token;
-use gol::db::Database;
-use gol::error::{GolError, Result};
-use gol::http_client::{HttpClient, HttpRequest, HttpResponse};
-use gol::queue::QueueProducer;
 use hmac::{Hmac, Mac};
+use rush::auth::password::generate_opaque_token;
+use rush::db::Database;
+use rush::error::{Result, RushError};
+use rush::http_client::{HttpClient, HttpRequest, HttpResponse};
+use rush::queue::QueueProducer;
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -27,7 +27,7 @@ pub fn retry_delay_seconds(failed_attempts: u32) -> Option<u32> {
 /// Computes a lowercase hexadecimal HMAC-SHA256 for `timestamp.body`.
 pub fn signature(secret: &str, timestamp: &str, body: &[u8]) -> Result<String> {
     let mut mac = HmacSha256::new_from_slice(secret.as_bytes())
-        .map_err(|_| GolError::Internal("invalid webhook signing key".to_owned()))?;
+        .map_err(|_| RushError::Internal("invalid webhook signing key".to_owned()))?;
     mac.update(timestamp.as_bytes());
     mac.update(b".");
     mac.update(body);
@@ -70,11 +70,11 @@ pub async fn send(
         url: endpoint.to_owned(),
         headers: vec![
             ("content-type".to_owned(), "application/json".to_owned()),
-            ("x-mailgol-event".to_owned(), event.to_owned()),
-            ("x-mailgol-delivery".to_owned(), delivery_id.to_owned()),
-            ("x-mailgol-timestamp".to_owned(), timestamp),
+            ("x-mailer-event".to_owned(), event.to_owned()),
+            ("x-mailer-delivery".to_owned(), delivery_id.to_owned()),
+            ("x-mailer-timestamp".to_owned(), timestamp),
             (
-                "x-mailgol-signature".to_owned(),
+                "x-mailer-signature".to_owned(),
                 format!("sha256={signature}"),
             ),
         ],
@@ -91,10 +91,10 @@ pub fn runtime_http_client() -> Result<Arc<dyn HttpClient>> {
     }
     #[cfg(all(feature = "workers", target_arch = "wasm32"))]
     {
-        return Ok(Arc::new(gol::http_client::WorkersHttpClient));
+        return Ok(Arc::new(rush::http_client::WorkersHttpClient));
     }
     #[allow(unreachable_code)]
-    Ok(Arc::new(gol::http_client::MemoryHttpClient::new()))
+    Ok(Arc::new(rush::http_client::MemoryHttpClient::new()))
 }
 
 /// Creates and immediately attempts deliveries for all subscriptions to an event.
@@ -113,7 +113,7 @@ pub async fn dispatch_event(
         )
         .await?;
     let body = serde_json::to_string(payload)
-        .map_err(|error| GolError::Internal(format!("serialize webhook payload: {error}")))?;
+        .map_err(|error| RushError::Internal(format!("serialize webhook payload: {error}")))?;
     let mut ids = Vec::new();
     for row in rows {
         let webhook_id = row.text("id")?;
@@ -126,12 +126,12 @@ pub async fn dispatch_event(
         db.execute(
             "INSERT INTO webhook_deliveries (id, webhook_id, event_type, payload_json, status, attempts, next_attempt_at, created_at) VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)",
             &[
-                gol::db::SqlValue::from(id.as_str()),
-                gol::db::SqlValue::from(webhook_id.as_str()),
-                gol::db::SqlValue::from(event),
-                gol::db::SqlValue::from(body.as_str()),
-                gol::db::SqlValue::from(now),
-                gol::db::SqlValue::from(now),
+                rush::db::SqlValue::from(id.as_str()),
+                rush::db::SqlValue::from(webhook_id.as_str()),
+                rush::db::SqlValue::from(event),
+                rush::db::SqlValue::from(body.as_str()),
+                rush::db::SqlValue::from(now),
+                rush::db::SqlValue::from(now),
             ],
         )
         .await?;
@@ -151,7 +151,7 @@ pub async fn retry_due(
     let due = db
         .query(
             "SELECT id FROM webhook_deliveries WHERE status = 'pending' AND next_attempt_at <= ? ORDER BY next_attempt_at ASC LIMIT 100",
-            &[gol::db::SqlValue::from(now)],
+            &[rush::db::SqlValue::from(now)],
         )
         .await?;
     let mut processed = 0;
@@ -171,7 +171,7 @@ pub async fn enqueue_retries(
     let rows = db
         .query(
             "SELECT id, next_attempt_at FROM webhook_deliveries WHERE status = 'pending' AND next_attempt_at > ? ORDER BY next_attempt_at ASC LIMIT 100",
-            &[gol::db::SqlValue::from(now)],
+            &[rush::db::SqlValue::from(now)],
         )
         .await?;
     let mut enqueued = 0;
@@ -188,7 +188,7 @@ pub async fn enqueue_retries(
             "delaySeconds": delay
         });
         let bytes = serde_json::to_vec(&payload)
-            .map_err(|error| GolError::Internal(format!("serialize webhook retry: {error}")))?;
+            .map_err(|error| RushError::Internal(format!("serialize webhook retry: {error}")))?;
         queue
             .enqueue("outbound", Bytes::from(bytes), Some(&id))
             .await?;
@@ -211,10 +211,10 @@ pub async fn dispatch_delivery(
                     w.target_url, w.secret_box, w.retry_limit
              FROM webhook_deliveries d JOIN webhooks w ON w.id = d.webhook_id
              WHERE d.id = ? AND w.enabled = TRUE",
-            &[gol::db::SqlValue::from(delivery_id)],
+            &[rush::db::SqlValue::from(delivery_id)],
         )
         .await?
-        .ok_or_else(|| GolError::NotFound("webhook delivery not found".to_owned()))?;
+        .ok_or_else(|| RushError::NotFound("webhook delivery not found".to_owned()))?;
     let endpoint = row.text("target_url")?;
     let secret = crate::secret_box::decrypt(secret_key, &row.text("secret_box")?)?;
     let event = row.text("event_type")?;
@@ -282,13 +282,13 @@ pub async fn dispatch_delivery(
              delivered_at = ?, next_attempt_at = ?
          WHERE id = ?",
         &[
-            gol::db::SqlValue::from(status),
-            gol::db::SqlValue::from(i64::from(attempt)),
-            gol::db::SqlValue::from(response_code),
-            gol::db::SqlValue::from(response_body),
-            gol::db::SqlValue::from(delivered_at),
-            gol::db::SqlValue::from(next_attempt),
-            gol::db::SqlValue::from(delivery_id),
+            rush::db::SqlValue::from(status),
+            rush::db::SqlValue::from(i64::from(attempt)),
+            rush::db::SqlValue::from(response_code),
+            rush::db::SqlValue::from(response_body),
+            rush::db::SqlValue::from(delivered_at),
+            rush::db::SqlValue::from(next_attempt),
+            rush::db::SqlValue::from(delivery_id),
         ],
     )
     .await?;
@@ -306,7 +306,7 @@ impl NativeHttpClient {
         let client = reqwest::Client::builder()
             .timeout(std::time::Duration::from_secs(10))
             .build()
-            .map_err(|error| GolError::Internal(format!("build HTTP client: {error}")))?;
+            .map_err(|error| RushError::Internal(format!("build HTTP client: {error}")))?;
         Ok(Self(client))
     }
 }
@@ -316,7 +316,7 @@ impl NativeHttpClient {
 impl HttpClient for NativeHttpClient {
     async fn send(&self, request: HttpRequest) -> Result<HttpResponse> {
         let method = reqwest::Method::from_bytes(request.method.as_bytes())
-            .map_err(|error| GolError::BadRequest(format!("invalid HTTP method: {error}")))?;
+            .map_err(|error| RushError::BadRequest(format!("invalid HTTP method: {error}")))?;
         let mut builder = self.0.request(method, &request.url);
         for (name, value) in request.headers {
             builder = builder.header(name, value);
@@ -325,7 +325,7 @@ impl HttpClient for NativeHttpClient {
             .body(request.body)
             .send()
             .await
-            .map_err(|error| GolError::Internal(format!("webhook request failed: {error}")))?;
+            .map_err(|error| RushError::Internal(format!("webhook request failed: {error}")))?;
         let status = response.status().as_u16();
         let headers = response
             .headers()
@@ -340,7 +340,7 @@ impl HttpClient for NativeHttpClient {
         let body = response
             .bytes()
             .await
-            .map_err(|error| GolError::Internal(format!("read webhook response: {error}")))?;
+            .map_err(|error| RushError::Internal(format!("read webhook response: {error}")))?;
         Ok(HttpResponse {
             status,
             headers,
@@ -352,7 +352,7 @@ impl HttpClient for NativeHttpClient {
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
-    use gol::http_client::{HttpResponse, MemoryHttpClient};
+    use rush::http_client::{HttpResponse, MemoryHttpClient};
 
     use super::{retry_delay_seconds, send, signature, valid_endpoint};
 
@@ -406,14 +406,14 @@ mod tests {
             requests[0]
                 .headers
                 .iter()
-                .any(|(name, value)| name == "x-mailgol-signature"
+                .any(|(name, value)| name == "x-mailer-signature"
                     && value == &format!("sha256={signature}"))
         );
         assert!(
             requests[0]
                 .headers
                 .iter()
-                .any(|(name, value)| name == "x-mailgol-timestamp" && value == "123")
+                .any(|(name, value)| name == "x-mailer-timestamp" && value == "123")
         );
     }
 }

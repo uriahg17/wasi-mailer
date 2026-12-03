@@ -61,7 +61,7 @@ pub fn render_admin_section_page(
     let current_app = branding
         .map(|b| b.app_name.as_str())
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("mail-gol");
+        .unwrap_or("Mailer");
     let current_accent = branding
         .map(|b| b.accent_color.as_str())
         .filter(|s| !s.trim().is_empty())
@@ -217,7 +217,7 @@ pub fn render_admin_section_page(
             r#"<section class="card settings-section"><header><h2>Add endpoint</h2><p>HTTPS is required except for localhost development. The signing secret is shown only once.</p></header>
   <form id="admin-webhook-form" class="settings-stack">
     <div class="settings-form-row"><label for="webhook-name">Name</label><input class="input" id="webhook-name" name="name" required maxlength="120" placeholder="Production notifications"></div>
-    <div class="settings-form-row"><label for="webhook-url">Endpoint URL</label><input class="input" id="webhook-url" name="target_url" type="url" required placeholder="https://hooks.example.test/mail-gol"></div>
+    <div class="settings-form-row"><label for="webhook-url">Endpoint URL</label><input class="input" id="webhook-url" name="target_url" type="url" required placeholder="https://hooks.example.test/mailer"></div>
     <fieldset class="settings-stack"><legend>Events</legend>
       <label><input type="checkbox" name="event" value="message.received" checked> Message received</label>
       <label><input type="checkbox" name="event" value="message.sent" checked> Message sent</label>
@@ -413,7 +413,7 @@ pub fn render_admin_section_page(
             r#"<div class="card">
   <h2>Open-Source MIT License</h2>
   <div style="margin-bottom:12px"><span class="status-pill ok">MIT License · All Features Unlocked</span></div>
-  <p style="margin:0;color:var(--muted)"><code>mail-gol</code> and the <code>gol</code> framework are 100% clean-room pure-Rust open-source software under the MIT License. Domain branding, shared mailboxes, JMAP, Passkeys, TOTP MFA, Drive, Contacts, Calendar, Backups, and AI Assistant have zero license keys or paywalls.</p>
+  <p style="margin:0;color:var(--muted)"><code>Mailer</code> and the <code>Rush</code> framework are 100% clean-room pure-Rust open-source software under the MIT License. Domain branding, shared mailboxes, JMAP, Passkeys, TOTP MFA, Drive, Contacts, Calendar, Backups, and AI Assistant have zero license keys or paywalls.</p>
 </div>"#
                 .to_owned(),
         ),

@@ -5,16 +5,16 @@
 )]
 
 use bytes::Bytes;
-use gol::db::run_migrations;
-use gol::db::sqlite::SqliteDatabase;
-use gol::db::{Database, SqlValue};
-use gol::testing::TestApp;
 use http::{Method, StatusCode};
-use mail_gol::backup::{export_backup, restore_backup};
-use mail_gol::drive::create_drive_folder;
-use mail_gol::repo::find_user_by_id;
-use mail_gol::schema::MIGRATIONS;
-use mail_gol::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
+use mailer::backup::{export_backup, restore_backup};
+use mailer::drive::create_drive_folder;
+use mailer::repo::find_user_by_id;
+use mailer::schema::MIGRATIONS;
+use mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
+use rush::db::run_migrations;
+use rush::db::sqlite::SqliteDatabase;
+use rush::db::{Database, SqlValue};
+use rush::testing::TestApp;
 use serde_json::Value;
 use std::io::{Cursor, Read};
 
@@ -210,7 +210,7 @@ async fn public_and_workspace_shares_enforce_ownership_password_expiry_and_count
         .await;
     assert_eq!(unlocked.status(), StatusCode::OK);
     assert_eq!(unlocked.body().as_ref(), b"updated by recipient");
-    let hash = gol::auth::password::hash_token_sha256(token);
+    let hash = rush::auth::password::hash_token_sha256(token);
     let count = harness
         .db
         .query_one(

@@ -1,9 +1,9 @@
 //! Personal Information Management (Contacts + Calendar) with vCard 4.0 and iCalendar RFC 5545 export.
 
-use gol::auth::password::generate_opaque_token;
-use gol::db::{Database, SqlValue};
-use gol::error::{Result, ValidationErrors};
-use gol::validation::{Validate, finish_validation, is_valid_email};
+use rush::auth::password::generate_opaque_token;
+use rush::db::{Database, SqlValue};
+use rush::error::{Result, ValidationErrors};
+use rush::validation::{Validate, finish_validation, is_valid_email};
 use serde::{Deserialize, Serialize};
 
 /// Contact record owned by a single user.
@@ -277,7 +277,7 @@ pub async fn block_sender_for_user(
 ) -> Result<()> {
     let email = email.trim().to_ascii_lowercase();
     if email.is_empty() || !is_valid_email(&email) {
-        return Err(gol::error::GolError::BadRequest(
+        return Err(rush::error::RushError::BadRequest(
             "sender address is invalid".to_owned(),
         ));
     }
@@ -550,7 +550,7 @@ pub async fn create_calendar_event(
 ) -> Result<CalendarEvent> {
     input.validate()?;
     let id = generate_opaque_token("evt")?;
-    let uid = format!("{id}@mail-gol.local");
+    let uid = format!("{id}@mailer.local");
 
     db.execute(
         "INSERT INTO calendar_events
@@ -669,7 +669,7 @@ fn format_ical_utc(unix_secs: i64) -> String {
 #[must_use]
 pub fn render_icalendar(events: &[CalendarEvent]) -> String {
     let mut buf = String::from(
-        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//mail-gol//PIM//EN\r\nCALSCALE:GREGORIAN\r\n",
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//mailer//PIM//EN\r\nCALSCALE:GREGORIAN\r\n",
     );
     for ev in events {
         buf.push_str("BEGIN:VEVENT\r\n");

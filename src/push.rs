@@ -7,15 +7,15 @@ use aes_gcm::{Aes128Gcm, Nonce};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
-use gol::auth::password::generate_opaque_token;
-use gol::db::{Database, SqlDialect, SqlValue};
-use gol::error::{GolError, Result};
-use gol::http_client::{HttpClient, HttpRequest};
 use hkdf::Hkdf;
 use p256::ecdsa::{Signature, SigningKey, signature::Signer};
 use p256::elliptic_curve::sec1::ToEncodedPoint;
 use p256::{PublicKey, SecretKey};
 use rand_core::{OsRng, RngCore};
+use rush::auth::password::generate_opaque_token;
+use rush::db::{Database, SqlDialect, SqlValue};
+use rush::error::{Result, RushError};
+use rush::http_client::{HttpClient, HttpRequest};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -71,7 +71,7 @@ async fn load_or_create_vapid_keys(
         )?,
     };
     let value = serde_json::to_string(&stored)
-        .map_err(|error| GolError::Internal(format!("serialize VAPID keys: {error}")))?;
+        .map_err(|error| RushError::Internal(format!("serialize VAPID keys: {error}")))?;
     let insert = match db.dialect() {
         SqlDialect::Mysql => {
             "INSERT IGNORE INTO app_settings (`key`, `value`, updated_at) VALUES (?, ?, ?)"
@@ -92,27 +92,27 @@ async fn load_or_create_vapid_keys(
     let row = db
         .query_one(select, &[SqlValue::from(VAPID_SETTING)])
         .await?
-        .ok_or_else(|| GolError::Internal("VAPID keys were not persisted".to_owned()))?;
+        .ok_or_else(|| RushError::Internal("VAPID keys were not persisted".to_owned()))?;
     decode_vapid_keys(&row.text("value")?, secret_key)
 }
 
 fn decode_vapid_keys(value: &str, secret_key: &[u8; 32]) -> Result<VapidKeys> {
     let stored: StoredVapidKeys = serde_json::from_str(value)
-        .map_err(|_| GolError::Internal("stored VAPID keys are invalid".to_owned()))?;
+        .map_err(|_| RushError::Internal("stored VAPID keys are invalid".to_owned()))?;
     let private_key = crate::secret_box::decrypt(secret_key, &stored.private_key_encrypted)
         .map_err(|_| {
-            GolError::Internal("stored VAPID private key cannot be decrypted".to_owned())
+            RushError::Internal("stored VAPID private key cannot be decrypted".to_owned())
         })?;
     let private_key = URL_SAFE_NO_PAD
         .decode(private_key)
-        .map_err(|_| GolError::Internal("stored VAPID private key is invalid".to_owned()))?;
+        .map_err(|_| RushError::Internal("stored VAPID private key is invalid".to_owned()))?;
     let private_key = SecretKey::from_slice(&private_key)
-        .map_err(|_| GolError::Internal("stored VAPID private key is invalid".to_owned()))?;
+        .map_err(|_| RushError::Internal("stored VAPID private key is invalid".to_owned()))?;
     let public_key = URL_SAFE_NO_PAD
         .decode(stored.public_key)
-        .map_err(|_| GolError::Internal("stored VAPID public key is invalid".to_owned()))?;
+        .map_err(|_| RushError::Internal("stored VAPID public key is invalid".to_owned()))?;
     if private_key.public_key().to_encoded_point(false).as_bytes() != public_key {
-        return Err(GolError::Internal(
+        return Err(RushError::Internal(
             "stored VAPID key pair does not match".to_owned(),
         ));
     }
@@ -133,16 +133,16 @@ pub async fn save_subscription(
     now: i64,
 ) -> Result<()> {
     if !valid_push_endpoint(endpoint) {
-        return Err(GolError::BadRequest(
+        return Err(RushError::BadRequest(
             "push endpoint must be an allowed HTTPS push-service URL".to_owned(),
         ));
     }
     let public_key = decode_subscription_key(p256dh)?;
     PublicKey::from_sec1_bytes(&public_key)
-        .map_err(|_| GolError::BadRequest("invalid subscription public key".to_owned()))?;
+        .map_err(|_| RushError::BadRequest("invalid subscription public key".to_owned()))?;
     let auth_bytes = decode_subscription_key(auth)?;
     if auth_bytes.len() != 16 {
-        return Err(GolError::BadRequest(
+        return Err(RushError::BadRequest(
             "invalid subscription auth secret".to_owned(),
         ));
     }
@@ -197,7 +197,7 @@ pub async fn remove_subscription(db: &dyn Database, user_id: &str, endpoint: &st
 /// Delivers one JSON notification to every subscription owned by `user_id`.
 ///
 /// Push is sent independently of realtime socket state; the service worker suppresses native
-/// notifications while a mail-gol window is visible.
+/// notifications while a mailer window is visible.
 pub async fn send_to_user(
     db: &dyn Database,
     http: &dyn HttpClient,
@@ -207,7 +207,7 @@ pub async fn send_to_user(
     now: i64,
 ) -> Result<usize> {
     #[cfg(not(target_arch = "wasm32"))]
-    let subject = std::env::var("MAIL_GOL_VAPID_SUBJECT").ok();
+    let subject = std::env::var("MAILER_VAPID_SUBJECT").ok();
     #[cfg(target_arch = "wasm32")]
     let subject: Option<String> = None;
     send_to_user_with_subject(
@@ -244,7 +244,7 @@ pub async fn send_to_user_with_subject(
     let subject = resolve_vapid_subject(db, configured_subject).await?;
     let keys = load_or_create_vapid_keys(db, secret_key, now).await?;
     let payload = serde_json::to_vec(payload)
-        .map_err(|error| GolError::Internal(format!("serialize push payload: {error}")))?;
+        .map_err(|error| RushError::Internal(format!("serialize push payload: {error}")))?;
     let mut delivered = 0;
     for row in subscriptions {
         let id = row.text("id")?;
@@ -313,7 +313,7 @@ pub async fn resolve_vapid_subject(
         if crate::general::is_valid_vapid_subject(subject) {
             return Ok(subject.to_owned());
         }
-        return Err(GolError::BadRequest("invalid VAPID subject".to_owned()));
+        return Err(RushError::BadRequest("invalid VAPID subject".to_owned()));
     }
 
     let general = crate::general::load_general(db).await?;
@@ -326,21 +326,21 @@ pub async fn resolve_vapid_subject(
         if crate::general::is_valid_vapid_subject(subject) {
             return Ok(subject.to_owned());
         }
-        return Err(GolError::BadRequest("invalid VAPID subject".to_owned()));
+        return Err(RushError::BadRequest("invalid VAPID subject".to_owned()));
     }
     let app_url = general
         .app_url
         .parse::<http::Uri>()
-        .map_err(|_| GolError::BadRequest("invalid APP_URL".to_owned()))?;
+        .map_err(|_| RushError::BadRequest("invalid APP_URL".to_owned()))?;
     let host = app_url
         .host()
         .filter(|host| !host.is_empty())
-        .ok_or_else(|| GolError::BadRequest("APP_URL must include a host".to_owned()))?;
+        .ok_or_else(|| RushError::BadRequest("APP_URL must include a host".to_owned()))?;
     let subject = format!("mailto:postmaster@{host}");
     if crate::general::is_valid_vapid_subject(&subject) {
         Ok(subject)
     } else {
-        Err(GolError::BadRequest(
+        Err(RushError::BadRequest(
             "APP_URL host cannot be used for VAPID contact".to_owned(),
         ))
     }
@@ -401,28 +401,28 @@ async fn delete_subscription_id(db: &dyn Database, id: &str, user_id: &str) -> R
     Ok(())
 }
 
-fn invalid_subscription() -> GolError {
-    GolError::BadRequest("invalid subscription key".to_owned())
+fn invalid_subscription() -> RushError {
+    RushError::BadRequest("invalid subscription key".to_owned())
 }
 
 fn decode_subscription_key(value: &str) -> Result<Vec<u8>> {
     URL_SAFE_NO_PAD
         .decode(value)
-        .map_err(|_| GolError::BadRequest("invalid push subscription key".to_owned()))
+        .map_err(|_| RushError::BadRequest("invalid push subscription key".to_owned()))
 }
 
 fn endpoint_origin(endpoint: &str) -> Result<String> {
     let uri = endpoint
         .parse::<http::Uri>()
-        .map_err(|_| GolError::BadRequest("invalid push endpoint".to_owned()))?;
+        .map_err(|_| RushError::BadRequest("invalid push endpoint".to_owned()))?;
     if uri.scheme_str() != Some("https") {
-        return Err(GolError::BadRequest(
+        return Err(RushError::BadRequest(
             "push endpoint must use HTTPS".to_owned(),
         ));
     }
     let authority = uri
         .authority()
-        .ok_or_else(|| GolError::BadRequest("invalid push endpoint".to_owned()))?;
+        .ok_or_else(|| RushError::BadRequest("invalid push endpoint".to_owned()))?;
     let host = authority.host();
     let host = if host.contains(':') && !host.starts_with('[') {
         format!("[{host}]")
@@ -444,7 +444,7 @@ fn vapid_authorization(
     subject: &str,
 ) -> Result<String> {
     let signing_key = SigningKey::from_bytes(&keys.private_key.to_bytes())
-        .map_err(|_| GolError::Internal("invalid VAPID signing key".to_owned()))?;
+        .map_err(|_| RushError::Internal("invalid VAPID signing key".to_owned()))?;
     let header = URL_SAFE_NO_PAD.encode(br#"{"typ":"JWT","alg":"ES256"}"#);
     let claims = serde_json::json!({
         "aud": endpoint_origin(endpoint)?,
@@ -452,7 +452,7 @@ fn vapid_authorization(
         "sub": subject,
     });
     let claims = serde_json::to_vec(&claims)
-        .map_err(|error| GolError::Internal(format!("serialize VAPID claims: {error}")))?;
+        .map_err(|error| RushError::Internal(format!("serialize VAPID claims: {error}")))?;
     let signing_input = format!("{header}.{}", URL_SAFE_NO_PAD.encode(claims));
     let signature: Signature = signing_key.sign(signing_input.as_bytes());
     let token = format!(
@@ -471,7 +471,7 @@ fn encrypt_payload(
     let mut salt = [0_u8; 16];
     OsRng
         .try_fill_bytes(&mut salt)
-        .map_err(|_| GolError::Internal("could not generate Web Push salt".to_owned()))?;
+        .map_err(|_| RushError::Internal("could not generate Web Push salt".to_owned()))?;
     encrypt_payload_with_salt(sender_private, ua_public, auth_secret, plaintext, &salt)
 }
 
@@ -483,7 +483,7 @@ fn encrypt_payload_with_salt(
     salt: &[u8; 16],
 ) -> Result<Vec<u8>> {
     if auth_secret.len() != 16 {
-        return Err(GolError::BadRequest(
+        return Err(RushError::BadRequest(
             "invalid subscription auth secret".to_owned(),
         ));
     }
@@ -497,23 +497,23 @@ fn encrypt_payload_with_salt(
     let hkdf = Hkdf::<Sha256>::new(Some(auth_secret), shared_secret.raw_secret_bytes());
     let mut ikm = [0_u8; 32];
     hkdf.expand(&key_info, &mut ikm)
-        .map_err(|_| GolError::Internal("Web Push key derivation failed".to_owned()))?;
+        .map_err(|_| RushError::Internal("Web Push key derivation failed".to_owned()))?;
 
     let hkdf = Hkdf::<Sha256>::new(Some(salt), &ikm);
     let mut content_key = [0_u8; 16];
     hkdf.expand(b"Content-Encoding: aes128gcm\0", &mut content_key)
-        .map_err(|_| GolError::Internal("Web Push content key derivation failed".to_owned()))?;
+        .map_err(|_| RushError::Internal("Web Push content key derivation failed".to_owned()))?;
     let mut nonce = [0_u8; 12];
     hkdf.expand(b"Content-Encoding: nonce\0", &mut nonce)
-        .map_err(|_| GolError::Internal("Web Push nonce derivation failed".to_owned()))?;
+        .map_err(|_| RushError::Internal("Web Push nonce derivation failed".to_owned()))?;
 
     let cipher = Aes128Gcm::new_from_slice(&content_key)
-        .map_err(|_| GolError::Internal("invalid Web Push content key".to_owned()))?;
+        .map_err(|_| RushError::Internal("invalid Web Push content key".to_owned()))?;
     let mut padded = plaintext.to_vec();
     padded.push(2);
     let ciphertext = cipher
         .encrypt(Nonce::from_slice(&nonce), padded.as_ref())
-        .map_err(|_| GolError::Internal("Web Push payload encryption failed".to_owned()))?;
+        .map_err(|_| RushError::Internal("Web Push payload encryption failed".to_owned()))?;
 
     let mut body = Vec::with_capacity(86 + ciphertext.len());
     body.extend_from_slice(salt);
@@ -521,7 +521,7 @@ fn encrypt_payload_with_salt(
     let public_key = sender_public.as_bytes();
     body.push(
         u8::try_from(public_key.len())
-            .map_err(|_| GolError::Internal("invalid Web Push public key length".to_owned()))?,
+            .map_err(|_| RushError::Internal("invalid Web Push public key length".to_owned()))?,
     );
     body.extend_from_slice(public_key);
     body.extend_from_slice(&ciphertext);

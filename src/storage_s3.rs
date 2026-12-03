@@ -4,9 +4,9 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use bytes::Bytes;
-use gol::error::{GolError, Result};
-use gol::http_client::{HttpClient, HttpRequest, HttpResponse};
-use gol::storage::{ObjectData, ObjectList, ObjectMeta, ObjectStore, validate_key};
+use rush::error::{Result, RushError};
+use rush::http_client::{HttpClient, HttpRequest, HttpResponse};
+use rush::storage::{ObjectData, ObjectList, ObjectMeta, ObjectStore, validate_key};
 use sha2::{Digest, Sha256};
 
 use crate::aws_sigv4::{Credentials, sign_request};
@@ -38,7 +38,7 @@ impl S3Config {
         let secret_access_key = secret_access_key.into();
         let uri: http::Uri = endpoint
             .parse()
-            .map_err(|_| GolError::BadRequest("invalid S3 endpoint URL".to_owned()))?;
+            .map_err(|_| RushError::BadRequest("invalid S3 endpoint URL".to_owned()))?;
         if !matches!(uri.scheme_str(), Some("https" | "http"))
             || uri.authority().is_none()
             || uri.query().is_some()
@@ -48,7 +48,7 @@ impl S3Config {
                     "localhost" | "127.0.0.1" | "::1"
                 ))
         {
-            return Err(GolError::BadRequest(
+            return Err(RushError::BadRequest(
                 "S3 endpoint must be HTTPS (HTTP is limited to loopback)".to_owned(),
             ));
         }
@@ -63,7 +63,7 @@ impl S3Config {
             || access_key_id.trim().is_empty()
             || secret_access_key.trim().is_empty()
         {
-            return Err(GolError::BadRequest(
+            return Err(RushError::BadRequest(
                 "S3 region, bucket, access key, and secret key are required".to_owned(),
             ));
         }
@@ -79,23 +79,23 @@ impl S3Config {
 
     /// Reads the common storage variables, returning `None` unless S3 was selected.
     pub fn from_env() -> Result<Option<Self>> {
-        let storage = std::env::var("MAIL_GOL_STORAGE").unwrap_or_default();
+        let storage = std::env::var("MAILER_STORAGE").unwrap_or_default();
         if storage.is_empty() || storage.eq_ignore_ascii_case("fs") {
             return Ok(None);
         }
         if !storage.eq_ignore_ascii_case("s3") {
-            return Err(GolError::BadRequest(
-                "MAIL_GOL_STORAGE must be `fs` or `s3`".to_owned(),
+            return Err(RushError::BadRequest(
+                "MAILER_STORAGE must be `fs` or `s3`".to_owned(),
             ));
         }
         let required = |name: &str| {
             std::env::var(name)
-                .map_err(|_| GolError::BadRequest(format!("missing storage setting {name}")))
+                .map_err(|_| RushError::BadRequest(format!("missing storage setting {name}")))
         };
         let path_style = std::env::var("S3_PATH_STYLE")
             .unwrap_or_else(|_| "false".to_owned())
             .parse::<bool>()
-            .map_err(|_| GolError::BadRequest("S3_PATH_STYLE must be true or false".to_owned()))?;
+            .map_err(|_| RushError::BadRequest("S3_PATH_STYLE must be true or false".to_owned()))?;
         Self::new(
             required("S3_ENDPOINT")?,
             required("S3_REGION")?,
@@ -118,7 +118,7 @@ impl S3Config {
     ) -> Result<Self> {
         let path_style = path_style
             .parse::<bool>()
-            .map_err(|_| GolError::BadRequest("S3_PATH_STYLE must be true or false".to_owned()))?;
+            .map_err(|_| RushError::BadRequest("S3_PATH_STYLE must be true or false".to_owned()))?;
         Self::new(
             endpoint,
             region,
@@ -148,13 +148,13 @@ impl S3Store {
             .config
             .endpoint
             .parse()
-            .map_err(|_| GolError::BadRequest("invalid S3 endpoint URL".to_owned()))?;
+            .map_err(|_| RushError::BadRequest("invalid S3 endpoint URL".to_owned()))?;
         let scheme = uri
             .scheme_str()
-            .ok_or_else(|| GolError::BadRequest("S3 endpoint has no scheme".to_owned()))?;
+            .ok_or_else(|| RushError::BadRequest("S3 endpoint has no scheme".to_owned()))?;
         let authority = uri
             .authority()
-            .ok_or_else(|| GolError::BadRequest("S3 endpoint has no host".to_owned()))?;
+            .ok_or_else(|| RushError::BadRequest("S3 endpoint has no host".to_owned()))?;
         let base_path = uri.path().trim_end_matches('/');
         let key = encode_path(key);
         if self.config.path_style {
@@ -175,13 +175,13 @@ impl S3Store {
             .config
             .endpoint
             .parse()
-            .map_err(|_| GolError::BadRequest("invalid S3 endpoint URL".to_owned()))?;
+            .map_err(|_| RushError::BadRequest("invalid S3 endpoint URL".to_owned()))?;
         let scheme = uri
             .scheme_str()
-            .ok_or_else(|| GolError::BadRequest("S3 endpoint has no scheme".to_owned()))?;
+            .ok_or_else(|| RushError::BadRequest("S3 endpoint has no scheme".to_owned()))?;
         let authority = uri
             .authority()
-            .ok_or_else(|| GolError::BadRequest("S3 endpoint has no host".to_owned()))?;
+            .ok_or_else(|| RushError::BadRequest("S3 endpoint has no host".to_owned()))?;
         let base_path = uri.path().trim_end_matches('/');
         let (host, path) = if self.config.path_style {
             (
@@ -387,11 +387,11 @@ fn ensure_success(action: &str, status: u16) -> Result<()> {
     }
     let message = format!("S3 {action} failed with HTTP {status}");
     Err(match status {
-        400 => GolError::BadRequest(message),
-        401 | 403 => GolError::Forbidden(message),
-        404 => GolError::NotFound(message),
-        409 => GolError::Conflict(message),
-        _ => GolError::Internal(message),
+        400 => RushError::BadRequest(message),
+        401 | 403 => RushError::Forbidden(message),
+        404 => RushError::NotFound(message),
+        409 => RushError::Conflict(message),
+        _ => RushError::Internal(message),
     })
 }
 

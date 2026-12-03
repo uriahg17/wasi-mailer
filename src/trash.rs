@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use gol::db::{Database, SqlValue};
-use gol::error::Result;
-use gol::storage::ObjectStore;
+use rush::db::{Database, SqlValue};
+use rush::error::Result;
+use rush::storage::ObjectStore;
 
 use crate::prefs::get_prefs;
 

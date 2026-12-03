@@ -5,20 +5,20 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
-use gol::db::Database;
-use gol::http_client::HttpResponse;
-use gol::mail::OutboundEmail;
 use http::{Method, StatusCode};
-use mail_gol::providers::MailTransportResolver;
-use mail_gol::seed::DEMO_ALICE_EMAIL;
+use mailer::providers::MailTransportResolver;
+use mailer::seed::DEMO_ALICE_EMAIL;
+use rush::db::Database;
+use rush::http_client::HttpResponse;
+use rush::mail::OutboundEmail;
 
 #[path = "support/phase5.rs"]
 mod support;
 
 const SNS_MESSAGE: &str = r#"{"mail":{"source":"sender@outside.test","destination":["alice@example.test"]},"rawMime":"From: sender@outside.test\r\nTo: alice@example.test\r\nSubject: SES inbound\r\n\r\nhello"}"#;
 const SNS_SIGNATURE_V2: &str = "OFppCkYWowGVkUNdtyf2f0oiiksYfb7ni5o2tKKeNynyP27UxO1ASunFpdWVt1UGeJsDQ6YanOpbnalQDsrmrlMUmlLO/BHypkGnmOcZLDD3x0V0bgtorelxftrDitghPfZN1d2UfqVSZyYpSR2TeOnRQ6/f9ImP5m3nIohwD01E2tWA0y85GZwGUKicdh8uhAFgcpsboUMQ2w19AGKELagp1cIuQ7PfkuJ0LzfvuDherEfMdhOak1rMGJmv9z15HNbYW3vrKTQf2nipwX76tXwBIYnwNNnPDRnp+tKGk8FAq6O7FC5XZiUmH4IqT49ZdJsGfXu/z6E+NSgwwiDnMg==";
-const SNS_S3_MESSAGE: &str = r#"{"mail":{"source":"sender@outside.test","destination":["alice@example.test"]},"receipt":{"action":{"bucketName":"mail-gol-inbound","objectKey":"ses/abc.eml"}}}"#;
-const SNS_S3_SIGNATURE_V2: &str = "Sqg5oj7DAS94JSDEizrXxp6FVFDSFZrZVwYKX7LWfI6QeOLgl9WQRjc1yFdTFALBn2ve52TQM68+wPKj5LqoLsdnPHqhUXB/v1Yj00Pf5jYOyd+lxPcd2wZ0nePyPchw49bkg64SFaEwxsgb2kYcwE59oiXNpy4elTtYdTvpSmsRat+oUoRSyvkwxj7fUWjhF2cw73VgpImf1t8strgAfH67GKEB+jv1r7VLzzszMifoLlJadWvpoJ4EQ7kyONqeDkuOTx/ejJtWmz8bm2bH3YHb5zKUXkmVkoo39zptwB7Bgc3Ahk2kPaC9Zr7ZW84GO+5yA+cdDkFRXe+t2TNOIA==";
+const SNS_S3_MESSAGE: &str = r#"{"mail":{"source":"sender@outside.test","destination":["alice@example.test"]},"receipt":{"action":{"bucketName":"mailer-inbound","objectKey":"ses/abc.eml"}}}"#;
+const SNS_S3_SIGNATURE_V2: &str = "UPY31YAmB5dfLncZ+ILjT+aFe7FxCHngyEoAOAsqrL/Z+fDjs03XNoSbWlGTq4ywdue0n+T0eF8hp2tccoYCJ6mftd60TfjHorRMrLZv3kyUF7ucQ8LvCEB6B71MI3lBifpq8u+Ru0dniHldK4iMVz5YiWRVr/E/dz3nuNmBOqGys1ZGjGu8yFTtbBmjqORHcIoBY3O33I+kYJdOHSRH3XA3IVf4dMRH7vK1SGpkhVZzrPJSF7rvFahoqZMGPSUQgrG6Ffd7wYNRg4J2a5mGv3f6SzwYtAY+mPUAd6FAJzwrVNjznfl48oGbtthvC2SNgXSSAGIhe4oXCUzLUDL9zA==";
 const SNS_CERT_URL: &str = "https://sns.us-east-1.amazonaws.com/SimpleNotificationService-test.pem";
 
 fn sts_response() -> HttpResponse {
@@ -74,7 +74,7 @@ async fn configure_ses() -> (support::Harness, String) {
                     "access_key_id": "AKIDEXAMPLE",
                     "secret_access_key": "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY",
                     "region": "us-east-1",
-                    "inbound_bucket": "mail-gol-inbound"
+                    "inbound_bucket": "mailer-inbound"
                 }
             }),
             &[("cookie", &admin), ("origin", "http://localhost:8787")],
@@ -307,7 +307,7 @@ async fn ses_inbound_fetches_s3_raw_mime_with_a_signed_get() {
         .push_response(HttpResponse {
             status: 200,
             headers: Vec::new(),
-            body: Bytes::from_static(include_bytes!("sns_test_cert.pem")),
+            body: Bytes::from_static(include_bytes!("sns_test_cert_mailer.pem")),
         })
         .expect("mock SNS certificate");
     harness
@@ -344,7 +344,7 @@ async fn ses_inbound_fetches_s3_raw_mime_with_a_signed_get() {
     assert_eq!(requests.len(), 3);
     assert_eq!(
         requests[2].url,
-        "https://s3.us-east-1.amazonaws.com/mail-gol-inbound/ses/abc.eml"
+        "https://s3.us-east-1.amazonaws.com/mailer-inbound/ses/abc.eml"
     );
     assert_eq!(requests[2].method, "GET");
     assert!(

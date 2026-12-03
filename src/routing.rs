@@ -1,7 +1,7 @@
 //! Domain-scoped inbound routing with reject, exact-delivery, and fallback phases.
 
-use gol::db::{Database, SqlValue};
-use gol::error::{GolError, Result};
+use rush::db::{Database, SqlValue};
+use rush::error::{Result, RushError};
 use serde::Serialize;
 
 /// Result of applying the ordered domain routing phases to an envelope.
@@ -209,6 +209,6 @@ fn unmatched() -> RoutingDecision {
 }
 
 /// Converts a routing decision into the error used when no domain route is configured.
-pub fn unmatched_error(recipient: &str) -> GolError {
-    GolError::NotFound(format!("unknown recipient mailbox `{recipient}`"))
+pub fn unmatched_error(recipient: &str) -> RushError {
+    RushError::NotFound(format!("unknown recipient mailbox `{recipient}`"))
 }

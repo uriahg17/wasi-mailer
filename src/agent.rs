@@ -1,11 +1,11 @@
 //! Provider adapters and response parsing for the mailbox assistant.
 
 use bytes::Bytes;
-use gol::db::{Database, SqlValue};
-use gol::error::{GolError, Result};
-use gol::http_client::{HttpClient, HttpRequest};
-use gol::realtime::{EventPublisher, RealtimeEvent};
-use gol::storage::ObjectStore;
+use rush::db::{Database, SqlValue};
+use rush::error::{Result, RushError};
+use rush::http_client::{HttpClient, HttpRequest};
+use rush::realtime::{EventPublisher, RealtimeEvent};
+use rush::storage::ObjectStore;
 use serde::{Deserialize, Serialize};
 
 use crate::access::{MailboxPermission, MailboxScope, resolve_mailbox_scope};
@@ -13,7 +13,7 @@ use crate::outbound::{DraftInput, save_draft};
 use crate::pim::{CalendarEventInput, create_calendar_event};
 use crate::repo::get_message_detail_with_options;
 use crate::search::search_messages_scoped;
-use gol::PageRequest;
+use rush::PageRequest;
 
 /// Supported AI provider backends.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,7 +175,7 @@ pub async fn complete(
 ) -> Result<Completion> {
     complete_detailed(client, config, messages, tools)
         .await
-        .map_err(|failure| GolError::BadRequest(failure.message))
+        .map_err(|failure| RushError::BadRequest(failure.message))
 }
 
 /// Builds and sends a provider request while preserving an upstream status.
@@ -254,10 +254,10 @@ pub async fn complete_detailed(
     })
 }
 
-fn provider_error_message(error: &GolError) -> String {
+fn provider_error_message(error: &RushError) -> String {
     match error {
-        GolError::BadRequest(message) => message.clone(),
-        GolError::Internal(_) => "network request failed".to_owned(),
+        RushError::BadRequest(message) => message.clone(),
+        RushError::Internal(_) => "network request failed".to_owned(),
         error => error.public_message(),
     }
 }
@@ -310,7 +310,7 @@ pub async fn complete_with_binding(
     let payload: serde_json::Value = ai
         .run(model, input)
         .await
-        .map_err(|error| GolError::Internal(format!("Workers AI binding failed: {error}")))?;
+        .map_err(|error| RushError::Internal(format!("Workers AI binding failed: {error}")))?;
     parse_response(&Provider::WorkersAi, &payload)
 }
 
@@ -431,13 +431,13 @@ fn merge_anthropic_message(
 fn tool_arguments(value: &serde_json::Value) -> Result<serde_json::Value> {
     let arguments = match value {
         serde_json::Value::String(raw) => serde_json::from_str(raw).map_err(|_| {
-            GolError::BadRequest("provider returned invalid tool arguments".to_owned())
+            RushError::BadRequest("provider returned invalid tool arguments".to_owned())
         })?,
         serde_json::Value::Null => serde_json::json!({}),
         value => value.clone(),
     };
     if !arguments.is_object() {
-        return Err(GolError::BadRequest(
+        return Err(RushError::BadRequest(
             "provider tool arguments must be a JSON object".to_owned(),
         ));
     }
@@ -466,7 +466,7 @@ fn custom_provider_base_url(base: &str, provider_name: &str, required: bool) -> 
         } else {
             format!("{provider_name} base URL must use HTTPS or localhost")
         };
-        return Err(GolError::BadRequest(message));
+        return Err(RushError::BadRequest(message));
     }
     Ok(base.to_owned())
 }
@@ -500,7 +500,7 @@ fn versioned_endpoint(base: &str, version: &str, path: &str) -> String {
 
 fn require_provider_key(config: &ProviderConfig) -> Result<()> {
     if config.api_key.trim().is_empty() {
-        return Err(GolError::BadRequest(format!(
+        return Err(RushError::BadRequest(format!(
             "{} API key is not configured",
             config.provider.display_name()
         )));
@@ -661,7 +661,7 @@ fn build_request(
         Provider::WorkersAi => {
             require_provider_key(config)?;
             if config.account_id.trim().is_empty() {
-                return Err(GolError::BadRequest(
+                return Err(RushError::BadRequest(
                     "Workers AI account ID is not configured".to_owned(),
                 ));
             }
@@ -682,7 +682,7 @@ fn build_request(
             });
             Ok((url, headers, value.to_string()))
         }
-        Provider::Local => Err(GolError::BadRequest(
+        Provider::Local => Err(RushError::BadRequest(
             "Local provider requires no request".to_owned(),
         )),
     }
@@ -812,7 +812,7 @@ pub fn parse_response(provider: &Provider, payload: &serde_json::Value) -> Resul
         Provider::Local => (String::new(), Vec::new(), 0, 0),
     };
     if text.trim().is_empty() && calls.is_empty() {
-        return Err(GolError::BadRequest(
+        return Err(RushError::BadRequest(
             "provider response contained no text or tool calls".to_owned(),
         ));
     }
@@ -877,7 +877,7 @@ pub async fn execute_tool(
         "read_message" => {
             let id = arguments["id"].as_str().unwrap_or_default();
             let Some(detail) = get_message_detail_with_options(db, scope, id, false).await? else {
-                return Err(GolError::NotFound(
+                return Err(RushError::NotFound(
                     "message not found in authorized mailboxes".to_owned(),
                 ));
             };
@@ -921,7 +921,7 @@ pub async fn execute_tool(
                 let Some(detail) =
                     get_message_detail_with_options(db, scope, message_id, false).await?
                 else {
-                    return Err(GolError::NotFound(
+                    return Err(RushError::NotFound(
                         "message not found in authorized mailboxes".to_owned(),
                     ));
                 };
@@ -931,14 +931,14 @@ pub async fn execute_tool(
             };
             let mailbox_id = if let Some(id) = arguments["mailbox_id"].as_str() {
                 if !send_scope.contains(id) {
-                    return Err(GolError::Forbidden(
+                    return Err(RushError::Forbidden(
                         "send permission denied for mailbox".to_owned(),
                     ));
                 }
                 id
             } else if let Some(id) = context_mailbox_id.as_deref() {
                 if !send_scope.contains(id) {
-                    return Err(GolError::Forbidden(
+                    return Err(RushError::Forbidden(
                         "send permission denied for message mailbox".to_owned(),
                     ));
                 }
@@ -949,7 +949,7 @@ pub async fn execute_tool(
                     .first()
                     .map(String::as_str)
                     .ok_or_else(|| {
-                        GolError::Forbidden("no authorized mailbox is available".to_owned())
+                        RushError::Forbidden("no authorized mailbox is available".to_owned())
                     })?
             };
             let recipients = arguments["to"]
@@ -978,11 +978,11 @@ pub async fn execute_tool(
                 attachments: Vec::new(),
             };
             let draft = save_draft(db, store, send_scope, &input, now_unix).await?;
-            serde_json::to_value(draft).map_err(|error| GolError::Internal(error.to_string()))
+            serde_json::to_value(draft).map_err(|error| RushError::Internal(error.to_string()))
         }
         "list_events" => {
             if scope.mailbox_ids().is_empty() {
-                return Err(GolError::Forbidden("mailbox access required".to_owned()));
+                return Err(RushError::Forbidden("mailbox access required".to_owned()));
             }
             let from = arguments["from"].as_i64().unwrap_or(now_unix);
             let to = arguments["to"].as_i64().unwrap_or(now_unix + 30 * 86_400);
@@ -1000,7 +1000,7 @@ pub async fn execute_tool(
         }
         "create_event" => {
             if scope.mailbox_ids().is_empty() {
-                return Err(GolError::Forbidden("mailbox access required".to_owned()));
+                return Err(RushError::Forbidden("mailbox access required".to_owned()));
             }
             let input = CalendarEventInput {
                 title: arguments["title"].as_str().unwrap_or_default().to_owned(),
@@ -1012,11 +1012,11 @@ pub async fn execute_tool(
                 reminder_minutes: Some(0),
             };
             let event = create_calendar_event(db, user_id, &input, now_unix).await?;
-            serde_json::to_value(event).map_err(|error| GolError::Internal(error.to_string()))
+            serde_json::to_value(event).map_err(|error| RushError::Internal(error.to_string()))
         }
         "search_contacts" => {
             if scope.mailbox_ids().is_empty() {
-                return Err(GolError::Forbidden("mailbox access required".to_owned()));
+                return Err(RushError::Forbidden("mailbox access required".to_owned()));
             }
             let query = arguments["query"].as_str().unwrap_or_default();
             let rows = db.query(
@@ -1030,7 +1030,7 @@ pub async fn execute_tool(
             })).collect::<Vec<_>>() }),
             )
         }
-        _ => Err(GolError::BadRequest("unsupported agent tool".to_owned())),
+        _ => Err(RushError::BadRequest("unsupported agent tool".to_owned())),
     }
 }
 
@@ -1135,14 +1135,14 @@ async fn process_queued_job_inner(
         )
         .await?
     else {
-        return Err(GolError::NotFound(
+        return Err(RushError::NotFound(
             "agent conversation not found".to_owned(),
         ));
     };
     let mailbox_id = conversation.text("mailbox_id")?;
     let scope = resolve_mailbox_scope(db, &user_id, MailboxPermission::ReadOnly).await?;
     if !scope.contains(&mailbox_id) {
-        return Err(GolError::Forbidden("mailbox access denied".to_owned()));
+        return Err(RushError::Forbidden("mailbox access denied".to_owned()));
     }
     db.execute(
         "UPDATE agent_jobs SET status = 'running', progress = 'Gathering unread messages', updated_at = ? WHERE id = ?",
@@ -1246,7 +1246,7 @@ async fn process_queued_job_inner(
                     .chars()
                     .take(300)
                     .collect::<String>();
-                let error_id = gol::auth::password::generate_opaque_token("agm")?;
+                let error_id = rush::auth::password::generate_opaque_token("agm")?;
                 db.execute(
                     "UPDATE agent_jobs SET status = 'failed', progress = ?, result = ?, updated_at = ? WHERE id = ?",
                     &[
@@ -1291,10 +1291,10 @@ async fn process_queued_job_inner(
         )
     };
     let price_sql = match db.dialect() {
-        gol::db::SqlDialect::Mysql => {
+        rush::db::SqlDialect::Mysql => {
             "SELECT `value` AS setting_value FROM app_settings WHERE `key` = 'ai_model_prices'"
         }
-        gol::db::SqlDialect::Sqlite | gol::db::SqlDialect::Postgres => {
+        rush::db::SqlDialect::Sqlite | rush::db::SqlDialect::Postgres => {
             "SELECT value AS setting_value FROM app_settings WHERE key = 'ai_model_prices'"
         }
     };
@@ -1306,7 +1306,7 @@ async fn process_queued_job_inner(
         .unwrap_or_default();
     let model = config.model.as_str();
     let cost = calculate_cost_micros(model, input_tokens, output_tokens, &prices);
-    let usage_id = gol::auth::password::generate_opaque_token("aiu")?;
+    let usage_id = rush::auth::password::generate_opaque_token("aiu")?;
     db.execute(
         "INSERT INTO ai_usage (id, user_id, model, request_type, input_tokens, output_tokens, cost_micros, created_at) VALUES (?, ?, ?, 'agent-job', ?, ?, ?, ?)",
         &[
@@ -1320,7 +1320,7 @@ async fn process_queued_job_inner(
         ],
     )
     .await?;
-    let message_id = gol::auth::password::generate_opaque_token("agm")?;
+    let message_id = rush::auth::password::generate_opaque_token("agm")?;
     db.execute(
         "INSERT INTO agent_chat_messages (id, conversation_id, role, content, tool_trace_json, created_at) VALUES (?, ?, 'assistant', ?, '[]', ?)",
         &[
@@ -1363,7 +1363,7 @@ mod tests {
         ChatMessage, Provider, ProviderConfig, calculate_cost_micros, complete, complete_detailed,
     };
     use bytes::Bytes;
-    use gol::http_client::{HttpResponse, MemoryHttpClient};
+    use rush::http_client::{HttpResponse, MemoryHttpClient};
 
     fn config(provider: Provider) -> ProviderConfig {
         ProviderConfig {

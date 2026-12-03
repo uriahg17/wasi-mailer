@@ -19,7 +19,7 @@ pub fn render_public_booking_page(booking: &PublicBookingEvent, user_slug: &str)
 </head>
 <body class="public-booking-body">
   <main class="public-booking" data-booking-user="{user_slug}" data-booking-event="{event_slug}">
-    <header class="booking-brand"><span class="booking-brand-mark">m</span><span>mail-gol</span></header>
+    <header class="booking-brand"><span class="booking-brand-mark">m</span><span>Mailer</span></header>
     <section class="booking-card">
       <div class="booking-host">{host}</div>
       <h1>{title}</h1>

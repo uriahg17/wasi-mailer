@@ -4,11 +4,11 @@
 
 use base64::Engine;
 use bytes::Bytes;
-use gol::http_client::HttpResponse;
 use hmac::{Hmac, Mac};
 use http::{Method, StatusCode};
-use mail_gol::providers::verify_svix_signature;
-use mail_gol::seed::DEMO_ALICE_EMAIL;
+use mailer::providers::verify_svix_signature;
+use mailer::seed::DEMO_ALICE_EMAIL;
+use rush::http_client::HttpResponse;
 use sha2::Sha256;
 
 #[path = "support/phase5.rs"]
