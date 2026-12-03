@@ -4,8 +4,8 @@
 
 use hmac::{Hmac, Mac};
 use http::{Method, StatusCode};
-use mailer::providers::verify_relay_signature;
 use sha2::Sha256;
+use wasi_mailer::providers::verify_relay_signature;
 
 #[path = "support/phase5.rs"]
 mod support;
@@ -40,8 +40,8 @@ async fn signed_relay_accepts_valid_mime_and_rejects_tampered_or_expired_request
             Method::POST,
             "/api/inbound",
             &[
-                ("x-mailer-signature", &signature),
-                ("x-mailer-timestamp", timestamp),
+                ("x-wasi-mailer-signature", &signature),
+                ("x-wasi-mailer-timestamp", timestamp),
             ],
             body.clone(),
         )
@@ -55,8 +55,8 @@ async fn signed_relay_accepts_valid_mime_and_rejects_tampered_or_expired_request
             Method::POST,
             "/api/inbound",
             &[
-                ("x-mailer-signature", "sha256=00"),
-                ("x-mailer-timestamp", timestamp),
+                ("x-wasi-mailer-signature", "sha256=00"),
+                ("x-wasi-mailer-timestamp", timestamp),
             ],
             body.clone(),
         )
@@ -71,8 +71,8 @@ async fn signed_relay_accepts_valid_mime_and_rejects_tampered_or_expired_request
             Method::POST,
             "/api/inbound",
             &[
-                ("x-mailer-signature", &expired_signature),
-                ("x-mailer-timestamp", expired_timestamp),
+                ("x-wasi-mailer-signature", &expired_signature),
+                ("x-wasi-mailer-timestamp", expired_timestamp),
             ],
             body,
         )

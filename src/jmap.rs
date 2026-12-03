@@ -1,10 +1,10 @@
 //! RFC 8620 / RFC 8621 JMAP Core & Mail subset (`/.well-known/jmap` and `POST /api/jmap`).
 
-use rush::PageRequest;
-use rush::db::Database;
-use rush::error::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use wasi_forge::PageRequest;
+use wasi_forge::db::Database;
+use wasi_forge::error::Result;
 
 use crate::access::MailboxScope;
 use crate::repo::{User, get_message_detail, list_folders, list_messages_by_folder};

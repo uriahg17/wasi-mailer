@@ -4,14 +4,14 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use mail_builder::MessageBuilder;
-use rush::auth::password::generate_opaque_token;
-use rush::db::{Database, SqlValue};
-use rush::error::{Result, RushError, ValidationErrors};
-use rush::mail::OutboundEmail;
-use rush::storage::ObjectStore;
-use rush::validation::{Validate, finish_validation, is_valid_email};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
+use wasi_forge::auth::password::generate_opaque_token;
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::error::{ForgeError, Result, ValidationErrors};
+use wasi_forge::mail::OutboundEmail;
+use wasi_forge::storage::ObjectStore;
+use wasi_forge::validation::{Validate, finish_validation, is_valid_email};
 
 use crate::access::MailboxScope;
 use crate::general::load_general;
@@ -227,7 +227,7 @@ async fn load_mailbox_identity(db: &dyn Database, mailbox_id: &str) -> Result<Ma
         )
         .await?
     else {
-        return Err(RushError::NotFound("mailbox not found".to_owned()));
+        return Err(ForgeError::NotFound("mailbox not found".to_owned()));
     };
     let address = row.text("address")?;
     let display_name = row.text("display_name")?;
@@ -250,7 +250,7 @@ async fn find_folder_id(db: &dyn Database, mailbox_id: &str, slug: &str) -> Resu
         )
         .await?
     else {
-        return Err(RushError::Internal(format!(
+        return Err(ForgeError::Internal(format!(
             "folder `{slug}` missing for mailbox `{mailbox_id}`"
         )));
     };
@@ -302,7 +302,7 @@ pub fn build_outbound_mime(
     for attachment in &input.attachments {
         let data = STANDARD
             .decode(&attachment.data_base64)
-            .map_err(|_| RushError::BadRequest("invalid attachment data".to_owned()))?;
+            .map_err(|_| ForgeError::BadRequest("invalid attachment data".to_owned()))?;
         builder = if let Some(content_id) = attachment.content_id.as_deref() {
             builder.inline(attachment.content_type.as_str(), content_id, data)
         } else {
@@ -333,7 +333,7 @@ pub fn build_outbound_mime(
 
     let raw = builder
         .write_to_vec()
-        .map_err(|e| RushError::Internal(format!("mime build failed: {e}")))?;
+        .map_err(|e| ForgeError::Internal(format!("mime build failed: {e}")))?;
     Ok(Bytes::from(raw))
 }
 
@@ -346,7 +346,7 @@ pub async fn save_draft(
     now_unix: i64,
 ) -> Result<DraftResult> {
     if !send_scope.contains(&input.mailbox_id) {
-        return Err(RushError::Forbidden(
+        return Err(ForgeError::Forbidden(
             "send permission denied for mailbox".to_owned(),
         ));
     }
@@ -419,7 +419,7 @@ pub async fn update_draft(
     now_unix: i64,
 ) -> Result<DraftResult> {
     if !send_scope.contains(&input.mailbox_id) {
-        return Err(RushError::Forbidden(
+        return Err(ForgeError::Forbidden(
             "send permission denied for mailbox".to_owned(),
         ));
     }
@@ -435,7 +435,7 @@ pub async fn update_draft(
         )
         .await?
     else {
-        return Err(RushError::NotFound("draft not found".to_owned()));
+        return Err(ForgeError::NotFound("draft not found".to_owned()));
     };
     let thread_id = row.text("thread_id")?;
 
@@ -493,7 +493,7 @@ async fn replace_draft_attachments(
     now_unix: i64,
 ) -> Result<()> {
     if attachments.len() > 20 {
-        return Err(RushError::BadRequest(
+        return Err(ForgeError::BadRequest(
             "no more than 20 attachments are allowed".to_owned(),
         ));
     }
@@ -505,16 +505,16 @@ async fn replace_draft_attachments(
             || attachment.filename.contains(['\r', '\n'])
             || !attachment.content_type.contains('/')
         {
-            return Err(RushError::BadRequest(
+            return Err(ForgeError::BadRequest(
                 "invalid attachment metadata".to_owned(),
             ));
         }
         let bytes = STANDARD
             .decode(&attachment.data_base64)
-            .map_err(|_| RushError::BadRequest("invalid attachment data".to_owned()))?;
+            .map_err(|_| ForgeError::BadRequest("invalid attachment data".to_owned()))?;
         total_bytes = total_bytes.saturating_add(bytes.len());
         if total_bytes > max_bytes {
-            return Err(RushError::PayloadTooLarge { max_bytes });
+            return Err(ForgeError::PayloadTooLarge { max_bytes });
         }
         decoded.push(bytes);
     }
@@ -636,10 +636,10 @@ pub async fn send_message_from_alias(
         )
         .await?
     else {
-        return Err(RushError::NotFound("mailbox alias not found".to_owned()));
+        return Err(ForgeError::NotFound("mailbox alias not found".to_owned()));
     };
     if alias.text("mailbox_id")? != input.mailbox_id || !send_scope.contains(&input.mailbox_id) {
-        return Err(RushError::Forbidden(
+        return Err(ForgeError::Forbidden(
             "send permission denied for mailbox alias".to_owned(),
         ));
     }
@@ -676,7 +676,7 @@ async fn send_message_inner(
 ) -> Result<SendResult> {
     input.validate()?;
     if !send_scope.contains(&input.mailbox_id) {
-        return Err(RushError::Forbidden(
+        return Err(ForgeError::Forbidden(
             "send permission denied for mailbox".to_owned(),
         ));
     }
@@ -695,7 +695,7 @@ async fn send_message_inner(
         .transpose()?
         .unwrap_or_else(|| "memory".to_owned());
     if provider.is_empty() || provider == "none" {
-        return Err(RushError::BadRequest(format!(
+        return Err(ForgeError::BadRequest(format!(
             "no sending provider is configured for `{}`",
             identity.domain
         )));
@@ -740,7 +740,7 @@ async fn send_message_inner(
     )?;
     let max_bytes = load_general(db).await?.max_message_bytes();
     if raw_mime.len() > max_bytes {
-        return Err(RushError::PayloadTooLarge { max_bytes });
+        return Err(ForgeError::PayloadTooLarge { max_bytes });
     }
 
     let raw_storage_key = format!("outbound/{}/{msg_id}.eml", input.mailbox_id);
@@ -826,7 +826,7 @@ async fn send_message_inner(
     for attachment in &input.attachments {
         let bytes = STANDARD
             .decode(&attachment.data_base64)
-            .map_err(|_| RushError::BadRequest("invalid attachment data".to_owned()))?;
+            .map_err(|_| ForgeError::BadRequest("invalid attachment data".to_owned()))?;
         let attachment_id = generate_opaque_token("att")?;
         let storage_key = format!("attachments/{}/{msg_id}/{attachment_id}", input.mailbox_id);
         store
@@ -910,7 +910,7 @@ pub async fn process_outbound_job(
             )
             .await?
         else {
-            return Err(RushError::NotFound("outbound job not found".to_owned()));
+            return Err(ForgeError::NotFound("outbound job not found".to_owned()));
         };
         return row.text("status");
     }
@@ -925,7 +925,9 @@ pub async fn process_outbound_job(
         )
         .await?
     else {
-        return Err(RushError::NotFound("outbound message not found".to_owned()));
+        return Err(ForgeError::NotFound(
+            "outbound message not found".to_owned(),
+        ));
     };
     let attempt = usize::try_from(row.i64("attempts")?).unwrap_or(usize::MAX);
     let raw_key = row.text("raw_storage_key")?;
@@ -933,12 +935,12 @@ pub async fn process_outbound_job(
         let raw = store
             .get(&raw_key)
             .await?
-            .ok_or_else(|| RushError::NotFound("outbound MIME object not found".to_owned()))?;
+            .ok_or_else(|| ForgeError::NotFound("outbound MIME object not found".to_owned()))?;
         let sender = row.text("sender_address")?;
         let domain = sender
             .rsplit_once('@')
             .map(|(_, domain)| domain.to_ascii_lowercase())
-            .ok_or_else(|| RushError::BadRequest("invalid outbound sender domain".to_owned()))?;
+            .ok_or_else(|| ForgeError::BadRequest("invalid outbound sender domain".to_owned()))?;
         let recipients = [
             row.text("recipient_addresses")?,
             row.text("cc_addresses")?,
@@ -1086,7 +1088,7 @@ pub async fn retry_outbound_job(
         return Ok(false);
     }
     if row.text("status")? != "failed" {
-        return Err(RushError::BadRequest(
+        return Err(ForgeError::BadRequest(
             "only failed outbound messages can be retried".to_owned(),
         ));
     }

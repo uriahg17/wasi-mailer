@@ -4,12 +4,12 @@
 
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use mailer::outbound::process_outbound_job;
-use mailer::providers::MailTransportResolver;
-use mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
-use rush::db::{Database, SqlValue};
-use rush::error::{Result, RushError};
-use rush::mail::{OutboundEmail, SendReceipt};
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::error::{ForgeError, Result};
+use wasi_forge::mail::{OutboundEmail, SendReceipt};
+use wasi_mailer::outbound::process_outbound_job;
+use wasi_mailer::providers::MailTransportResolver;
+use wasi_mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
 
 #[path = "support/phase5.rs"]
 mod support;
@@ -24,7 +24,7 @@ impl MailTransportResolver for FailingResolver {
         _sender_domain: &str,
         _email: OutboundEmail,
     ) -> Result<SendReceipt> {
-        Err(RushError::BadRequest("mock delivery failure".to_owned()))
+        Err(ForgeError::BadRequest("mock delivery failure".to_owned()))
     }
 }
 

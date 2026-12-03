@@ -4,14 +4,14 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use mailer::general::{load_general, save_general};
-use mailer::mfa::{PasskeyAssertionInput, issue_passkey_challenge, verify_passkey_assertion};
-use mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
 use p256::ecdsa::{SigningKey, signature::Signer};
 use p256::pkcs8::EncodePublicKey;
-use rush::db::{Database, SqlValue};
-use rush::testing::TestApp;
 use sha2::{Digest, Sha256};
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::testing::TestApp;
+use wasi_mailer::general::{load_general, save_general};
+use wasi_mailer::mfa::{PasskeyAssertionInput, issue_passkey_challenge, verify_passkey_assertion};
+use wasi_mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
 
 #[path = "support/phase5.rs"]
 mod support;
@@ -43,7 +43,7 @@ async fn post_form(
     path: &str,
     fields: &[(&str, &str)],
     extra_headers: &[(&str, &str)],
-) -> rush::response::Response {
+) -> wasi_forge::response::Response {
     let mut headers = vec![("content-type", "application/x-www-form-urlencoded")];
     headers.extend_from_slice(extra_headers);
     app.request(Method::POST, path, &headers, encoded_form(fields))
@@ -113,7 +113,7 @@ async fn signup_modes_and_first_login_onboarding() {
     let login_json: serde_json::Value =
         serde_json::from_slice(login.body()).expect("login response JSON");
     assert_eq!(login_json["next_path"], "/onboarding");
-    let cookie = TestApp::extract_cookie(&login, rush::auth::DEFAULT_SESSION_COOKIE)
+    let cookie = TestApp::extract_cookie(&login, wasi_forge::auth::DEFAULT_SESSION_COOKIE)
         .expect("session cookie");
     assert_eq!(
         harness
@@ -156,7 +156,7 @@ async fn signup_modes_and_first_login_onboarding() {
         "New Member Updated"
     );
     let preferences =
-        mailer::prefs::get_prefs(harness.db.as_ref(), &user.text("id").expect("user ID"))
+        wasi_mailer::prefs::get_prefs(harness.db.as_ref(), &user.text("id").expect("user ID"))
             .await
             .expect("onboarding preferences");
     assert!(preferences.onboarding_complete);
@@ -189,7 +189,7 @@ async fn invite_registration_is_single_use_and_expiry_checked() {
         serde_json::from_slice(invite.body()).expect("invite JSON");
     let token = invite_json["token"].as_str().expect("invite token");
     let invite_id = invite_json["id"].as_str().expect("invite ID");
-    let token_hash = rush::auth::password::hash_token_sha256(token);
+    let token_hash = wasi_forge::auth::password::hash_token_sha256(token);
     let stored_hash = harness
         .db
         .query_one(
@@ -242,7 +242,7 @@ async fn invite_registration_is_single_use_and_expiry_checked() {
     let expired_json: serde_json::Value =
         serde_json::from_slice(expired_invite.body()).expect("expired invite JSON");
     let expired_token = expired_json["token"].as_str().expect("expired token");
-    let expired_hash = rush::auth::password::hash_token_sha256(expired_token);
+    let expired_hash = wasi_forge::auth::password::hash_token_sha256(expired_token);
     harness
         .db
         .execute(
@@ -502,7 +502,7 @@ async fn password_reset_is_enumeration_safe_hashed_single_use_and_revokes_sessio
         .split_once("token=")
         .and_then(|(_, value)| value.split(['\r', '\n']).next())
         .expect("reset token in email");
-    let token_hash = rush::auth::password::hash_token_sha256(token);
+    let token_hash = wasi_forge::auth::password::hash_token_sha256(token);
     let token_row = harness
         .db
         .query_one(
@@ -532,13 +532,14 @@ async fn password_reset_is_enumeration_safe_hashed_single_use_and_revokes_sessio
             "/api/auth/login",
             &serde_json::json!({
                 "email": DEMO_ALICE_EMAIL,
-                "password": mailer::seed::DEMO_PASSWORD
+                "password": wasi_mailer::seed::DEMO_PASSWORD
             }),
             &[],
         )
         .await;
-    let second_session = TestApp::extract_cookie(&second_login, rush::auth::DEFAULT_SESSION_COOKIE)
-        .expect("second session");
+    let second_session =
+        TestApp::extract_cookie(&second_login, wasi_forge::auth::DEFAULT_SESSION_COOKIE)
+            .expect("second session");
     assert_eq!(
         harness
             .db
@@ -647,7 +648,7 @@ async fn password_reset_token_expiry_and_rate_limit_are_enforced() {
         .split_once("token=")
         .and_then(|(_, value)| value.split(['\r', '\n']).next())
         .expect("reset token");
-    let token_hash = rush::auth::password::hash_token_sha256(token);
+    let token_hash = wasi_forge::auth::password::hash_token_sha256(token);
     harness
         .db
         .execute(
@@ -707,7 +708,7 @@ async fn password_reset_token_expiry_and_rate_limit_are_enforced() {
 )]
 async fn login_mfa_blocks_pre_factor_access_and_consumes_challenge() {
     let harness = support::setup().await;
-    let secret = mailer::mfa::base32_encode(b"01234567890123456789");
+    let secret = wasi_mailer::mfa::base32_encode(b"01234567890123456789");
     harness
         .db
         .execute(
@@ -723,7 +724,7 @@ async fn login_mfa_blocks_pre_factor_access_and_consumes_challenge() {
             "/api/auth/login",
             &serde_json::json!({
                 "email": DEMO_ALICE_EMAIL,
-                "password": mailer::seed::DEMO_PASSWORD
+                "password": wasi_mailer::seed::DEMO_PASSWORD
             }),
             &[],
         )
@@ -732,9 +733,9 @@ async fn login_mfa_blocks_pre_factor_access_and_consumes_challenge() {
     let login_json: serde_json::Value =
         serde_json::from_slice(login.body()).expect("login response JSON");
     assert_eq!(login_json["mfa_required"], true);
-    let challenge =
-        TestApp::extract_cookie(&login, "mailer_mfa_challenge").expect("pre-MFA challenge cookie");
-    assert!(TestApp::extract_cookie(&login, rush::auth::DEFAULT_SESSION_COOKIE).is_none());
+    let challenge = TestApp::extract_cookie(&login, "wasi_mailer_mfa_challenge")
+        .expect("pre-MFA challenge cookie");
+    assert!(TestApp::extract_cookie(&login, wasi_forge::auth::DEFAULT_SESSION_COOKIE).is_none());
     let pre_mfa_inbox = harness.app.get("/inbox", &[("cookie", &challenge)]).await;
     assert_eq!(pre_mfa_inbox.status(), StatusCode::FOUND);
     assert_eq!(
@@ -745,8 +746,9 @@ async fn login_mfa_blocks_pre_factor_access_and_consumes_challenge() {
         Some("/")
     );
 
-    let secret_bytes = mailer::mfa::base32_decode(&secret).expect("decode TOTP secret");
-    let code = mailer::mfa::generate_totp(&secret_bytes, 1_764_690_000).expect("current TOTP code");
+    let secret_bytes = wasi_mailer::mfa::base32_decode(&secret).expect("decode TOTP secret");
+    let code =
+        wasi_mailer::mfa::generate_totp(&secret_bytes, 1_764_690_000).expect("current TOTP code");
     let verified = harness
         .app
         .post_json(
@@ -756,13 +758,13 @@ async fn login_mfa_blocks_pre_factor_access_and_consumes_challenge() {
         )
         .await;
     assert_eq!(verified.status(), StatusCode::OK);
-    assert!(TestApp::extract_cookie(&verified, rush::auth::DEFAULT_SESSION_COOKIE).is_some());
+    assert!(TestApp::extract_cookie(&verified, wasi_forge::auth::DEFAULT_SESSION_COOKIE).is_some());
     let reused = harness
         .app
         .post_json(
             "/api/auth/mfa/verify",
             &serde_json::json!({
-                "code": mailer::mfa::generate_totp(&secret_bytes, 1_764_690_000)
+                "code": wasi_mailer::mfa::generate_totp(&secret_bytes, 1_764_690_000)
                     .expect("current TOTP code")
             }),
             &[("cookie", &challenge), ("origin", "http://localhost:8787")],
@@ -813,12 +815,12 @@ async fn step_up_guards_sensitive_routes_and_expires_after_ten_minutes() {
         .app
         .post_json(
             "/api/auth/step-up",
-            &serde_json::json!({"password": mailer::seed::DEMO_PASSWORD}),
+            &serde_json::json!({"password": wasi_mailer::seed::DEMO_PASSWORD}),
             &[("cookie", &cookie), origin],
         )
         .await;
     assert_eq!(confirmed.status(), StatusCode::OK);
-    let session_hash = rush::auth::password::hash_token_sha256(
+    let session_hash = wasi_forge::auth::password::hash_token_sha256(
         cookie
             .split_once('=')
             .map_or(cookie.as_str(), |(_, value)| value),
@@ -938,7 +940,7 @@ async fn generated_p256_assertions_cover_login_and_webauthn_security_checks() {
         )
         .await;
     assert_eq!(login.status(), StatusCode::OK);
-    assert!(TestApp::extract_cookie(&login, rush::auth::DEFAULT_SESSION_COOKIE).is_some());
+    assert!(TestApp::extract_cookie(&login, wasi_forge::auth::DEFAULT_SESSION_COOKIE).is_some());
     let replay = harness
         .app
         .post_json(
@@ -968,13 +970,13 @@ async fn generated_p256_assertions_cover_login_and_webauthn_security_checks() {
         .app
         .post_json(
             "/api/auth/login",
-            &serde_json::json!({"email": DEMO_ALICE_EMAIL, "password": mailer::seed::DEMO_PASSWORD}),
+            &serde_json::json!({"email": DEMO_ALICE_EMAIL, "password": wasi_mailer::seed::DEMO_PASSWORD}),
             &[],
         )
         .await;
     assert_eq!(password_login.status(), StatusCode::OK);
-    let mfa_cookie =
-        TestApp::extract_cookie(&password_login, "mailer_mfa_challenge").expect("pre-MFA cookie");
+    let mfa_cookie = TestApp::extract_cookie(&password_login, "wasi_mailer_mfa_challenge")
+        .expect("pre-MFA cookie");
     let mfa_options_response = harness
         .app
         .post_json(
@@ -1005,7 +1007,9 @@ async fn generated_p256_assertions_cover_login_and_webauthn_security_checks() {
         )
         .await;
     assert_eq!(mfa_verified.status(), StatusCode::OK);
-    assert!(TestApp::extract_cookie(&mfa_verified, rush::auth::DEFAULT_SESSION_COOKIE).is_some());
+    assert!(
+        TestApp::extract_cookie(&mfa_verified, wasi_forge::auth::DEFAULT_SESSION_COOKIE).is_some()
+    );
 
     for (client_challenge, origin, rp_id, flags, sign_count, expected_origin) in [
         (

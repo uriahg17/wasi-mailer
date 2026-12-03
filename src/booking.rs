@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 
 use chrono::{NaiveDate, NaiveTime, TimeZone, Timelike};
 use chrono_tz::Tz;
-use rush::auth::password::generate_opaque_token;
-use rush::db::{Database, SqlValue};
-use rush::error::{Result, RushError, ValidationErrors};
-use rush::validation::{Validate, finish_validation};
 use serde::{Deserialize, Serialize};
+use wasi_forge::auth::password::generate_opaque_token;
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::error::{ForgeError, Result, ValidationErrors};
+use wasi_forge::validation::{Validate, finish_validation};
 
 /// A time interval in the host's local weekly availability.
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -172,8 +172,9 @@ pub async fn save_booking_event(
     now: i64,
 ) -> Result<BookingEvent> {
     input.validate()?;
-    let availability = serde_json::to_string(&input.availability)
-        .map_err(|error| RushError::Internal(format!("serialize booking availability: {error}")))?;
+    let availability = serde_json::to_string(&input.availability).map_err(|error| {
+        ForgeError::Internal(format!("serialize booking availability: {error}"))
+    })?;
     let id = match id {
         Some(id) => {
             let changed = db
@@ -195,7 +196,7 @@ pub async fn save_booking_event(
                 )
                 .await?;
             if changed == 0 {
-                return Err(RushError::NotFound("booking event not found".to_owned()));
+                return Err(ForgeError::NotFound("booking event not found".to_owned()));
             }
             id.to_owned()
         }
@@ -316,7 +317,7 @@ pub async fn ensure_booking_slug(db: &dyn Database, user_id: &str) -> Result<Str
         )
         .await?
     else {
-        return Err(RushError::NotFound("user not found".to_owned()));
+        return Err(ForgeError::NotFound("user not found".to_owned()));
     };
     if let Some(slug) = user
         .opt_text("booking_slug")?
@@ -356,7 +357,7 @@ pub async fn ensure_booking_slug(db: &dyn Database, user_id: &str) -> Result<Str
         .await?;
         return Ok(candidate);
     }
-    Err(RushError::Conflict(
+    Err(ForgeError::Conflict(
         "could not create a unique booking slug".to_owned(),
     ))
 }
@@ -534,9 +535,9 @@ fn resolve_local(timezone: Tz, local: chrono::NaiveDateTime, latest: bool) -> Op
     }
 }
 
-fn read_booking_event(row: rush::db::Row) -> Result<BookingEvent> {
+fn read_booking_event(row: wasi_forge::db::Row) -> Result<BookingEvent> {
     let availability: WeeklyAvailability = serde_json::from_str(&row.text("availability")?)
-        .map_err(|error| RushError::Internal(format!("parse booking availability: {error}")))?;
+        .map_err(|error| ForgeError::Internal(format!("parse booking availability: {error}")))?;
     Ok(BookingEvent {
         id: row.text("id")?,
         user_id: row.text("user_id")?,

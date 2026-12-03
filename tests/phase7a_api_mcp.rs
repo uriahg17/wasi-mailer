@@ -1,11 +1,11 @@
 #![allow(missing_docs)]
 
 use http::{Method, StatusCode};
-use mailer::seed::DEMO_ALICE_EMAIL;
-use rush::auth::password::hash_token_sha256;
-use rush::db::{Database, SqlValue};
-use rush::testing::TestApp;
 use std::sync::atomic::{AtomicU64, Ordering};
+use wasi_forge::auth::password::hash_token_sha256;
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::testing::TestApp;
+use wasi_mailer::seed::DEMO_ALICE_EMAIL;
 
 #[path = "support/phase5.rs"]
 mod support;
@@ -53,14 +53,18 @@ async fn issue_key(harness: &support::Harness, scopes: &str, mailbox_ids: Option
     token
 }
 
-async fn bearer_get(app: &TestApp, path: &str, token: &str) -> rush::response::Response {
+async fn bearer_get(app: &TestApp, path: &str, token: &str) -> wasi_forge::response::Response {
     let authorization = format!("Bearer {token}");
     app.get(path, &[("authorization", authorization.as_str())])
         .await
 }
 
 #[expect(clippy::expect_used, reason = "MCP requests need valid JSON fixtures")]
-async fn post_mcp(app: &TestApp, token: &str, body: serde_json::Value) -> rush::response::Response {
+async fn post_mcp(
+    app: &TestApp,
+    token: &str,
+    body: serde_json::Value,
+) -> wasi_forge::response::Response {
     let authorization = format!("Bearer {token}");
     let headers = [
         ("authorization", authorization.as_str()),
@@ -112,7 +116,7 @@ async fn api_scope_mailbox_and_cursor_pagination() {
         StatusCode::FORBIDDEN
     );
 
-    let alice_mailboxes = mailer::repo::list_accessible_mailboxes(
+    let alice_mailboxes = wasi_mailer::repo::list_accessible_mailboxes(
         harness.db.as_ref(),
         &harness
             .db
@@ -320,9 +324,10 @@ async fn mcp_initialize_tools_call_scope_and_foreign_mailbox() {
         .expect("Alice row")
         .text("id")
         .expect("Alice ID");
-    let alice_mailboxes = mailer::repo::list_accessible_mailboxes(harness.db.as_ref(), &alice_id)
-        .await
-        .expect("Alice mailboxes");
+    let alice_mailboxes =
+        wasi_mailer::repo::list_accessible_mailboxes(harness.db.as_ref(), &alice_id)
+            .await
+            .expect("Alice mailboxes");
     assert!(
         alice_mailboxes
             .iter()

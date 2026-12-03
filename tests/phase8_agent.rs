@@ -5,15 +5,6 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http::StatusCode;
-use mailer::access::{MailboxPermission, resolve_mailbox_scope};
-use mailer::agent::{Provider, process_queued_job};
-#[cfg(all(feature = "serve", not(target_arch = "wasm32")))]
-use mailer::routes::{AppState, build_router};
-use mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
-use rush::db::{Database, SqlValue};
-use rush::http_client::HttpResponse;
-use rush::realtime::EventPublisher;
-use rush::testing::TestApp;
 use serde_json::Value;
 #[cfg(all(feature = "serve", not(target_arch = "wasm32")))]
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -21,6 +12,15 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 #[cfg(all(feature = "serve", not(target_arch = "wasm32")))]
 use tokio::task::JoinHandle;
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::http_client::HttpResponse;
+use wasi_forge::realtime::EventPublisher;
+use wasi_forge::testing::TestApp;
+use wasi_mailer::access::{MailboxPermission, resolve_mailbox_scope};
+use wasi_mailer::agent::{Provider, process_queued_job};
+#[cfg(all(feature = "serve", not(target_arch = "wasm32")))]
+use wasi_mailer::routes::{AppState, build_router};
+use wasi_mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
 
 #[path = "support/phase5.rs"]
 mod support;
@@ -60,8 +60,8 @@ async fn set_provider_config_with_base(
     max_tokens: u32,
     base_url: &str,
 ) {
-    let encrypted =
-        mailer::secret_box::encrypt(&harness.secret_key, api_key).expect("encrypt provider key");
+    let encrypted = wasi_mailer::secret_box::encrypt(&harness.secret_key, api_key)
+        .expect("encrypt provider key");
     let value = serde_json::json!({
         "provider":provider,
         "model":model,
@@ -154,7 +154,7 @@ async fn local_provider_mock(
 )]
 fn app_with_provider_http(
     harness: &support::Harness,
-    provider_http: Arc<dyn rush::http_client::HttpClient>,
+    provider_http: Arc<dyn wasi_forge::http_client::HttpClient>,
 ) -> TestApp {
     let state = Arc::new(AppState {
         db: Arc::clone(&harness.state.db),
@@ -211,7 +211,7 @@ async fn login(app: &TestApp) -> String {
 )]
 async fn compatible_providers_use_live_mock_http_and_surface_upstream_errors() {
     let harness = support::setup().await;
-    let provider_http = mailer::webhooks::runtime_http_client().expect("native HTTP client");
+    let provider_http = wasi_mailer::webhooks::runtime_http_client().expect("native HTTP client");
     let app = app_with_provider_http(&harness, provider_http);
     let cookie = support::login(&app, DEMO_ALICE_EMAIL).await;
     let headers = [("cookie", cookie.as_str()), ("origin", ORIGIN)];
@@ -427,14 +427,17 @@ async fn local_agent_persists_history_settings_and_usage_report() {
         .expect("Alice row")
         .text("id")
         .expect("Alice ID");
-    let actor = mailer::repo::find_user_by_id(harness.db.as_ref(), &user_id)
+    let actor = wasi_mailer::repo::find_user_by_id(harness.db.as_ref(), &user_id)
         .await
         .expect("Alice lookup")
         .expect("Alice account");
-    let backup =
-        mailer::backup::export_backup(harness.db.as_ref(), &actor, harness.state.clock.now_unix())
-            .await
-            .expect("AI state backup");
+    let backup = wasi_mailer::backup::export_backup(
+        harness.db.as_ref(),
+        &actor,
+        harness.state.clock.now_unix(),
+    )
+    .await
+    .expect("AI state backup");
     for table in [
         "mailbox_agent_settings",
         "agent_conversations",
@@ -652,7 +655,7 @@ async fn tools_cannot_read_messages_outside_mailbox_scope() {
     )
     .await
     .expect("send scope");
-    let result = mailer::agent::execute_tool(
+    let result = wasi_mailer::agent::execute_tool(
         "read_message",
         &serde_json::json!({"id":bob_message_id}),
         harness.db.as_ref(),
@@ -664,7 +667,7 @@ async fn tools_cannot_read_messages_outside_mailbox_scope() {
     )
     .await;
     assert!(result.is_err());
-    let draft = mailer::agent::execute_tool(
+    let draft = wasi_mailer::agent::execute_tool(
         "draft_reply",
         &serde_json::json!({
             "mailbox_id":"mb_bob",
@@ -682,7 +685,7 @@ async fn tools_cannot_read_messages_outside_mailbox_scope() {
     )
     .await;
     assert!(draft.is_err());
-    let threads = mailer::agent::execute_tool(
+    let threads = wasi_mailer::agent::execute_tool(
         "list_threads",
         &serde_json::json!({"limit":50}),
         harness.db.as_ref(),

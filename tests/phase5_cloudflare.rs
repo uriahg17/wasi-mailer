@@ -2,11 +2,11 @@
 
 use bytes::Bytes;
 use http::StatusCode;
-use mailer::providers::MailTransportResolver;
-use mailer::seed::DEMO_ALICE_EMAIL;
-use rush::db::Database;
-use rush::http_client::HttpResponse;
-use rush::mail::OutboundEmail;
+use wasi_forge::db::Database;
+use wasi_forge::http_client::HttpResponse;
+use wasi_forge::mail::OutboundEmail;
+use wasi_mailer::providers::MailTransportResolver;
+use wasi_mailer::seed::DEMO_ALICE_EMAIL;
 
 #[path = "support/phase5.rs"]
 mod support;

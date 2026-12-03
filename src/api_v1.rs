@@ -4,12 +4,12 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use http::{HeaderValue, StatusCode, header};
-use rush::auth::password::hash_token_sha256;
-use rush::db::SqlValue;
-use rush::error::{Result, RushError};
-use rush::response::{Binary, Html, IntoResponse, Json, Response, append_header};
-use rush::{Request, Router};
 use serde::{Deserialize, Serialize};
+use wasi_forge::auth::password::hash_token_sha256;
+use wasi_forge::db::SqlValue;
+use wasi_forge::error::{ForgeError, Result};
+use wasi_forge::response::{Binary, Html, IntoResponse, Json, Response, append_header};
+use wasi_forge::{Request, Router};
 
 use crate::access::{MailboxPermission, resolve_mailbox_scope};
 use crate::drive::{download_drive_file, list_drive_files, upload_drive_file};
@@ -51,7 +51,7 @@ async fn authorize(state: &AppState, req: &Request, required_scope: &str) -> Res
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "))
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| RushError::Unauthorized("Bearer API key required".to_owned()))?;
+        .ok_or_else(|| ForgeError::Unauthorized("Bearer API key required".to_owned()))?;
     let key_hash = hash_token_sha256(token);
     let now = state.clock.now_unix();
     let row = state
@@ -64,9 +64,9 @@ async fn authorize(state: &AppState, req: &Request, required_scope: &str) -> Res
             &[SqlValue::from(key_hash.as_str()), SqlValue::from(now)],
         )
         .await?
-        .ok_or_else(|| RushError::Unauthorized("invalid API key".to_owned()))?;
+        .ok_or_else(|| ForgeError::Unauthorized("invalid API key".to_owned()))?;
     if row.bool("disabled")? {
-        return Err(RushError::Unauthorized("invalid API key".to_owned()));
+        return Err(ForgeError::Unauthorized("invalid API key".to_owned()));
     }
     let scopes: BTreeSet<String> = row
         .text("scopes")?
@@ -75,7 +75,7 @@ async fn authorize(state: &AppState, req: &Request, required_scope: &str) -> Res
         .map(str::to_owned)
         .collect();
     if !scopes.contains(required_scope) {
-        return Err(RushError::Forbidden("API key scope denied".to_owned()));
+        return Err(ForgeError::Forbidden("API key scope denied".to_owned()));
     }
     let mailbox_ids = row
         .opt_text("mailbox_ids")?
@@ -95,7 +95,7 @@ async fn authorize(state: &AppState, req: &Request, required_scope: &str) -> Res
         .await?;
     let user = find_user_by_id(state.db.as_ref(), &row.text("user_id")?)
         .await?
-        .ok_or_else(|| RushError::Unauthorized("API key account not found".to_owned()))?;
+        .ok_or_else(|| ForgeError::Unauthorized("API key account not found".to_owned()))?;
     Ok(ApiPrincipal {
         user,
         scopes,
@@ -143,7 +143,7 @@ fn paginate<T: Serialize>(items: Vec<T>, query: &PageQuery) -> serde_json::Value
     })
 }
 
-fn api_error(error: RushError) -> Response {
+fn api_error(error: ForgeError) -> Response {
     error.into_response()
 }
 
@@ -295,7 +295,7 @@ fn openapi_document() -> serde_json::Value {
     serde_json::json!({
         "openapi": "3.1.0",
         "info": {
-            "title": "mailer API",
+            "title": "WASI Mailer API",
             "version": "1.0.0",
             "description": "Bearer API keys are scoped and may be restricted to selected mailboxes. List endpoints return an items array and an optional next_cursor."
         },
@@ -336,7 +336,7 @@ pub fn register(router: Router, state: Arc<AppState>) -> Result<Router> {
 
     let script_url = format!("/static/api-docs.js?v={}", api_docs_script_version());
     let html = format!(
-        r#"<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>API docs — mailer</title><link rel="stylesheet" href="/static/app.css"></head><body><main class="login-shell"><section class="login-card"><h1>API documentation</h1><p class="login-sub">REST API v1 · Bearer API keys · OpenAPI 3.1</p><div id="api-docs"><p>Loading API schema…</p></div><p><a href="/api/v1/openapi.json">Open the OpenAPI JSON</a></p></section></main><script src="{script_url}" defer></script></body></html>"#
+        r#"<!doctype html><html lang="en" data-theme="dark"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>API docs — WASI Mailer</title><link rel="stylesheet" href="/static/app.css"></head><body><main class="login-shell"><section class="login-card"><h1>API documentation</h1><p class="login-sub">REST API v1 · Bearer API keys · OpenAPI 3.1</p><div id="api-docs"><p>Loading API schema…</p></div><p><a href="/api/v1/openapi.json">Open the OpenAPI JSON</a></p></section></main><script src="{script_url}" defer></script></body></html>"#
     );
     let router = router.get("/settings/api-docs", move |_req| {
         let html = html.clone();
@@ -382,12 +382,12 @@ pub fn register(router: Router, state: Arc<AppState>) -> Result<Router> {
             let mailbox_id = match query.mailbox_id {
                 Some(id) if accessible_ids.iter().any(|allowed| allowed == &id) => id,
                 Some(_) => {
-                    return api_error(RushError::Forbidden(
+                    return api_error(ForgeError::Forbidden(
                         "API key mailbox restriction denied".to_owned(),
                     ));
                 }
                 None => {
-                    return api_error(RushError::BadRequest("mailbox_id is required".to_owned()));
+                    return api_error(ForgeError::BadRequest("mailbox_id is required".to_owned()));
                 }
             };
             match s
@@ -436,7 +436,7 @@ pub fn register(router: Router, state: Arc<AppState>) -> Result<Router> {
             };
             if let Some(selected) = query.mailbox_id.as_ref() {
                 if !mailbox_ids.iter().any(|id| id == selected) {
-                    return api_error(RushError::Forbidden("API key mailbox restriction denied".to_owned()));
+                    return api_error(ForgeError::Forbidden("API key mailbox restriction denied".to_owned()));
                 }
                 mailbox_ids.retain(|id| id == selected);
             }
@@ -490,7 +490,7 @@ pub fn register(router: Router, state: Arc<AppState>) -> Result<Router> {
             };
             let mailbox_ids = match principal_mailboxes(&s, &principal).await {
                 Ok(ids) if !ids.is_empty() => ids,
-                Ok(_) => return api_error(RushError::NotFound("message not found".to_owned())),
+                Ok(_) => return api_error(ForgeError::NotFound("message not found".to_owned())),
                 Err(error) => return api_error(error),
             };
             let placeholders = vec!["?"; mailbox_ids.len()].join(", ");
@@ -511,7 +511,7 @@ pub fn register(router: Router, state: Arc<AppState>) -> Result<Router> {
                     "received_at": row.i64("received_at").unwrap_or_default()
                 }))
                 .into_response(),
-                Ok(None) => api_error(RushError::NotFound("message not found".to_owned())),
+                Ok(None) => api_error(ForgeError::NotFound("message not found".to_owned())),
                 Err(error) => api_error(error),
             }
         }
@@ -530,7 +530,7 @@ pub fn register(router: Router, state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return api_error(error),
             };
             if !mailbox_is_allowed(&principal, &input.mailbox_id) {
-                return api_error(RushError::Forbidden(
+                return api_error(ForgeError::Forbidden(
                     "API key mailbox restriction denied".to_owned(),
                 ));
             }
@@ -543,7 +543,7 @@ pub fn register(router: Router, state: Arc<AppState>) -> Result<Router> {
             {
                 Ok(scope) if scope.contains(&input.mailbox_id) => scope,
                 Ok(_) => {
-                    return api_error(RushError::Forbidden("send permission denied".to_owned()));
+                    return api_error(ForgeError::Forbidden("send permission denied".to_owned()));
                 }
                 Err(error) => return api_error(error),
             };
@@ -639,7 +639,7 @@ pub fn register(router: Router, state: Arc<AppState>) -> Result<Router> {
             .await
             {
                 Ok(Some(contact)) => Json(contact).into_response(),
-                Ok(None) => api_error(RushError::NotFound("contact not found".to_owned())),
+                Ok(None) => api_error(ForgeError::NotFound("contact not found".to_owned())),
                 Err(error) => api_error(error),
             }
         }
@@ -659,7 +659,7 @@ pub fn register(router: Router, state: Arc<AppState>) -> Result<Router> {
             };
             match delete_contact(s.db.as_ref(), &principal.user.id, &id).await {
                 Ok(true) => Json(serde_json::json!({"deleted": true})).into_response(),
-                Ok(false) => api_error(RushError::NotFound("contact not found".to_owned())),
+                Ok(false) => api_error(ForgeError::NotFound("contact not found".to_owned())),
                 Err(error) => api_error(error),
             }
         }
@@ -733,7 +733,7 @@ pub fn register(router: Router, state: Arc<AppState>) -> Result<Router> {
                     .reminder_minutes
                     .is_some_and(|minutes| !matches!(minutes, 0 | 5 | 10 | 30 | 60))
             {
-                return api_error(RushError::BadRequest("invalid calendar event".to_owned()));
+                return api_error(ForgeError::BadRequest("invalid calendar event".to_owned()));
             }
             match s
                 .db
@@ -757,12 +757,12 @@ pub fn register(router: Router, state: Arc<AppState>) -> Result<Router> {
                 )
                 .await
             {
-                Ok(0) => api_error(RushError::NotFound("calendar event not found".to_owned())),
+                Ok(0) => api_error(ForgeError::NotFound("calendar event not found".to_owned())),
                 Ok(_) => match list_calendar_events(s.db.as_ref(), &principal.user.id, None, None)
                     .await
                 {
                     Ok(events) => events.into_iter().find(|event| event.id == id).map_or_else(
-                        || api_error(RushError::NotFound("calendar event not found".to_owned())),
+                        || api_error(ForgeError::NotFound("calendar event not found".to_owned())),
                         |event| Json(event).into_response(),
                     ),
                     Err(error) => api_error(error),
@@ -786,7 +786,7 @@ pub fn register(router: Router, state: Arc<AppState>) -> Result<Router> {
             };
             match delete_calendar_event(s.db.as_ref(), &principal.user.id, &id).await {
                 Ok(true) => Json(serde_json::json!({"deleted": true})).into_response(),
-                Ok(false) => api_error(RushError::NotFound("calendar event not found".to_owned())),
+                Ok(false) => api_error(ForgeError::NotFound("calendar event not found".to_owned())),
                 Err(error) => api_error(error),
             }
         }
@@ -867,7 +867,7 @@ pub fn register(router: Router, state: Arc<AppState>) -> Result<Router> {
                     )),
                 }
                 .into_response(),
-                Ok(None) => api_error(RushError::NotFound("drive file not found".to_owned())),
+                Ok(None) => api_error(ForgeError::NotFound("drive file not found".to_owned())),
                 Err(error) => api_error(error),
             }
         }
@@ -882,12 +882,12 @@ pub fn register(router: Router, state: Arc<AppState>) -> Result<Router> {
                 .get("mcp-protocol-version")
                 .and_then(|value| value.to_str().ok())
             else {
-                return api_error(RushError::BadRequest(
+                return api_error(ForgeError::BadRequest(
                     "MCP-Protocol-Version: 2025-06-18 is required".to_owned(),
                 ));
             };
             if version != "2025-06-18" {
-                return api_error(RushError::BadRequest(
+                return api_error(ForgeError::BadRequest(
                     "unsupported MCP protocol version".to_owned(),
                 ));
             }
@@ -925,7 +925,7 @@ pub fn register(router: Router, state: Arc<AppState>) -> Result<Router> {
                 "initialize" => serde_json::json!({
                     "protocolVersion": "2025-06-18",
                     "capabilities": {"tools": {"listChanged": false}},
-                    "serverInfo": {"name": "mailer", "version": env!("CARGO_PKG_VERSION")}
+                    "serverInfo": {"name": "wasi-mailer", "version": env!("CARGO_PKG_VERSION")}
                 }),
                 "tools/list" => {
                     let mut tools = vec![
@@ -984,7 +984,7 @@ async fn call_tool(
     let mailbox_ids = principal_mailboxes(state, principal).await?;
     let requested_mailbox = args.get("mailbox_id").and_then(serde_json::Value::as_str);
     if requested_mailbox.is_some_and(|id| !mailbox_ids.iter().any(|allowed| allowed == id)) {
-        return Err(RushError::Forbidden(
+        return Err(ForgeError::Forbidden(
             "API key mailbox restriction denied".to_owned(),
         ));
     }
@@ -1002,7 +1002,7 @@ async fn call_tool(
                 .get("query")
                 .and_then(serde_json::Value::as_str)
                 .filter(|query| !query.trim().is_empty())
-                .ok_or_else(|| RushError::BadRequest("query is required".to_owned()))?;
+                .ok_or_else(|| ForgeError::BadRequest("query is required".to_owned()))?;
             if mailbox_ids.is_empty() {
                 return Ok(serde_json::json!({"items": []}));
             }
@@ -1041,9 +1041,9 @@ async fn call_tool(
             let id = args
                 .get("message_id")
                 .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| RushError::BadRequest("message_id is required".to_owned()))?;
+                .ok_or_else(|| ForgeError::BadRequest("message_id is required".to_owned()))?;
             if mailbox_ids.is_empty() {
-                return Err(RushError::NotFound("message not found".to_owned()));
+                return Err(ForgeError::NotFound("message not found".to_owned()));
             }
             let placeholders = vec!["?"; mailbox_ids.len()].join(", ");
             let sql = format!(
@@ -1056,7 +1056,7 @@ async fn call_tool(
                 .db
                 .query_one(&sql, &params)
                 .await?
-                .ok_or_else(|| RushError::NotFound("message not found".to_owned()))?;
+                .ok_or_else(|| ForgeError::NotFound("message not found".to_owned()))?;
             Ok(serde_json::json!({
                 "id": row.text("id")?,
                 "mailbox_id": row.text("mailbox_id")?,
@@ -1071,9 +1071,9 @@ async fn call_tool(
             let id = args
                 .get("message_id")
                 .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| RushError::BadRequest("message_id is required".to_owned()))?;
+                .ok_or_else(|| ForgeError::BadRequest("message_id is required".to_owned()))?;
             let mailbox_id = requested_mailbox
-                .ok_or_else(|| RushError::BadRequest("mailbox_id is required".to_owned()))?;
+                .ok_or_else(|| ForgeError::BadRequest("mailbox_id is required".to_owned()))?;
             let row = state
                 .db
                 .query_one(
@@ -1081,7 +1081,7 @@ async fn call_tool(
                     &[SqlValue::from(id), SqlValue::from(mailbox_id)],
                 )
                 .await?
-                .ok_or_else(|| RushError::NotFound("message not found".to_owned()))?;
+                .ok_or_else(|| ForgeError::NotFound("message not found".to_owned()))?;
             let body_text = args
                 .get("body_text")
                 .and_then(serde_json::Value::as_str)
@@ -1117,12 +1117,14 @@ async fn call_tool(
         }
         "send_message" => {
             if !principal.scopes.contains("send") {
-                return Err(RushError::Forbidden("API key send scope denied".to_owned()));
+                return Err(ForgeError::Forbidden(
+                    "API key send scope denied".to_owned(),
+                ));
             }
             let input: SendInput = serde_json::from_value(args.clone())
-                .map_err(|_| RushError::BadRequest("invalid send_message arguments".to_owned()))?;
+                .map_err(|_| ForgeError::BadRequest("invalid send_message arguments".to_owned()))?;
             if !mailbox_is_allowed(principal, &input.mailbox_id) {
-                return Err(RushError::Forbidden(
+                return Err(ForgeError::Forbidden(
                     "API key mailbox restriction denied".to_owned(),
                 ));
             }
@@ -1148,6 +1150,6 @@ async fn call_tool(
                 list_calendar_events(state.db.as_ref(), &principal.user.id, None, None).await?;
             Ok(serde_json::json!({"items": events}))
         }
-        _ => Err(RushError::BadRequest("unknown tool".to_owned())),
+        _ => Err(ForgeError::BadRequest("unknown tool".to_owned())),
     }
 }

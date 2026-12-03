@@ -2,9 +2,9 @@
 
 use bytes::Bytes;
 use http::StatusCode;
-use mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
-use rush::db::Database;
-use rush::http_client::HttpResponse;
+use wasi_forge::db::Database;
+use wasi_forge::http_client::HttpResponse;
+use wasi_mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
 
 #[path = "support/phase5.rs"]
 mod support;

@@ -1,13 +1,13 @@
-//! User-scoped Drive file vault backed by [`rush::storage::ObjectStore`].
+//! User-scoped Drive file vault backed by [`wasi_forge::storage::ObjectStore`].
 
 use bytes::Bytes;
-use rush::auth::password::{
+use serde::{Deserialize, Serialize};
+use wasi_forge::auth::password::{
     generate_opaque_token, hash_password, hash_token_sha256, verify_password,
 };
-use rush::db::{Database, SqlValue};
-use rush::error::{Result, RushError};
-use rush::storage::ObjectStore;
-use serde::{Deserialize, Serialize};
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::error::{ForgeError, Result};
+use wasi_forge::storage::ObjectStore;
 
 /// Maximum Drive file size.
 pub const MAX_DRIVE_FILE_BYTES: usize = 512 * 1024 * 1024;
@@ -58,7 +58,7 @@ pub async fn list_drive_folders(
             .await?
             .is_none()
         {
-            return Err(RushError::NotFound("drive folder not found".to_owned()));
+            return Err(ForgeError::NotFound("drive folder not found".to_owned()));
         }
         db.query("SELECT id, parent_id, name FROM drive_folders WHERE user_id = ? AND parent_id = ? ORDER BY name", &[SqlValue::from(user_id), SqlValue::from(parent_id)]).await?
     } else {
@@ -110,7 +110,7 @@ pub async fn drive_breadcrumbs(
             )
             .await?
         else {
-            return Err(RushError::NotFound("drive folder not found".to_owned()));
+            return Err(ForgeError::NotFound("drive folder not found".to_owned()));
         };
         cursor = row.opt_text("parent_id")?;
         path.push(DriveFolder {
@@ -133,7 +133,7 @@ pub async fn create_drive_folder(
 ) -> Result<DriveFolder> {
     let name = name.trim();
     if name.is_empty() || name.len() > 255 || name.chars().any(char::is_control) {
-        return Err(RushError::BadRequest(
+        return Err(ForgeError::BadRequest(
             "folder name must be between 1 and 255 characters".to_owned(),
         ));
     }
@@ -146,7 +146,7 @@ pub async fn create_drive_folder(
             .await?
             .is_none()
     {
-        return Err(RushError::NotFound("parent folder not found".to_owned()));
+        return Err(ForgeError::NotFound("parent folder not found".to_owned()));
     }
     let id = generate_opaque_token("df")?;
     db.execute("INSERT INTO drive_folders (id, user_id, parent_id, name, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)", &[
@@ -170,7 +170,7 @@ pub async fn update_drive_folder(
 ) -> Result<bool> {
     let name = name.trim();
     if name.is_empty() || name.len() > 255 || name.chars().any(char::is_control) {
-        return Err(RushError::BadRequest(
+        return Err(ForgeError::BadRequest(
             "folder name must be between 1 and 255 characters".to_owned(),
         ));
     }
@@ -188,7 +188,7 @@ pub async fn update_drive_folder(
     for _ in 0..64 {
         let Some(parent) = cursor else { break };
         if parent == id {
-            return Err(RushError::BadRequest(
+            return Err(ForgeError::BadRequest(
                 "a folder cannot be moved into itself or a descendant".to_owned(),
             ));
         }
@@ -199,7 +199,7 @@ pub async fn update_drive_folder(
             )
             .await?
         else {
-            return Err(RushError::NotFound("parent folder not found".to_owned()));
+            return Err(ForgeError::NotFound("parent folder not found".to_owned()));
         };
         cursor = row.opt_text("parent_id")?;
     }
@@ -236,7 +236,7 @@ pub async fn delete_drive_folder(db: &dyn Database, user_id: &str, id: &str) -> 
         .await?
         .is_some();
     if has_children || has_files {
-        return Err(RushError::Conflict(
+        return Err(ForgeError::Conflict(
             "move or delete the folder contents first".to_owned(),
         ));
     }
@@ -288,7 +288,7 @@ pub async fn upload_drive_file_in_folder(
     now_unix: i64,
 ) -> Result<DriveFile> {
     if body.len() > MAX_DRIVE_FILE_BYTES {
-        return Err(RushError::PayloadTooLarge {
+        return Err(ForgeError::PayloadTooLarge {
             max_bytes: MAX_DRIVE_FILE_BYTES,
         });
     }
@@ -301,7 +301,7 @@ pub async fn upload_drive_file_in_folder(
             .await?
             .is_none()
     {
-        return Err(RushError::NotFound(
+        return Err(ForgeError::NotFound(
             "destination folder not found".to_owned(),
         ));
     }
@@ -398,7 +398,7 @@ pub async fn list_drive_files_in_folder(
             .await?
             .is_none()
         {
-            return Err(RushError::NotFound("drive folder not found".to_owned()));
+            return Err(ForgeError::NotFound("drive folder not found".to_owned()));
         }
         db.query("SELECT id, user_id, filename, content_type, size_bytes, created_at FROM drive_files WHERE user_id = ? AND parent_id = ? ORDER BY created_at DESC, id DESC", &[SqlValue::from(user_id), SqlValue::from(parent_id)]).await?
     } else {
@@ -434,7 +434,7 @@ pub async fn move_drive_file(
             .await?
             .is_none()
     {
-        return Err(RushError::NotFound(
+        return Err(ForgeError::NotFound(
             "destination folder not found".to_owned(),
         ));
     }
@@ -461,7 +461,7 @@ pub async fn replace_drive_file(
     content_type: &str,
 ) -> Result<bool> {
     if body.len() > MAX_DRIVE_FILE_BYTES {
-        return Err(RushError::BadRequest(
+        return Err(ForgeError::BadRequest(
             "file exceeds the 512 MiB Drive limit".to_owned(),
         ));
     }
@@ -471,7 +471,7 @@ pub async fn replace_drive_file(
             .chars()
             .any(|character| matches!(character, '\r' | '\n'))
     {
-        return Err(RushError::BadRequest("invalid content type".to_owned()));
+        return Err(ForgeError::BadRequest("invalid content type".to_owned()));
     }
     let Some(row) = db.query_one(
         "SELECT user_id, storage_key FROM drive_files WHERE id = ? AND (user_id = ? OR EXISTS (SELECT 1 FROM drive_permissions p WHERE p.file_id = drive_files.id AND p.shared_with_user_id = ? AND p.permission = 'write'))",
@@ -514,7 +514,7 @@ pub async fn grant_drive_file_access(
     now: i64,
 ) -> Result<String> {
     if !matches!(permission, "read" | "write") {
-        return Err(RushError::BadRequest(
+        return Err(ForgeError::BadRequest(
             "permission must be read or write".to_owned(),
         ));
     }
@@ -526,7 +526,7 @@ pub async fn grant_drive_file_access(
         .await?
         .is_none()
     {
-        return Err(RushError::NotFound("drive file not found".to_owned()));
+        return Err(ForgeError::NotFound("drive file not found".to_owned()));
     }
     if db
         .query_one(
@@ -536,7 +536,7 @@ pub async fn grant_drive_file_access(
         .await?
         .is_none()
     {
-        return Err(RushError::NotFound("workspace user not found".to_owned()));
+        return Err(ForgeError::NotFound("workspace user not found".to_owned()));
     }
     let id = generate_opaque_token("dacl")?;
     db.execute(
@@ -558,7 +558,7 @@ pub async fn zip_drive_files(
     use zip::write::{SimpleFileOptions, ZipWriter};
 
     if file_ids.is_empty() || file_ids.len() > 100 {
-        return Err(RushError::BadRequest(
+        return Err(ForgeError::BadRequest(
             "select between 1 and 100 files".to_owned(),
         ));
     }
@@ -566,7 +566,7 @@ pub async fn zip_drive_files(
     let mut total_size = 0_u64;
     for file_id in file_ids {
         if !seen_ids.insert(file_id) {
-            return Err(RushError::BadRequest(
+            return Err(ForgeError::BadRequest(
                 "a file can only be selected once".to_owned(),
             ));
         }
@@ -574,12 +574,12 @@ pub async fn zip_drive_files(
             "SELECT size_bytes FROM drive_files WHERE id = ? AND (user_id = ? OR EXISTS (SELECT 1 FROM drive_permissions p WHERE p.file_id = drive_files.id AND p.shared_with_user_id = ? AND p.permission IN ('read','write')))",
             &[SqlValue::from(file_id.as_str()), SqlValue::from(user_id), SqlValue::from(user_id)],
         ).await? else {
-            return Err(RushError::NotFound("drive file not found".to_owned()));
+            return Err(ForgeError::NotFound("drive file not found".to_owned()));
         };
         total_size =
             total_size.saturating_add(u64::try_from(row.i64("size_bytes")?.max(0)).unwrap_or(0));
         if total_size > 512 * 1024 * 1024 {
-            return Err(RushError::BadRequest(
+            return Err(ForgeError::BadRequest(
                 "ZIP download is limited to 512 MiB".to_owned(),
             ));
         }
@@ -588,7 +588,7 @@ pub async fn zip_drive_files(
     let mut entry_names = HashSet::with_capacity(file_ids.len());
     for file_id in file_ids {
         let Some((file, bytes)) = download_drive_file(db, store, user_id, file_id).await? else {
-            return Err(RushError::NotFound("drive file not found".to_owned()));
+            return Err(ForgeError::NotFound("drive file not found".to_owned()));
         };
         let mut entry_name = file.filename.clone();
         if !entry_names.insert(entry_name.clone()) {
@@ -608,14 +608,14 @@ pub async fn zip_drive_files(
                 entry_name,
                 SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored),
             )
-            .map_err(|error| RushError::Internal(format!("create ZIP entry: {error}")))?;
+            .map_err(|error| ForgeError::Internal(format!("create ZIP entry: {error}")))?;
         writer
             .write_all(&bytes)
-            .map_err(|error| RushError::Internal(format!("write ZIP entry: {error}")))?;
+            .map_err(|error| ForgeError::Internal(format!("write ZIP entry: {error}")))?;
     }
     let archive = writer
         .finish()
-        .map_err(|error| RushError::Internal(format!("finish ZIP archive: {error}")))?;
+        .map_err(|error| ForgeError::Internal(format!("finish ZIP archive: {error}")))?;
     Ok(Bytes::from(archive.into_inner()))
 }
 
@@ -658,15 +658,15 @@ pub async fn create_public_drive_share(
         .await?
         .is_none()
     {
-        return Err(RushError::NotFound("drive file not found".to_owned()));
+        return Err(ForgeError::NotFound("drive file not found".to_owned()));
     }
     if expires_at.is_some_and(|expires| expires <= now) {
-        return Err(RushError::BadRequest(
+        return Err(ForgeError::BadRequest(
             "share expiry must be in the future".to_owned(),
         ));
     }
     if password.is_some_and(|value| !(8..=256).contains(&value.len())) {
-        return Err(RushError::BadRequest(
+        return Err(ForgeError::BadRequest(
             "share password must be between 8 and 256 characters".to_owned(),
         ));
     }
@@ -696,7 +696,7 @@ pub async fn find_public_drive_share(
         .opt_i64("expires_at")?
         .is_some_and(|expires| expires <= now)
     {
-        return Err(RushError::Conflict("share link expired".to_owned()));
+        return Err(ForgeError::Conflict("share link expired".to_owned()));
     }
     Ok(Some(PublicDriveShare {
         id: row.text("share_id")?,
@@ -729,12 +729,12 @@ pub async fn download_public_drive_share(
         .opt_i64("expires_at")?
         .is_some_and(|expires| expires <= now)
     {
-        return Err(RushError::Conflict("share link expired".to_owned()));
+        return Err(ForgeError::Conflict("share link expired".to_owned()));
     }
     if let Some(hash) = row.opt_text("password_hash")?
         && !password.is_some_and(|password| verify_password(password, &hash).unwrap_or(false))
     {
-        return Err(RushError::Unauthorized(
+        return Err(ForgeError::Unauthorized(
             "share password is incorrect".to_owned(),
         ));
     }
@@ -775,10 +775,10 @@ pub async fn preview_public_drive_share(
         .opt_i64("expires_at")?
         .is_some_and(|expires| expires <= now)
     {
-        return Err(RushError::Conflict("share link expired".to_owned()));
+        return Err(ForgeError::Conflict("share link expired".to_owned()));
     }
     if row.opt_text("password_hash")?.is_some() {
-        return Err(RushError::Unauthorized(
+        return Err(ForgeError::Unauthorized(
             "share password is required".to_owned(),
         ));
     }
@@ -809,7 +809,7 @@ pub async fn start_drive_upload(
     now: i64,
 ) -> Result<DriveUploadPlan> {
     if total_size <= 8 * 1024 * 1024 || total_size > MAX_DRIVE_FILE_BYTES {
-        return Err(RushError::BadRequest(
+        return Err(ForgeError::BadRequest(
             "resumable uploads require files over 8 MiB and at most 512 MiB".to_owned(),
         ));
     }
@@ -822,7 +822,7 @@ pub async fn start_drive_upload(
             .await?
             .is_none()
     {
-        return Err(RushError::NotFound(
+        return Err(ForgeError::NotFound(
             "destination folder not found".to_owned(),
         ));
     }
@@ -833,7 +833,7 @@ pub async fn start_drive_upload(
         .take(180)
         .collect::<String>();
     if filename.is_empty() {
-        return Err(RushError::BadRequest("filename is required".to_owned()));
+        return Err(ForgeError::BadRequest("filename is required".to_owned()));
     }
     let content_type = if content_type.trim().is_empty() {
         "application/octet-stream"
@@ -871,21 +871,21 @@ pub async fn store_drive_upload_part(
     let Some(upload) = db.query_one(
         "SELECT total_size, part_size, expires_at FROM drive_uploads WHERE id = ? AND user_id = ?",
         &[SqlValue::from(upload_id), SqlValue::from(user_id)],
-    ).await? else { return Err(RushError::NotFound("upload not found".to_owned())); };
+    ).await? else { return Err(ForgeError::NotFound("upload not found".to_owned())); };
     let total = usize::try_from(upload.i64("total_size")?).unwrap_or(0);
     let part_size = usize::try_from(upload.i64("part_size")?).unwrap_or(0);
     if upload.i64("expires_at")? <= now || part_size == 0 {
-        return Err(RushError::Conflict("upload expired".to_owned()));
+        return Err(ForgeError::Conflict("upload expired".to_owned()));
     }
     let count = total.div_ceil(part_size);
     if part_number >= count {
-        return Err(RushError::BadRequest(
+        return Err(ForgeError::BadRequest(
             "part number is outside this upload".to_owned(),
         ));
     }
     let expected = part_size.min(total.saturating_sub(part_number.saturating_mul(part_size)));
     if body.len() != expected {
-        return Err(RushError::BadRequest(
+        return Err(ForgeError::BadRequest(
             "part size does not match the upload plan".to_owned(),
         ));
     }
@@ -919,9 +919,9 @@ pub async fn complete_drive_upload(
     let Some(upload) = db.query_one(
         "SELECT parent_id, filename, content_type, total_size, part_size, expires_at FROM drive_uploads WHERE id = ? AND user_id = ?",
         &[SqlValue::from(upload_id), SqlValue::from(user_id)],
-    ).await? else { return Err(RushError::NotFound("upload not found".to_owned())); };
+    ).await? else { return Err(ForgeError::NotFound("upload not found".to_owned())); };
     if upload.i64("expires_at")? <= now {
-        return Err(RushError::Conflict("upload expired".to_owned()));
+        return Err(ForgeError::Conflict("upload expired".to_owned()));
     }
     let total = usize::try_from(upload.i64("total_size")?).unwrap_or(0);
     let part_size = usize::try_from(upload.i64("part_size")?).unwrap_or(0);
@@ -931,7 +931,7 @@ pub async fn complete_drive_upload(
         &[SqlValue::from(upload_id)],
     ).await?;
     if parts.len() != expected_count {
-        return Err(RushError::Conflict(
+        return Err(ForgeError::Conflict(
             "upload is missing one or more parts".to_owned(),
         ));
     }
@@ -939,24 +939,24 @@ pub async fn complete_drive_upload(
     let mut keys = Vec::with_capacity(parts.len());
     for (index, part) in parts.into_iter().enumerate() {
         if usize::try_from(part.i64("part_number")?).unwrap_or(usize::MAX) != index {
-            return Err(RushError::Conflict(
+            return Err(ForgeError::Conflict(
                 "upload parts are out of order".to_owned(),
             ));
         }
         let key = part.text("storage_key")?;
         let Some(object) = store.get(&key).await? else {
-            return Err(RushError::Conflict(
+            return Err(ForgeError::Conflict(
                 "an upload part is missing from storage".to_owned(),
             ));
         };
         if object.bytes.len() != usize::try_from(part.i64("size_bytes")?).unwrap_or(usize::MAX) {
-            return Err(RushError::Conflict("upload part size changed".to_owned()));
+            return Err(ForgeError::Conflict("upload part size changed".to_owned()));
         }
         bytes.extend_from_slice(&object.bytes);
         keys.push(key);
     }
     if bytes.len() != total {
-        return Err(RushError::Conflict(
+        return Err(ForgeError::Conflict(
             "completed file size does not match its upload plan".to_owned(),
         ));
     }

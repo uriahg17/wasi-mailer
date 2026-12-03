@@ -6,11 +6,11 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use mailer::providers::MailTransportResolver;
-use mailer::seed::DEMO_ALICE_EMAIL;
-use rush::db::Database;
-use rush::http_client::HttpResponse;
-use rush::mail::OutboundEmail;
+use wasi_forge::db::Database;
+use wasi_forge::http_client::HttpResponse;
+use wasi_forge::mail::OutboundEmail;
+use wasi_mailer::providers::MailTransportResolver;
+use wasi_mailer::seed::DEMO_ALICE_EMAIL;
 
 #[path = "support/phase5.rs"]
 mod support;
@@ -307,7 +307,7 @@ async fn ses_inbound_fetches_s3_raw_mime_with_a_signed_get() {
         .push_response(HttpResponse {
             status: 200,
             headers: Vec::new(),
-            body: Bytes::from_static(include_bytes!("sns_test_cert_mailer.pem")),
+            body: Bytes::from_static(include_bytes!("sns_test_cert_s3_inbound.pem")),
         })
         .expect("mock SNS certificate");
     harness

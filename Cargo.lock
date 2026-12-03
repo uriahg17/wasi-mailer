@@ -1427,49 +1427,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "mailer"
-version = "0.1.0"
-dependencies = [
- "aes-gcm",
- "ammonia",
- "async-imap",
- "async-trait",
- "base64 0.22.1",
- "bytes",
- "chrono",
- "chrono-tz",
- "futures-util",
- "getrandom 0.2.17",
- "hex",
- "hkdf",
- "hmac",
- "html-escape",
- "http",
- "lettre",
- "mail-builder",
- "mail-parser",
- "p256",
- "proptest",
- "qrcodegen",
- "rand_core 0.6.4",
- "reqwest",
- "rsa",
- "rush",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "subtle",
- "tokio",
- "tokio-rustls",
- "tracing",
- "webpki-roots",
- "worker",
- "x509-parser",
- "zip",
-]
-
-[[package]]
 name = "maplit"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2174,45 +2131,6 @@ dependencies = [
  "signature",
  "spki",
  "subtle",
- "zeroize",
-]
-
-[[package]]
-name = "rush"
-version = "0.1.0"
-dependencies = [
- "async-trait",
- "bcrypt",
- "bytes",
- "cookie",
- "email_address",
- "futures",
- "getrandom 0.2.17",
- "getrandom 0.3.4",
- "getrandom 0.4.3",
- "hex",
- "http",
- "http-body-util",
- "hyper",
- "hyper-util",
- "js-sys",
- "mime_guess",
- "routefinder",
- "rusqlite",
- "sea-query",
- "serde",
- "serde_json",
- "serde_urlencoded",
- "sha2",
- "subtle",
- "thiserror 2.0.21",
- "tokio",
- "tracing",
- "url",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "worker",
- "worker-sys",
  "zeroize",
 ]
 
@@ -3027,6 +2945,88 @@ name = "wasi"
 version = "0.11.1+wasi-snapshot-preview1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccf3ec651a847eb01de73ccad15eb7d99f80485de043efb2f370cd654f4ea44b"
+
+[[package]]
+name = "wasi-forge"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "bcrypt",
+ "bytes",
+ "cookie",
+ "email_address",
+ "futures",
+ "getrandom 0.2.17",
+ "getrandom 0.3.4",
+ "getrandom 0.4.3",
+ "hex",
+ "http",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "js-sys",
+ "mime_guess",
+ "routefinder",
+ "rusqlite",
+ "sea-query",
+ "serde",
+ "serde_json",
+ "serde_urlencoded",
+ "sha2",
+ "subtle",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "url",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "worker",
+ "worker-sys",
+ "zeroize",
+]
+
+[[package]]
+name = "wasi-mailer"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "ammonia",
+ "async-imap",
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "chrono",
+ "chrono-tz",
+ "futures-util",
+ "getrandom 0.2.17",
+ "hex",
+ "hkdf",
+ "hmac",
+ "html-escape",
+ "http",
+ "lettre",
+ "mail-builder",
+ "mail-parser",
+ "p256",
+ "proptest",
+ "qrcodegen",
+ "rand_core 0.6.4",
+ "reqwest",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "subtle",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "wasi-forge",
+ "webpki-roots",
+ "worker",
+ "x509-parser",
+ "zip",
+]
 
 [[package]]
 name = "wasip2"

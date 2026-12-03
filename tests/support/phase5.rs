@@ -3,20 +3,20 @@
 
 use std::sync::Arc;
 
-use mailer::providers::{DomainTransportResolver, MailTransportResolver};
-use mailer::routes::{AppState, Clock, build_router};
-use mailer::schema::MIGRATIONS;
-use mailer::seed::{DEMO_PASSWORD, seed_demo_data};
-use rush::auth::DEFAULT_SESSION_COOKIE;
-use rush::db::sqlite::SqliteDatabase;
-use rush::db::{Database, run_migrations};
-use rush::http_client::{HttpClient, MemoryHttpClient};
-use rush::mail::{MailTransport, MemoryMailTransport};
-use rush::queue::MemoryQueue;
-use rush::rate_limit::MemoryRateLimiter;
-use rush::realtime::MemoryEventBus;
-use rush::storage::MemoryObjectStore;
-use rush::testing::TestApp;
+use wasi_forge::auth::DEFAULT_SESSION_COOKIE;
+use wasi_forge::db::sqlite::SqliteDatabase;
+use wasi_forge::db::{Database, run_migrations};
+use wasi_forge::http_client::{HttpClient, MemoryHttpClient};
+use wasi_forge::mail::{MailTransport, MemoryMailTransport};
+use wasi_forge::queue::MemoryQueue;
+use wasi_forge::rate_limit::MemoryRateLimiter;
+use wasi_forge::realtime::MemoryEventBus;
+use wasi_forge::storage::MemoryObjectStore;
+use wasi_forge::testing::TestApp;
+use wasi_mailer::providers::{DomainTransportResolver, MailTransportResolver};
+use wasi_mailer::routes::{AppState, Clock, build_router};
+use wasi_mailer::schema::MIGRATIONS;
+use wasi_mailer::seed::{DEMO_PASSWORD, seed_demo_data};
 
 pub struct FixedClock(pub i64);
 
@@ -45,7 +45,7 @@ pub async fn setup() -> Harness {
     let queue = Arc::new(MemoryQueue::new());
     let fallback = Arc::new(MemoryMailTransport::new());
     let http = Arc::new(MemoryHttpClient::new());
-    let secret_key = mailer::secret_box::key_from_secret(Some("phase5-test-app-secret"));
+    let secret_key = wasi_mailer::secret_box::key_from_secret(Some("phase5-test-app-secret"));
     let relay_secret = b"phase5-test-relay-secret".to_vec();
     run_migrations(db.as_ref(), MIGRATIONS)
         .await
@@ -62,7 +62,7 @@ pub async fn setup() -> Harness {
     let state = Arc::new(AppState {
         db: Arc::clone(&db) as Arc<dyn Database>,
         store,
-        queue: Arc::clone(&queue) as Arc<dyn rush::queue::QueueProducer>,
+        queue: Arc::clone(&queue) as Arc<dyn wasi_forge::queue::QueueProducer>,
         transport_resolver: Arc::clone(&resolver) as Arc<dyn MailTransportResolver>,
         provider_http: Arc::clone(&http) as Arc<dyn HttpClient>,
         vapid_subject: None,

@@ -1,10 +1,10 @@
 //! Durable chunked imports for MBOX, Takeout MBOX, and individual EML messages.
 
 use bytes::Bytes;
-use rush::db::{Database, SqlValue};
-use rush::error::{Result, RushError};
-use rush::queue::QueueOutcome;
-use rush::storage::ObjectStore;
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::error::{ForgeError, Result};
+use wasi_forge::queue::QueueOutcome;
+use wasi_forge::storage::ObjectStore;
 
 use crate::inbound::{InboundJob, process_inbound_job};
 
@@ -41,7 +41,7 @@ pub async fn process_import_job_chunk(
         )
         .await?
     else {
-        return Err(RushError::NotFound("import job not found".to_owned()));
+        return Err(ForgeError::NotFound("import job not found".to_owned()));
     };
     let mailbox_id = job.text("mailbox_id")?;
     let source = job.text("source")?;
@@ -70,7 +70,7 @@ pub async fn process_import_job_chunk(
             &[SqlValue::from(mailbox_id.as_str())],
         )
         .await?
-        .ok_or_else(|| RushError::NotFound("mailbox not found".to_owned()))?;
+        .ok_or_else(|| ForgeError::NotFound("mailbox not found".to_owned()))?;
     let envelope_to = mailbox.text("address")?;
     let limit = chunk.clamp(1, 200);
     let source_key = format!("import-jobs/{job_id}/source");
@@ -80,7 +80,7 @@ pub async fn process_import_job_chunk(
             let object = store
                 .get(&source_key)
                 .await?
-                .ok_or_else(|| RushError::NotFound("import source file not found".to_owned()))?;
+                .ok_or_else(|| ForgeError::NotFound("import source file not found".to_owned()))?;
             (vec![object.bytes], 0, true)
         }
         "imap" => {
@@ -88,14 +88,14 @@ pub async fn process_import_job_chunk(
             for index in cursor..cursor.saturating_add(limit).min(total) {
                 let key = format!("import-jobs/{job_id}/message-{index}.eml");
                 let object = store.get(&key).await?.ok_or_else(|| {
-                    RushError::NotFound("staged IMAP message not found".to_owned())
+                    ForgeError::NotFound("staged IMAP message not found".to_owned())
                 })?;
                 messages.push(object.bytes);
             }
             (messages, 0, cursor.saturating_add(limit) >= total)
         }
         _ => {
-            return Err(RushError::BadRequest(
+            return Err(ForgeError::BadRequest(
                 "unsupported import source".to_owned(),
             ));
         }
@@ -136,7 +136,7 @@ pub async fn process_import_job_chunk(
         match process_inbound_job(db, store, &inbound).await? {
             QueueOutcome::Ack => imported = imported.saturating_add(1),
             QueueOutcome::Retry { reason, .. } | QueueOutcome::DeadLetter { reason } => {
-                return Err(RushError::BadRequest(format!(
+                return Err(ForgeError::BadRequest(format!(
                     "import message failed: {reason}"
                 )));
             }
@@ -187,7 +187,7 @@ async fn read_mbox_chunk(
     let length = store
         .head(key)
         .await?
-        .ok_or_else(|| RushError::NotFound("import source file not found".to_owned()))?
+        .ok_or_else(|| ForgeError::NotFound("import source file not found".to_owned()))?
         .size;
     let mut messages = Vec::new();
     let mut current = Vec::new();
@@ -198,9 +198,9 @@ async fn read_mbox_chunk(
         let range = store
             .get_range(key, offset..end)
             .await?
-            .ok_or_else(|| RushError::NotFound("import source file not found".to_owned()))?;
+            .ok_or_else(|| ForgeError::NotFound("import source file not found".to_owned()))?;
         if range.bytes.is_empty() {
-            return Err(RushError::Internal(
+            return Err(ForgeError::Internal(
                 "import range returned no bytes".to_owned(),
             ));
         }
@@ -314,7 +314,7 @@ fn unix_time() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rush::storage::MemoryObjectStore;
+    use wasi_forge::storage::MemoryObjectStore;
 
     #[tokio::test]
     #[expect(

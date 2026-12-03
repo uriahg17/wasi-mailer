@@ -1,4 +1,4 @@
-/* Mailer client runtime — Linear Obsidian Dark & Crisp Light (MIT clean-room) */
+/* WASI Mailer client runtime — Linear Obsidian Dark & Crisp Light (MIT clean-room) */
 (() => {
   const ICO_SNOOZE = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="14" r="7"/><path d="M12 10v4l3 2"/><path d="M7 4 4 7"/><path d="M17 4l3 3"/><path d="M9 21l-1 2"/><path d="M15 21l1 2"/></svg>';
   const ICO_UNSNOOZE = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="14" r="7"/><path d="M12 10v4l3 2"/><path d="M7 4 4 7"/><path d="M17 4l3 3"/><path d="M9 21l-1 2"/><path d="M15 21l1 2"/><path d="M4 20L20 4"/></svg>';
@@ -2854,7 +2854,7 @@
       const count = document.getElementById("admin-account-count");
       const empty = document.getElementById("admin-account-empty");
       const views = document.getElementById("admin-account-views");
-      const savedView = localStorage.getItem("mailer.accounts.view");
+      const savedView = localStorage.getItem("wasi-mailer.accounts.view");
       let currentView = savedView || (matchMedia("(min-width: 1100px)").matches ? "table" : "list");
       let accounts = [];
       const roleLabel = (value) => value === "admin" ? "Admin" : "Member";
@@ -2946,7 +2946,7 @@
           if (result.ok) { toast("Invite revoked"); await refreshInvites(); } else toast("Could not revoke invite");
         });
       }
-      views.querySelectorAll("[data-account-view]").forEach((button) => button.onclick = () => { currentView = button.dataset.accountView; localStorage.setItem("mailer.accounts.view", currentView); render(); });
+      views.querySelectorAll("[data-account-view]").forEach((button) => button.onclick = () => { currentView = button.dataset.accountView; localStorage.setItem("wasi-mailer.accounts.view", currentView); render(); });
       document.querySelector("[data-account-clear]").onclick = () => { search.value = ""; role.value = ""; status.value = ""; render(); };
       let timer;
       search.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(render, 160); });
@@ -3826,8 +3826,8 @@
   }
 
   function initComposer() {
-    if (window.mailerComposerAutosave) window.clearInterval(window.mailerComposerAutosave);
-    if (window.mailerComposerSaveTimeout) window.clearTimeout(window.mailerComposerSaveTimeout);
+    if (window.wasiMailerComposerAutosave) window.clearInterval(window.wasiMailerComposerAutosave);
+    if (window.wasiMailerComposerSaveTimeout) window.clearTimeout(window.wasiMailerComposerSaveTimeout);
     const form = document.getElementById("compose-form");
     const editor = document.getElementById("body_editor");
     if (!form || !editor) return;
@@ -4188,10 +4188,10 @@
         status.textContent = "Draft saved";
       }
     };
-    window.mailerComposerAutosave = window.setInterval(saveDraft, 3000);
+    window.wasiMailerComposerAutosave = window.setInterval(saveDraft, 3000);
     form.addEventListener("input", () => {
-      window.clearTimeout(window.mailerComposerSaveTimeout);
-      window.mailerComposerSaveTimeout = window.setTimeout(saveDraft, 3000);
+      window.clearTimeout(window.wasiMailerComposerSaveTimeout);
+      window.wasiMailerComposerSaveTimeout = window.setTimeout(saveDraft, 3000);
     });
     const encodeFile = async (file, contentId = null) => {
       const bytes = new Uint8Array(await file.arrayBuffer());
@@ -4231,8 +4231,8 @@
       status.textContent = "Sending…";
       try {
         const result = await settingsJson("/api/messages/send", { method: "POST", body: JSON.stringify(payload) });
-        if (window.mailerComposerAutosave) window.clearInterval(window.mailerComposerAutosave);
-        if (window.mailerComposerSaveTimeout) window.clearTimeout(window.mailerComposerSaveTimeout);
+        if (window.wasiMailerComposerAutosave) window.clearInterval(window.wasiMailerComposerAutosave);
+        if (window.wasiMailerComposerSaveTimeout) window.clearTimeout(window.wasiMailerComposerSaveTimeout);
         if (result.undo_until) {
           const undo = document.createElement("button");
           undo.type = "button";
@@ -4963,7 +4963,7 @@
       (async () => {
         const challenge = await settingsJson("/api/passkeys/challenge", { method: "POST", body: "{}" });
         const credential = await navigator.credentials.create({ publicKey: {
-          challenge: new TextEncoder().encode(challenge.challenge), rp: { name: "Mailer", id: location.hostname },
+          challenge: new TextEncoder().encode(challenge.challenge), rp: { name: "WASI Mailer", id: location.hostname },
           user: { id: new TextEncoder().encode(document.body.dataset.userId || "user"), name: document.body.dataset.userEmail || "user", displayName: document.body.dataset.userName || "User" },
           pubKeyCredParams: [{ type: "public-key", alg: -7 }, { type: "public-key", alg: -257 }],
           authenticatorSelection: { residentKey: "preferred", userVerification: "required" },
@@ -5809,8 +5809,8 @@
     }
     if (action === "sequence-prefix") {
       e.preventDefault();
-      window.mailerSequencePending = true;
-      clearTimeout(window.mailerSequenceTimer);
+      window.wasiMailerSequencePending = true;
+      clearTimeout(window.wasiMailerSequenceTimer);
       let hint = document.getElementById("key-sequence-hint");
       if (!hint) {
         hint = document.createElement("span");
@@ -5819,16 +5819,16 @@
         document.querySelector(".topbar")?.append(hint);
       }
       hint.textContent = "g…";
-      window.mailerSequenceTimer = setTimeout(() => {
-        window.mailerSequencePending = false;
+      window.wasiMailerSequenceTimer = setTimeout(() => {
+        window.wasiMailerSequencePending = false;
         hint?.remove();
       }, 1000);
       return;
     }
-    if (window.mailerSequencePending) {
+    if (window.wasiMailerSequencePending) {
       e.preventDefault();
-      window.mailerSequencePending = false;
-      clearTimeout(window.mailerSequenceTimer);
+      window.wasiMailerSequencePending = false;
+      clearTimeout(window.wasiMailerSequenceTimer);
       document.getElementById("key-sequence-hint")?.remove();
       const shortcut = SHORTCUTS.find((entry) =>
         entry.sequence?.[1] === e.key.toLowerCase()

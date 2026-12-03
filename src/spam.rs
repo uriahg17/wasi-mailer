@@ -2,9 +2,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use rush::db::{Database, SqlValue};
-use rush::error::{Result, RushError};
 use serde::{Deserialize, Serialize};
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::error::{ForgeError, Result};
 
 /// Spam analyzer configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,8 +112,8 @@ pub struct SpamResult {
 /// Loads spam policy from application settings, falling back to safe defaults.
 pub async fn load_settings(db: &dyn Database) -> Result<SpamSettings> {
     let sql = match db.dialect() {
-        rush::db::SqlDialect::Mysql => "SELECT value FROM app_settings WHERE `key` = ?",
-        rush::db::SqlDialect::Sqlite | rush::db::SqlDialect::Postgres => {
+        wasi_forge::db::SqlDialect::Mysql => "SELECT value FROM app_settings WHERE `key` = ?",
+        wasi_forge::db::SqlDialect::Sqlite | wasi_forge::db::SqlDialect::Postgres => {
             "SELECT value FROM app_settings WHERE key = ?"
         }
     };
@@ -124,18 +124,18 @@ pub async fn load_settings(db: &dyn Database) -> Result<SpamSettings> {
         return Ok(SpamSettings::default());
     };
     serde_json::from_str(&row.text("value")?)
-        .map_err(|error| RushError::Internal(format!("invalid spam settings: {error}")))
+        .map_err(|error| ForgeError::Internal(format!("invalid spam settings: {error}")))
 }
 
 /// Persists spam policy.
 pub async fn save_settings(db: &dyn Database, settings: &SpamSettings, now: i64) -> Result<()> {
     let value = serde_json::to_string(settings)
-        .map_err(|error| RushError::Internal(format!("serialize spam settings: {error}")))?;
+        .map_err(|error| ForgeError::Internal(format!("serialize spam settings: {error}")))?;
     let sql = match db.dialect() {
-        rush::db::SqlDialect::Mysql => {
+        wasi_forge::db::SqlDialect::Mysql => {
             "INSERT INTO app_settings (`key`, value, updated_at) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE value = VALUES(value), updated_at = VALUES(updated_at)"
         }
-        rush::db::SqlDialect::Sqlite | rush::db::SqlDialect::Postgres => {
+        wasi_forge::db::SqlDialect::Sqlite | wasi_forge::db::SqlDialect::Postgres => {
             "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
         }
     };
@@ -228,7 +228,7 @@ pub async fn train_message(
     now: i64,
 ) -> Result<()> {
     if !matches!(label, "spam" | "ham") {
-        return Err(RushError::BadRequest(
+        return Err(ForgeError::BadRequest(
             "invalid spam training label".to_owned(),
         ));
     }
@@ -239,7 +239,7 @@ pub async fn train_message(
         )
         .await?
     else {
-        return Err(RushError::NotFound("message not found".to_owned()));
+        return Err(ForgeError::NotFound("message not found".to_owned()));
     };
     let id = message.text("id")?;
     db.execute(

@@ -1,7 +1,7 @@
 #![allow(missing_docs)]
 
-use mailer::scheduler::run_scheduled;
-use rush::db::{Database, SqlValue};
+use wasi_forge::db::{Database, SqlValue};
+use wasi_mailer::scheduler::run_scheduled;
 
 #[path = "support/phase5.rs"]
 mod support;

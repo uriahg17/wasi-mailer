@@ -6,17 +6,17 @@
 
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use mailer::backup::{export_backup, restore_backup};
-use mailer::drive::create_drive_folder;
-use mailer::repo::find_user_by_id;
-use mailer::schema::MIGRATIONS;
-use mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
-use rush::db::run_migrations;
-use rush::db::sqlite::SqliteDatabase;
-use rush::db::{Database, SqlValue};
-use rush::testing::TestApp;
 use serde_json::Value;
 use std::io::{Cursor, Read};
+use wasi_forge::db::run_migrations;
+use wasi_forge::db::sqlite::SqliteDatabase;
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::testing::TestApp;
+use wasi_mailer::backup::{export_backup, restore_backup};
+use wasi_mailer::drive::create_drive_folder;
+use wasi_mailer::repo::find_user_by_id;
+use wasi_mailer::schema::MIGRATIONS;
+use wasi_mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
 
 #[path = "support/phase5.rs"]
 mod support;
@@ -210,7 +210,7 @@ async fn public_and_workspace_shares_enforce_ownership_password_expiry_and_count
         .await;
     assert_eq!(unlocked.status(), StatusCode::OK);
     assert_eq!(unlocked.body().as_ref(), b"updated by recipient");
-    let hash = rush::auth::password::hash_token_sha256(token);
+    let hash = wasi_forge::auth::password::hash_token_sha256(token);
     let count = harness
         .db
         .query_one(

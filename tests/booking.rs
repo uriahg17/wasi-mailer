@@ -7,13 +7,13 @@
 use base64::Engine;
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use mailer::backup::BackupDocument;
-use mailer::booking::{
+use wasi_forge::db::{Database, SqlValue};
+use wasi_mailer::backup::BackupDocument;
+use wasi_mailer::booking::{
     AvailabilityRange, BookingEventInput, WeeklyAvailability, ensure_booking_slug,
     save_booking_event,
 };
-use mailer::seed::DEMO_ALICE_EMAIL;
-use rush::db::{Database, SqlValue};
+use wasi_mailer::seed::DEMO_ALICE_EMAIL;
 
 #[path = "support/phase5.rs"]
 mod support;

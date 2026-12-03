@@ -2,16 +2,16 @@
 
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use mailer::general::{load_general, save_general};
-use mailer::inbound::{
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::http_client::HttpResponse;
+use wasi_forge::queue::QueueProducer;
+use wasi_mailer::general::{load_general, save_general};
+use wasi_mailer::inbound::{
     InboundConsumer, InboundJob, process_inbound_job_with_resolver_and_secret_and_http,
 };
-use mailer::push::{resolve_vapid_subject, save_subscription, send_to_user};
-use mailer::scheduler::run_scheduled;
-use mailer::seed::DEMO_ALICE_EMAIL;
-use rush::db::{Database, SqlValue};
-use rush::http_client::HttpResponse;
-use rush::queue::QueueProducer;
+use wasi_mailer::push::{resolve_vapid_subject, save_subscription, send_to_user};
+use wasi_mailer::scheduler::run_scheduled;
+use wasi_mailer::seed::DEMO_ALICE_EMAIL;
 
 #[path = "support/phase5.rs"]
 mod support;

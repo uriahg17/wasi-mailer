@@ -1,8 +1,8 @@
 //! Domain-scoped inbound routing with reject, exact-delivery, and fallback phases.
 
-use rush::db::{Database, SqlValue};
-use rush::error::{Result, RushError};
 use serde::Serialize;
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::error::{ForgeError, Result};
 
 /// Result of applying the ordered domain routing phases to an envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -209,6 +209,6 @@ fn unmatched() -> RoutingDecision {
 }
 
 /// Converts a routing decision into the error used when no domain route is configured.
-pub fn unmatched_error(recipient: &str) -> RushError {
-    RushError::NotFound(format!("unknown recipient mailbox `{recipient}`"))
+pub fn unmatched_error(recipient: &str) -> ForgeError {
+    ForgeError::NotFound(format!("unknown recipient mailbox `{recipient}`"))
 }

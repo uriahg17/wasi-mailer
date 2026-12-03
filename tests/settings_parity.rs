@@ -9,18 +9,18 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use bytes::Bytes;
 use http::StatusCode;
-use mailer::mfa::generate_totp;
-use mailer::routes::{AppState, Clock, build_router};
-use mailer::schema::MIGRATIONS;
-use mailer::seed::{DEMO_ALICE_EMAIL, DEMO_PASSWORD, seed_demo_data};
-use rush::auth::DEFAULT_SESSION_COOKIE;
-use rush::db::sqlite::SqliteDatabase;
-use rush::db::{Database, SqlValue, run_migrations};
-use rush::mail::MemoryMailTransport;
-use rush::rate_limit::MemoryRateLimiter;
-use rush::realtime::MemoryEventBus;
-use rush::storage::MemoryObjectStore;
-use rush::testing::TestApp;
+use wasi_forge::auth::DEFAULT_SESSION_COOKIE;
+use wasi_forge::db::sqlite::SqliteDatabase;
+use wasi_forge::db::{Database, SqlValue, run_migrations};
+use wasi_forge::mail::MemoryMailTransport;
+use wasi_forge::rate_limit::MemoryRateLimiter;
+use wasi_forge::realtime::MemoryEventBus;
+use wasi_forge::storage::MemoryObjectStore;
+use wasi_forge::testing::TestApp;
+use wasi_mailer::mfa::generate_totp;
+use wasi_mailer::routes::{AppState, Clock, build_router};
+use wasi_mailer::schema::MIGRATIONS;
+use wasi_mailer::seed::{DEMO_ALICE_EMAIL, DEMO_PASSWORD, seed_demo_data};
 
 struct TestClock(Arc<AtomicI64>);
 
@@ -46,16 +46,16 @@ async fn setup() -> (TestApp, Arc<SqliteDatabase>, Arc<AtomicI64>) {
     let state = Arc::new(AppState {
         db: db_trait,
         store,
-        queue: Arc::new(rush::queue::MemoryQueue::new()),
+        queue: Arc::new(wasi_forge::queue::MemoryQueue::new()),
         transport_resolver: Arc::new(MemoryMailTransport::new()),
-        provider_http: Arc::new(rush::http_client::MemoryHttpClient::new()),
+        provider_http: Arc::new(wasi_forge::http_client::MemoryHttpClient::new()),
         vapid_subject: None,
         relay_secret: None,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(TestClock(Arc::clone(&now))),
         secure_cookies: false,
-        secret_key: mailer::secret_box::key_from_secret(None),
+        secret_key: wasi_mailer::secret_box::key_from_secret(None),
         allowed_origins: vec!["http://localhost:8787".to_owned()],
     });
     let router = build_router(state).ok().unwrap_or_default();
@@ -314,7 +314,7 @@ async fn import_jobs_and_mbox_exports_are_scoped_to_the_mailbox_owner() {
         .await;
     assert_eq!(exported.status(), StatusCode::OK);
     let mbox = String::from_utf8_lossy(exported.body());
-    assert!(mbox.contains("From mailer-export"));
+    assert!(mbox.contains("From wasi-mailer-export"));
     assert!(mbox.contains("Subject:"));
     assert_eq!(
         app.get(
@@ -411,7 +411,7 @@ async fn mbox_export_reads_more_than_one_database_page() {
     let mbox = String::from_utf8_lossy(exported.body());
     assert!(mbox.contains("Subject: paged-subject-0"));
     assert!(mbox.contains("Subject: paged-subject-500"));
-    assert!(mbox.matches("From mailer-export").count() >= 501);
+    assert!(mbox.matches("From wasi-mailer-export").count() >= 501);
 }
 
 #[tokio::test]
@@ -588,7 +588,7 @@ async fn profile_avatar_password_and_totp_lifecycles() {
     );
     let secret = enrollment["secret_b32"].as_str().expect("TOTP secret");
     let code = generate_totp(
-        &mailer::mfa::base32_decode(secret).expect("base32 secret"),
+        &wasi_mailer::mfa::base32_decode(secret).expect("base32 secret"),
         now.load(Ordering::SeqCst),
     )
     .expect("current TOTP");

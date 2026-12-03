@@ -1,8 +1,8 @@
 //! Clean-room 3-dialect (`SQLite`/`D1`, `PostgreSQL`, `MySQL`) embedded forward-only migrations.
 
-use rush::db::Migration;
+use wasi_forge::db::Migration;
 
-/// Embedded forward-only migrations for `mailer`.
+/// Embedded forward-only migrations for WASI Mailer.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: "0001",

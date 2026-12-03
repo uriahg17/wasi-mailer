@@ -1,10 +1,10 @@
 //! Personal Information Management (Contacts + Calendar) with vCard 4.0 and iCalendar RFC 5545 export.
 
-use rush::auth::password::generate_opaque_token;
-use rush::db::{Database, SqlValue};
-use rush::error::{Result, ValidationErrors};
-use rush::validation::{Validate, finish_validation, is_valid_email};
 use serde::{Deserialize, Serialize};
+use wasi_forge::auth::password::generate_opaque_token;
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::error::{Result, ValidationErrors};
+use wasi_forge::validation::{Validate, finish_validation, is_valid_email};
 
 /// Contact record owned by a single user.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -277,7 +277,7 @@ pub async fn block_sender_for_user(
 ) -> Result<()> {
     let email = email.trim().to_ascii_lowercase();
     if email.is_empty() || !is_valid_email(&email) {
-        return Err(rush::error::RushError::BadRequest(
+        return Err(wasi_forge::error::ForgeError::BadRequest(
             "sender address is invalid".to_owned(),
         ));
     }
@@ -550,7 +550,7 @@ pub async fn create_calendar_event(
 ) -> Result<CalendarEvent> {
     input.validate()?;
     let id = generate_opaque_token("evt")?;
-    let uid = format!("{id}@mailer.local");
+    let uid = format!("{id}@wasi-mailer.local");
 
     db.execute(
         "INSERT INTO calendar_events
@@ -669,7 +669,7 @@ fn format_ical_utc(unix_secs: i64) -> String {
 #[must_use]
 pub fn render_icalendar(events: &[CalendarEvent]) -> String {
     let mut buf = String::from(
-        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//mailer//PIM//EN\r\nCALSCALE:GREGORIAN\r\n",
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//wasi-mailer//PIM//EN\r\nCALSCALE:GREGORIAN\r\n",
     );
     for ev in events {
         buf.push_str("BEGIN:VEVENT\r\n");

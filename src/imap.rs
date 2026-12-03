@@ -7,14 +7,14 @@ use std::time::Duration;
 use async_imap::{Client, Session};
 use bytes::Bytes;
 use futures_util::TryStreamExt;
-use rush::db::{Database, SqlValue};
-use rush::error::{Result, RushError};
-use rush::storage::ObjectStore;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore, pki_types::ServerName};
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::error::{ForgeError, Result};
+use wasi_forge::storage::ObjectStore;
 
 use crate::routes::ImapImportInput;
 
@@ -29,8 +29,8 @@ pub(crate) async fn connect(input: &ImapImportInput) -> Result<Session<ImapWire>
         TcpStream::connect((input.host.as_str(), input.port)),
     )
     .await
-    .map_err(|_| RushError::BadRequest("IMAP connection timed out".to_owned()))?
-    .map_err(|_| RushError::BadRequest("IMAP connection failed".to_owned()))?;
+    .map_err(|_| ForgeError::BadRequest("IMAP connection timed out".to_owned()))?
+    .map_err(|_| ForgeError::BadRequest("IMAP connection failed".to_owned()))?;
     let wire: ImapWire = if input.tls {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -38,14 +38,14 @@ pub(crate) async fn connect(input: &ImapImportInput) -> Result<Session<ImapWire>
             .with_root_certificates(roots)
             .with_no_client_auth();
         let domain = ServerName::try_from(input.host.clone())
-            .map_err(|_| RushError::BadRequest("invalid IMAP TLS hostname".to_owned()))?;
+            .map_err(|_| ForgeError::BadRequest("invalid IMAP TLS hostname".to_owned()))?;
         let stream = timeout(
             Duration::from_secs(20),
             TlsConnector::from(Arc::new(config)).connect(domain, socket),
         )
         .await
-        .map_err(|_| RushError::BadRequest("IMAP TLS connection timed out".to_owned()))?
-        .map_err(|_| RushError::BadRequest("IMAP TLS connection failed".to_owned()))?;
+        .map_err(|_| ForgeError::BadRequest("IMAP TLS connection timed out".to_owned()))?
+        .map_err(|_| ForgeError::BadRequest("IMAP TLS connection failed".to_owned()))?;
         Box::new(stream)
     } else {
         Box::new(socket)
@@ -53,16 +53,16 @@ pub(crate) async fn connect(input: &ImapImportInput) -> Result<Session<ImapWire>
     let mut client = Client::new(wire);
     timeout(Duration::from_secs(20), client.read_response())
         .await
-        .map_err(|_| RushError::BadRequest("IMAP greeting timed out".to_owned()))?
-        .map_err(|_| RushError::BadRequest("IMAP greeting failed".to_owned()))?
-        .ok_or_else(|| RushError::BadRequest("IMAP server closed the connection".to_owned()))?;
+        .map_err(|_| ForgeError::BadRequest("IMAP greeting timed out".to_owned()))?
+        .map_err(|_| ForgeError::BadRequest("IMAP greeting failed".to_owned()))?
+        .ok_or_else(|| ForgeError::BadRequest("IMAP server closed the connection".to_owned()))?;
     timeout(
         Duration::from_secs(20),
         client.login(&input.username, &input.password),
     )
     .await
-    .map_err(|_| RushError::BadRequest("IMAP login timed out".to_owned()))?
-    .map_err(|_| RushError::BadRequest("IMAP login failed".to_owned()))
+    .map_err(|_| ForgeError::BadRequest("IMAP login timed out".to_owned()))?
+    .map_err(|_| ForgeError::BadRequest("IMAP login failed".to_owned()))
 }
 
 /// Lists folders without returning or persisting connection credentials.
@@ -76,8 +76,8 @@ pub(crate) async fn discover_folders(input: &ImapImportInput) -> Result<Vec<Stri
             .await
     })
     .await
-    .map_err(|_| RushError::BadRequest("IMAP folder discovery timed out".to_owned()))?
-    .map_err(|_| RushError::BadRequest("IMAP folder discovery failed".to_owned()))?;
+    .map_err(|_| ForgeError::BadRequest("IMAP folder discovery timed out".to_owned()))?
+    .map_err(|_| ForgeError::BadRequest("IMAP folder discovery failed".to_owned()))?;
     let mut folders: Vec<String> = names.iter().map(|name| name.name().to_owned()).collect();
     folders.sort();
     Ok(folders)
@@ -95,8 +95,8 @@ pub(crate) async fn stage_import(
 ) -> Result<u64> {
     let mailbox = timeout(Duration::from_secs(30), session.select(folder))
         .await
-        .map_err(|_| RushError::BadRequest("IMAP folder selection timed out".to_owned()))?
-        .map_err(|_| RushError::BadRequest("IMAP folder selection failed".to_owned()))?;
+        .map_err(|_| ForgeError::BadRequest("IMAP folder selection timed out".to_owned()))?
+        .map_err(|_| ForgeError::BadRequest("IMAP folder selection failed".to_owned()))?;
     let mut staged = 0_u64;
     for first in (1..=mailbox.exists).step_by(100) {
         let status = db
@@ -105,7 +105,7 @@ pub(crate) async fn stage_import(
                 &[SqlValue::from(job_id)],
             )
             .await?
-            .ok_or_else(|| RushError::NotFound("import job not found".to_owned()))?;
+            .ok_or_else(|| ForgeError::NotFound("import job not found".to_owned()))?;
         if status.text("status")? == "cancelled" {
             return Ok(staged);
         }
@@ -117,8 +117,8 @@ pub(crate) async fn stage_import(
             fetches.try_collect::<Vec<_>>().await
         })
         .await
-        .map_err(|_| RushError::BadRequest("IMAP message fetch timed out".to_owned()))?
-        .map_err(|_| RushError::BadRequest("IMAP message fetch failed".to_owned()))?;
+        .map_err(|_| ForgeError::BadRequest("IMAP message fetch timed out".to_owned()))?
+        .map_err(|_| ForgeError::BadRequest("IMAP message fetch failed".to_owned()))?;
         for message in raw_messages {
             if let Some(raw) = message.body() {
                 let key = format!("import-jobs/{job_id}/message-{staged}.eml");
@@ -153,11 +153,11 @@ mod tests {
     use super::*;
     use crate::schema::MIGRATIONS;
     use crate::seed::seed_demo_data;
-    use rush::db::run_migrations;
-    use rush::db::sqlite::SqliteDatabase;
-    use rush::storage::MemoryObjectStore;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
+    use wasi_forge::db::run_migrations;
+    use wasi_forge::db::sqlite::SqliteDatabase;
+    use wasi_forge::storage::MemoryObjectStore;
 
     #[tokio::test]
     #[expect(

@@ -2,9 +2,9 @@
 
 use std::collections::BTreeMap;
 
-use rush::db::{Database, SqlValue};
-use rush::error::Result;
-use rush::storage::ObjectStore;
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::error::Result;
+use wasi_forge::storage::ObjectStore;
 
 use crate::prefs::get_prefs;
 

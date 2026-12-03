@@ -3,20 +3,20 @@
 use std::sync::Arc;
 
 use http::StatusCode;
-use mailer::access::{MailboxPermission, resolve_mailbox_scope};
-use mailer::repo::{MailView, list_messages, message_counts, set_message_read};
-use mailer::routes::{AppState, Clock, build_router};
-use mailer::schema::MIGRATIONS;
-use mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL, DEMO_PASSWORD, seed_demo_data};
-use rush::auth::DEFAULT_SESSION_COOKIE;
-use rush::db::sqlite::SqliteDatabase;
-use rush::db::{Database, run_migrations};
-use rush::mail::MemoryMailTransport;
-use rush::rate_limit::MemoryRateLimiter;
-use rush::realtime::MemoryEventBus;
-use rush::storage::{MemoryObjectStore, ObjectStore};
-use rush::testing::TestApp;
 use serde_json::Value;
+use wasi_forge::auth::DEFAULT_SESSION_COOKIE;
+use wasi_forge::db::sqlite::SqliteDatabase;
+use wasi_forge::db::{Database, run_migrations};
+use wasi_forge::mail::MemoryMailTransport;
+use wasi_forge::rate_limit::MemoryRateLimiter;
+use wasi_forge::realtime::MemoryEventBus;
+use wasi_forge::storage::{MemoryObjectStore, ObjectStore};
+use wasi_forge::testing::TestApp;
+use wasi_mailer::access::{MailboxPermission, resolve_mailbox_scope};
+use wasi_mailer::repo::{MailView, list_messages, message_counts, set_message_read};
+use wasi_mailer::routes::{AppState, Clock, build_router};
+use wasi_mailer::schema::MIGRATIONS;
+use wasi_mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL, DEMO_PASSWORD, seed_demo_data};
 
 struct FixedClock(i64);
 
@@ -26,7 +26,7 @@ impl Clock for FixedClock {
     }
 }
 
-async fn seeded_db() -> rush::error::Result<Arc<SqliteDatabase>> {
+async fn seeded_db() -> wasi_forge::error::Result<Arc<SqliteDatabase>> {
     let db = Arc::new(SqliteDatabase::in_memory()?);
     run_migrations(db.as_ref(), MIGRATIONS).await?;
     let store = MemoryObjectStore::new();
@@ -40,14 +40,14 @@ async fn add_message(
     mailbox_id: &str,
     folder_role: &str,
     received_at: i64,
-) -> rush::error::Result<()> {
+) -> wasi_forge::error::Result<()> {
     let folder_id = db
         .query_one(
             "SELECT id FROM folders WHERE mailbox_id = ? AND system_role = ?",
             &[mailbox_id.into(), folder_role.into()],
         )
         .await?
-        .ok_or_else(|| rush::error::RushError::NotFound("test folder not found".to_owned()))?
+        .ok_or_else(|| wasi_forge::error::ForgeError::NotFound("test folder not found".to_owned()))?
         .text("id")?;
     db.execute(
         "INSERT INTO messages
@@ -82,16 +82,16 @@ async fn seeded_app() -> (TestApp, Arc<SqliteDatabase>, Arc<MemoryObjectStore>) 
     let state = Arc::new(AppState {
         db: db_state,
         store: store_state,
-        queue: Arc::new(rush::queue::MemoryQueue::new()),
+        queue: Arc::new(wasi_forge::queue::MemoryQueue::new()),
         transport_resolver: Arc::new(MemoryMailTransport::new()),
-        provider_http: Arc::new(rush::http_client::MemoryHttpClient::new()),
+        provider_http: Arc::new(wasi_forge::http_client::MemoryHttpClient::new()),
         vapid_subject: None,
         relay_secret: None,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(FixedClock(1_764_671_000)),
         secure_cookies: false,
-        secret_key: mailer::secret_box::key_from_secret(None),
+        secret_key: wasi_mailer::secret_box::key_from_secret(None),
         allowed_origins: vec!["http://localhost:8787".to_owned()],
     });
     (
@@ -135,7 +135,7 @@ fn rendered_bulk_toolbar(html: &str) -> &str {
 }
 
 #[tokio::test]
-async fn message_rows_render_actions_for_each_folder_role() -> rush::error::Result<()> {
+async fn message_rows_render_actions_for_each_folder_role() -> wasi_forge::error::Result<()> {
     let (app, db, _) = seeded_app().await;
     let cookie = login(&app, DEMO_ALICE_EMAIL).await;
     for (id, role) in [
@@ -257,8 +257,8 @@ async fn message_rows_render_actions_for_each_folder_role() -> rush::error::Resu
 }
 
 #[tokio::test]
-async fn empty_mail_views_render_specific_states_without_empty_actions() -> rush::error::Result<()>
-{
+async fn empty_mail_views_render_specific_states_without_empty_actions()
+-> wasi_forge::error::Result<()> {
     let (app, db, _) = seeded_app().await;
     let cookie = login(&app, DEMO_ALICE_EMAIL).await;
     db.execute(
@@ -291,7 +291,7 @@ async fn empty_mail_views_render_specific_states_without_empty_actions() -> rush
 }
 
 #[tokio::test]
-async fn bulk_star_and_unstar_update_message_state() -> rush::error::Result<()> {
+async fn bulk_star_and_unstar_update_message_state() -> wasi_forge::error::Result<()> {
     let (app, db, _) = seeded_app().await;
     add_message(
         db.as_ref(),
@@ -323,7 +323,7 @@ async fn bulk_star_and_unstar_update_message_state() -> rush::error::Result<()> 
             )
             .await?
         else {
-            return Err(rush::error::RushError::NotFound(
+            return Err(wasi_forge::error::ForgeError::NotFound(
                 "test message not found".to_owned(),
             ));
         };
@@ -334,7 +334,8 @@ async fn bulk_star_and_unstar_update_message_state() -> rush::error::Result<()> 
 }
 
 #[tokio::test]
-async fn unread_counts_change_for_starred_snoozed_archive_and_trash() -> rush::error::Result<()> {
+async fn unread_counts_change_for_starred_snoozed_archive_and_trash()
+-> wasi_forge::error::Result<()> {
     let (_, db, _) = seeded_app().await;
     let scope =
         resolve_mailbox_scope(db.as_ref(), "usr_alice", MailboxPermission::ReadOnly).await?;
@@ -558,7 +559,7 @@ async fn api_responses_are_not_cached_and_static_policy_is_preserved() {
 }
 
 #[tokio::test]
-async fn mail_views_apply_folder_snooze_and_star_filters() -> rush::error::Result<()> {
+async fn mail_views_apply_folder_snooze_and_star_filters() -> wasi_forge::error::Result<()> {
     let db = seeded_db().await?;
     for (id, role, received_at) in [
         ("view_sent", "sent", 1_764_670_300),
@@ -581,7 +582,7 @@ async fn mail_views_apply_folder_snooze_and_star_filters() -> rush::error::Resul
         &scope,
         &MailView::Inbox,
         Some("mb_alice"),
-        rush::PageRequest::default(),
+        wasi_forge::PageRequest::default(),
         now,
     )
     .await?;
@@ -608,7 +609,7 @@ async fn mail_views_apply_folder_snooze_and_star_filters() -> rush::error::Resul
         &scope,
         &MailView::Starred,
         Some("mb_alice"),
-        rush::PageRequest::default(),
+        wasi_forge::PageRequest::default(),
         now,
     )
     .await?;
@@ -629,7 +630,7 @@ async fn mail_views_apply_folder_snooze_and_star_filters() -> rush::error::Resul
         &scope,
         &MailView::Snoozed,
         Some("mb_alice"),
-        rush::PageRequest::default(),
+        wasi_forge::PageRequest::default(),
         now,
     )
     .await?;
@@ -640,7 +641,7 @@ async fn mail_views_apply_folder_snooze_and_star_filters() -> rush::error::Resul
         &scope,
         &MailView::Spam,
         Some("mb_alice"),
-        rush::PageRequest::default(),
+        wasi_forge::PageRequest::default(),
         now,
     )
     .await?;
@@ -650,7 +651,7 @@ async fn mail_views_apply_folder_snooze_and_star_filters() -> rush::error::Resul
         &scope,
         &MailView::Folder("receipts".to_owned()),
         Some("mb_alice"),
-        rush::PageRequest::default(),
+        wasi_forge::PageRequest::default(),
         now,
     )
     .await?;
@@ -668,7 +669,7 @@ async fn mail_views_apply_folder_snooze_and_star_filters() -> rush::error::Resul
             &scope,
             &view,
             Some("mb_alice"),
-            rush::PageRequest::default(),
+            wasi_forge::PageRequest::default(),
             now,
         )
         .await?;
@@ -686,7 +687,8 @@ async fn mail_views_apply_folder_snooze_and_star_filters() -> rush::error::Resul
 }
 
 #[tokio::test]
-async fn typed_views_reject_mailboxes_outside_the_resolved_scope() -> rush::error::Result<()> {
+async fn typed_views_reject_mailboxes_outside_the_resolved_scope() -> wasi_forge::error::Result<()>
+{
     let db = seeded_db().await?;
     let scope = resolve_mailbox_scope(db.as_ref(), "usr_bob", MailboxPermission::ReadOnly).await?;
     let result = list_messages(
@@ -694,7 +696,7 @@ async fn typed_views_reject_mailboxes_outside_the_resolved_scope() -> rush::erro
         &scope,
         &MailView::Inbox,
         Some("mb_alice"),
-        rush::PageRequest::default(),
+        wasi_forge::PageRequest::default(),
         1_764_670_100,
     )
     .await;
@@ -703,7 +705,8 @@ async fn typed_views_reject_mailboxes_outside_the_resolved_scope() -> rush::erro
 }
 
 #[tokio::test]
-async fn mail_view_apis_cover_folder_snooze_spam_and_message_metadata() -> rush::error::Result<()> {
+async fn mail_view_apis_cover_folder_snooze_spam_and_message_metadata()
+-> wasi_forge::error::Result<()> {
     let (app, db, store) = seeded_app().await;
     add_message(
         db.as_ref(),

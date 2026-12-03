@@ -61,7 +61,7 @@ pub fn render_admin_section_page(
     let current_app = branding
         .map(|b| b.app_name.as_str())
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Mailer");
+        .unwrap_or("WASI Mailer");
     let current_accent = branding
         .map(|b| b.accent_color.as_str())
         .filter(|s| !s.trim().is_empty())
@@ -413,7 +413,7 @@ pub fn render_admin_section_page(
             r#"<div class="card">
   <h2>Open-Source MIT License</h2>
   <div style="margin-bottom:12px"><span class="status-pill ok">MIT License · All Features Unlocked</span></div>
-  <p style="margin:0;color:var(--muted)"><code>Mailer</code> and the <code>Rush</code> framework are 100% clean-room pure-Rust open-source software under the MIT License. Domain branding, shared mailboxes, JMAP, Passkeys, TOTP MFA, Drive, Contacts, Calendar, Backups, and AI Assistant have zero license keys or paywalls.</p>
+  <p style="margin:0;color:var(--muted)"><code>WASI Mailer</code> and the <code>WASI Forge</code> framework are 100% clean-room pure-Rust open-source software under the MIT License. Domain branding, shared mailboxes, JMAP, Passkeys, TOTP MFA, Drive, Contacts, Calendar, Backups, and AI Assistant have zero license keys or paywalls.</p>
 </div>"#
                 .to_owned(),
         ),

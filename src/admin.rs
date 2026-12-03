@@ -2,12 +2,12 @@
 //!
 //! All capabilities are standard role/ACL-controlled features with no external license gates.
 
-use rush::auth::password::{PASSKEY_ONLY_SENTINEL, generate_opaque_token, hash_password};
-use rush::authz::{Decision, Policy, require};
-use rush::db::{Database, SqlDialect, SqlValue};
-use rush::error::{Result, RushError, ValidationErrors};
-use rush::validation::{Validate, finish_validation, is_valid_email};
 use serde::{Deserialize, Serialize};
+use wasi_forge::auth::password::{PASSKEY_ONLY_SENTINEL, generate_opaque_token, hash_password};
+use wasi_forge::authz::{Decision, Policy, require};
+use wasi_forge::db::{Database, SqlDialect, SqlValue};
+use wasi_forge::error::{ForgeError, Result, ValidationErrors};
+use wasi_forge::validation::{Validate, finish_validation, is_valid_email};
 
 use crate::access::{MailboxPermission, MailboxScope, UserRole};
 use crate::repo::{User, ensure_system_folders};
@@ -173,7 +173,7 @@ pub async fn create_user_with_mailbox(
         ..crate::prefs::UserPreferences::default()
     };
     let prefs_json = serde_json::to_string(&preferences).map_err(|error| {
-        RushError::Internal(format!("could not serialize preferences: {error}"))
+        ForgeError::Internal(format!("could not serialize preferences: {error}"))
     })?;
     db.execute(
         "INSERT INTO user_preferences (user_id, prefs_json, updated_at) VALUES (?, ?, ?)",
@@ -233,7 +233,7 @@ pub async fn grant_mailbox_access(
         .await?
         .is_none()
     {
-        return Err(RushError::NotFound("active account not found".to_owned()));
+        return Err(ForgeError::NotFound("active account not found".to_owned()));
     }
     if db
         .query_one(
@@ -243,7 +243,7 @@ pub async fn grant_mailbox_access(
         .await?
         .is_none()
     {
-        return Err(RushError::NotFound("mailbox not found".to_owned()));
+        return Err(ForgeError::NotFound("mailbox not found".to_owned()));
     }
 
     let sql = match db.dialect() {
@@ -385,7 +385,7 @@ pub async fn upsert_domain_branding(
     })
 }
 
-/// Fetches branding for `domain_id` (returns default Mailer branding if unset).
+/// Fetches branding for `domain_id` (returns default WASI Mailer branding if unset).
 pub async fn get_domain_branding(db: &dyn Database, domain_id: &str) -> Result<DomainBranding> {
     if let Some(row) = db
         .query_one(
@@ -403,7 +403,7 @@ pub async fn get_domain_branding(db: &dyn Database, domain_id: &str) -> Result<D
     }
     Ok(DomainBranding {
         domain_id: domain_id.to_owned(),
-        app_name: "Mailer".to_owned(),
+        app_name: "WASI Mailer".to_owned(),
         logo_url: None,
         accent_color: default_accent(),
     })
@@ -447,7 +447,7 @@ pub async fn create_forwarding_rule(
     now_unix: i64,
 ) -> Result<ForwardingRule> {
     if !full_scope.contains(mailbox_id) {
-        return Err(RushError::Forbidden(
+        return Err(ForgeError::Forbidden(
             "full_access permission required to manage forwarding".to_owned(),
         ));
     }
@@ -488,7 +488,7 @@ pub async fn list_forwarding_rules(
     mailbox_id: &str,
 ) -> Result<Vec<ForwardingRule>> {
     if !full_scope.contains(mailbox_id) {
-        return Err(RushError::Forbidden(
+        return Err(ForgeError::Forbidden(
             "full_access permission required to view forwarding".to_owned(),
         ));
     }

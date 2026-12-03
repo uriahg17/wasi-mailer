@@ -1,24 +1,24 @@
 [package]
-name = "mailer"
+name = "wasi-mailer"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.91"
 license = "MIT"
-description = "Clean-room pure-Rust WebAssembly webmail server built on rush"
+description = "Clean-room pure-Rust WebAssembly webmail server built on wasi-forge"
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [[bin]]
-name = "mailer-server"
+name = "wasi-mailer-server"
 path = "src/main.rs"
 required-features = ["serve"]
 
 [features]
 default = ["serve"]
-serve = ["rush/serve", "rush/native-sqlite", "dep:tokio", "dep:async-imap", "dep:futures-util", "dep:tokio-rustls", "dep:webpki-roots", "dep:reqwest", "dep:lettre"]
-workers = ["rush/workers", "dep:worker"]
-wasip2 = ["rush/wasip2"]
+serve = ["wasi-forge/serve", "wasi-forge/native-sqlite", "dep:tokio", "dep:async-imap", "dep:futures-util", "dep:tokio-rustls", "dep:webpki-roots", "dep:reqwest", "dep:lettre"]
+workers = ["wasi-forge/workers", "dep:worker"]
+wasip2 = ["wasi-forge/wasip2"]
 
 [dependencies]
 ammonia = "4"
@@ -28,7 +28,7 @@ base64 = "0.22"
 bytes = "1.11"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = { version = "0.10", features = ["serde"] }
-rush = { path = "../rush", default-features = false }
+wasi-forge = { path = "../wasi-forge", default-features = false }
 hex = "0.4"
 hmac = "0.12"
 hkdf = "0.12"

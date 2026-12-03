@@ -1,8 +1,8 @@
 //! Mailbox-scoped SQLite FTS5 full-text search.
 
-use rush::db::{Database, SqlValue};
-use rush::error::Result;
-use rush::{Page, PageRequest};
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::error::Result;
+use wasi_forge::{Page, PageRequest};
 
 use crate::access::MailboxScope;
 use crate::repo::MessageSummary;

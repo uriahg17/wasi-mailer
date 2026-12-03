@@ -1,24 +1,24 @@
-//! Milestone A end-to-end HTTP feature tests using `rush::testing::TestApp`.
+//! Milestone A end-to-end HTTP feature tests using `wasi_forge::testing::TestApp`.
 
 #![allow(missing_docs)]
 
 use std::sync::Arc;
 
 use http::StatusCode;
-use mailer::routes::{AppState, Clock, build_router};
-use mailer::schema::MIGRATIONS;
-use mailer::seed::{
+use serde_json::Value;
+use wasi_forge::auth::DEFAULT_SESSION_COOKIE;
+use wasi_forge::db::run_migrations;
+use wasi_forge::db::sqlite::SqliteDatabase;
+use wasi_forge::mail::MemoryMailTransport;
+use wasi_forge::rate_limit::MemoryRateLimiter;
+use wasi_forge::realtime::MemoryEventBus;
+use wasi_forge::storage::MemoryObjectStore;
+use wasi_forge::testing::TestApp;
+use wasi_mailer::routes::{AppState, Clock, build_router};
+use wasi_mailer::schema::MIGRATIONS;
+use wasi_mailer::seed::{
     DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL, DEMO_PASSKEY_EMAIL, DEMO_PASSWORD, seed_demo_data,
 };
-use rush::auth::DEFAULT_SESSION_COOKIE;
-use rush::db::run_migrations;
-use rush::db::sqlite::SqliteDatabase;
-use rush::mail::MemoryMailTransport;
-use rush::rate_limit::MemoryRateLimiter;
-use rush::realtime::MemoryEventBus;
-use rush::storage::MemoryObjectStore;
-use rush::testing::TestApp;
-use serde_json::Value;
 
 struct FixedClock(i64);
 
@@ -41,16 +41,16 @@ async fn setup_app() -> TestApp {
     let state = Arc::new(AppState {
         db,
         store,
-        queue: Arc::new(rush::queue::MemoryQueue::new()),
+        queue: Arc::new(wasi_forge::queue::MemoryQueue::new()),
         transport_resolver: Arc::new(MemoryMailTransport::new()),
-        provider_http: Arc::new(rush::http_client::MemoryHttpClient::new()),
+        provider_http: Arc::new(wasi_forge::http_client::MemoryHttpClient::new()),
         vapid_subject: None,
         relay_secret: None,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(FixedClock(1_764_671_000)),
         secure_cookies: false,
-        secret_key: mailer::secret_box::key_from_secret(None),
+        secret_key: wasi_mailer::secret_box::key_from_secret(None),
         allowed_origins: vec!["http://localhost:8787".to_owned()],
     });
     let router = build_router(state).ok().unwrap_or_default();
@@ -85,7 +85,7 @@ async fn auth_login_me_logout_and_passkey_sentinel() {
         .await;
     assert_eq!(passkey.status(), StatusCode::UNAUTHORIZED);
 
-    // Valid login sets rush_session cookie
+    // Valid login sets forge_session cookie
     let login = app
         .post_json(
             "/api/auth/login",
@@ -95,7 +95,7 @@ async fn auth_login_me_logout_and_passkey_sentinel() {
         .await;
     assert_eq!(login.status(), StatusCode::OK);
     let cookie = TestApp::extract_cookie(&login, DEFAULT_SESSION_COOKIE).unwrap_or_default();
-    assert!(cookie.starts_with("rush_session=sess_"));
+    assert!(cookie.starts_with("forge_session=sess_"));
 
     // /api/auth/me succeeds with cookie
     let me = app.get("/api/auth/me", &[("cookie", &cookie)]).await;

@@ -8,19 +8,19 @@ Cloudflare account before deployment.
 ## Create the resources
 
 ```sh
-npx wrangler d1 create mailer-production
-npx wrangler r2 bucket create mailer-production
-npx wrangler queues create mailer-inbound
-npx wrangler queues create mailer-inbound-dlq
-npx wrangler queues create mailer-outbound
-npx wrangler queues create mailer-outbound-dlq
-npx wrangler queues create mailer-agent
-npx wrangler queues create mailer-agent-dlq
+npx wrangler d1 create wasi-mailer-production
+npx wrangler r2 bucket create wasi-mailer-production
+npx wrangler queues create wasi-mailer-inbound
+npx wrangler queues create wasi-mailer-inbound-dlq
+npx wrangler queues create wasi-mailer-outbound
+npx wrangler queues create wasi-mailer-outbound-dlq
+npx wrangler queues create wasi-mailer-agent
+npx wrangler queues create wasi-mailer-agent-dlq
 ```
 
 Copy the D1 `database_id` into `wrangler.toml`. The D1 database name, R2
 bucket name, and queue names must match the bindings there. The
-`MAILER_RATE_LIMIT` namespace ID must be unique within the Cloudflare
+`WASI_MAILER_RATE_LIMIT` namespace ID must be unique within the Cloudflare
 account; update the clearly marked placeholder before deploying.
 Keep `workers_dev` disabled for production and configure the intended route or
 custom domain for this Worker in the target account before deployment.
@@ -40,7 +40,7 @@ npx wrangler secret put RELAY_SECRET
 npx wrangler secret put CLOUDFLARE_API_TOKEN
 ```
 
-`MAILER_STORAGE` defaults to `r2`. For an S3-compatible store, set it to `s3`
+`WASI_MAILER_STORAGE` defaults to `r2`. For an S3-compatible store, set it to `s3`
 and add `S3_ENDPOINT`, `S3_REGION`, `S3_BUCKET`, `S3_ACCESS_KEY_ID`,
 `S3_SECRET_ACCESS_KEY`, and `S3_PATH_STYLE` as secrets/vars as appropriate.
 Cloudflare API credentials can be saved per domain through the admin UI; the

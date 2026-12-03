@@ -4,14 +4,14 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use mail_parser::{HeaderValue, MessageParser, MimeHeaders};
-use rush::auth::password::{generate_opaque_token, hash_token_sha256};
-use rush::db::{Database, SqlValue};
-use rush::error::{Result, RushError};
-use rush::http_client::HttpClient;
-use rush::mail::{MailTransport, OutboundEmail};
-use rush::queue::{QueueConsumer, QueueMessage, QueueOutcome, QueueProducer};
-use rush::storage::ObjectStore;
 use serde::{Deserialize, Serialize};
+use wasi_forge::auth::password::{generate_opaque_token, hash_token_sha256};
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::error::{ForgeError, Result};
+use wasi_forge::http_client::HttpClient;
+use wasi_forge::mail::{MailTransport, OutboundEmail};
+use wasi_forge::queue::{QueueConsumer, QueueMessage, QueueOutcome, QueueProducer};
+use wasi_forge::storage::ObjectStore;
 
 use crate::general::load_general;
 use crate::outbound::{SendInput, build_outbound_mime};
@@ -53,7 +53,7 @@ pub async fn ingest_raw_email(
     now_unix: i64,
 ) -> Result<InboundJob> {
     if raw_bytes.len() > MAX_INBOUND_EMAIL_BYTES {
-        return Err(RushError::PayloadTooLarge {
+        return Err(ForgeError::PayloadTooLarge {
             max_bytes: MAX_INBOUND_EMAIL_BYTES,
         });
     }
@@ -80,7 +80,7 @@ pub async fn ingest_raw_email(
         received_at: now_unix,
     };
     let payload = serde_json::to_vec(&job)
-        .map_err(|e| RushError::Internal(format!("serialize inbound job failed: {e}")))?;
+        .map_err(|e| ForgeError::Internal(format!("serialize inbound job failed: {e}")))?;
     queue
         .enqueue(
             INBOUND_QUEUE_NAME,
@@ -537,7 +537,7 @@ pub async fn process_inbound_job_with_resolver_and_secret_and_push(
         );
     }
     let auth_results = serde_json::to_string(&auth_results).map_err(|error| {
-        RushError::Internal(format!("serialize authentication results failed: {error}"))
+        ForgeError::Internal(format!("serialize authentication results failed: {error}"))
     })?;
 
     if decision.rejected {
@@ -772,14 +772,14 @@ pub async fn process_inbound_job_with_resolver_and_secret_and_push(
         .await;
     }
     let notification_payload = serde_json::to_string(&push_payload).map_err(|error| {
-        RushError::Internal(format!("serialize realtime event failed: {error}"))
+        ForgeError::Internal(format!("serialize realtime event failed: {error}"))
     })?;
     let notification_id = job.idempotency_key.as_str();
     let insert_event = match db.dialect() {
-        rush::db::SqlDialect::Mysql => {
+        wasi_forge::db::SqlDialect::Mysql => {
             "INSERT IGNORE INTO realtime_events (id, mailbox_id, event_type, payload_json, timestamp) VALUES (?, ?, 'message.received', ?, ?)"
         }
-        rush::db::SqlDialect::Sqlite | rush::db::SqlDialect::Postgres => {
+        wasi_forge::db::SqlDialect::Sqlite | wasi_forge::db::SqlDialect::Postgres => {
             "INSERT INTO realtime_events (id, mailbox_id, event_type, payload_json, timestamp)
              VALUES (?, ?, 'message.received', ?, ?) ON CONFLICT(id) DO NOTHING"
         }
@@ -905,7 +905,7 @@ async fn send_auto_reply(
         || list_message
         || automated_sender
         || sender_address.trim().is_empty()
-        || !rush::validation::is_valid_email(sender_address)
+        || !wasi_forge::validation::is_valid_email(sender_address)
     {
         return Ok(());
     }
@@ -946,7 +946,7 @@ async fn send_auto_reply(
     let sender_hash = hash_token_sha256(&sender);
     let id = generate_opaque_token("ard")?;
     let insert_sql = match db.dialect() {
-        rush::db::SqlDialect::Mysql => {
+        wasi_forge::db::SqlDialect::Mysql => {
             "INSERT INTO auto_reply_deliveries
              (id, mailbox_id, recipient_hash, window_start, sent_at, sender_address, last_sent_at)
              VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -957,7 +957,7 @@ async fn send_auto_reply(
                sent_at = IF(last_sent_at <= ?, VALUES(sent_at), sent_at),
                last_sent_at = IF(last_sent_at <= ?, VALUES(last_sent_at), last_sent_at)"
         }
-        rush::db::SqlDialect::Sqlite | rush::db::SqlDialect::Postgres => {
+        wasi_forge::db::SqlDialect::Sqlite | wasi_forge::db::SqlDialect::Postgres => {
             "INSERT INTO auto_reply_deliveries
              (id, mailbox_id, recipient_hash, window_start, sent_at, sender_address, last_sent_at)
              VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -977,7 +977,7 @@ async fn send_auto_reply(
         SqlValue::from(sender.as_str()),
         SqlValue::from(now),
     ];
-    let threshold_params = if db.dialect() == rush::db::SqlDialect::Mysql {
+    let threshold_params = if db.dialect() == wasi_forge::db::SqlDialect::Mysql {
         5
     } else {
         1
@@ -1098,7 +1098,7 @@ impl MailTransportResolver for FixedMailTransportResolver<'_> {
         &self,
         _sender_domain: &str,
         email: OutboundEmail,
-    ) -> Result<rush::mail::SendReceipt> {
+    ) -> Result<wasi_forge::mail::SendReceipt> {
         self.0.send(email).await
     }
 }

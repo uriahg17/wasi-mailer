@@ -2,9 +2,9 @@
 
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use mailer::seed::DEMO_ALICE_EMAIL;
-use rush::db::Database;
-use rush::http_client::HttpResponse;
+use wasi_forge::db::Database;
+use wasi_forge::http_client::HttpResponse;
+use wasi_mailer::seed::DEMO_ALICE_EMAIL;
 
 #[path = "support/phase5.rs"]
 mod support;
@@ -31,10 +31,10 @@ fn routing_rules(rules: serde_json::Value) -> HttpResponse {
 fn routing_rule(id: &str, address: &str) -> serde_json::Value {
     serde_json::json!({
         "id":id,
-        "name":format!("Mailer {address}"),
+        "name":format!("WASI Mailer {address}"),
         "enabled":true,
         "matchers":[{"type":"literal","field":"to","value":address}],
-        "actions":[{"type":"worker","value":"mailer"}]
+        "actions":[{"type":"worker","value":"wasi-mailer"}]
     })
 }
 
@@ -385,7 +385,7 @@ async fn cloudflare_mailbox_alias_and_catch_all_lifecycle_syncs_mocked_rules() {
         .http
         .push_response(response(serde_json::json!({
             "success":true,
-            "result":{"id":"catch_all","enabled":true,"actions":[{"type":"worker","value":"mailer"}]}
+            "result":{"id":"catch_all","enabled":true,"actions":[{"type":"worker","value":"wasi-mailer"}]}
         })))
         .expect("catch-all enable");
     let catch_all = harness
@@ -421,7 +421,7 @@ async fn cloudflare_mailbox_alias_and_catch_all_lifecycle_syncs_mocked_rules() {
         .http
         .push_response(response(serde_json::json!({
             "success":true,
-            "result":{"id":"catch_all","enabled":false,"actions":[{"type":"worker","value":"mailer"}]}
+            "result":{"id":"catch_all","enabled":false,"actions":[{"type":"worker","value":"wasi-mailer"}]}
         })))
         .expect("catch-all disable");
     let body = Bytes::from(
@@ -465,7 +465,7 @@ async fn cloudflare_mailbox_alias_and_catch_all_lifecycle_syncs_mocked_rules() {
             .db
             .query_one(
                 "SELECT id FROM mailboxes WHERE id = ?",
-                &[rush::db::SqlValue::from(mailbox_id)],
+                &[wasi_forge::db::SqlValue::from(mailbox_id)],
             )
             .await
             .expect("deleted mailbox query")

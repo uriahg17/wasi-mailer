@@ -2,10 +2,10 @@
 
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use mailer::scheduler::run_scheduled;
-use mailer::seed::DEMO_ALICE_EMAIL;
-use rush::db::{Database, SqlValue};
 use sha2::Digest;
+use wasi_forge::db::{Database, SqlValue};
+use wasi_mailer::scheduler::run_scheduled;
+use wasi_mailer::seed::DEMO_ALICE_EMAIL;
 
 #[path = "support/phase5.rs"]
 mod support;
@@ -61,14 +61,14 @@ async fn blocked_contact_sender_is_filed_in_spam() {
         .await
         .expect("store inbound email");
     let now = harness.state.clock.now_unix();
-    let job = mailer::inbound::InboundJob {
+    let job = wasi_mailer::inbound::InboundJob {
         idempotency_key: "blocked-sender-test".to_owned(),
         envelope_from: "blocked@outside.test".to_owned(),
         envelope_to: DEMO_ALICE_EMAIL.to_owned(),
         raw_storage_key: key.to_owned(),
         received_at: now,
     };
-    mailer::inbound::process_inbound_job_with_resolver_and_secret(
+    wasi_mailer::inbound::process_inbound_job_with_resolver_and_secret(
         harness.db.as_ref(),
         harness.state.store.as_ref(),
         &job,
@@ -128,14 +128,14 @@ async fn inbound_sender_is_auto_upserted_with_contact_timestamp() {
         .await
         .expect("store inbound message");
     let now = harness.state.clock.now_unix();
-    let job = mailer::inbound::InboundJob {
+    let job = wasi_mailer::inbound::InboundJob {
         idempotency_key: "auto-contact-inbound".to_owned(),
         envelope_from: "new-sender@outside.test".to_owned(),
         envelope_to: DEMO_ALICE_EMAIL.to_owned(),
         raw_storage_key: key.to_owned(),
         received_at: now,
     };
-    mailer::inbound::process_inbound_job_with_resolver_and_secret(
+    wasi_mailer::inbound::process_inbound_job_with_resolver_and_secret(
         harness.db.as_ref(),
         harness.state.store.as_ref(),
         &job,
@@ -225,7 +225,7 @@ async fn outbound_recipients_are_upserted_and_recent_emails_are_real_messages() 
 async fn contact_avatar_upload_is_private_and_served_as_an_image() {
     let harness = support::setup().await;
     let alice = support::login(&harness.app, DEMO_ALICE_EMAIL).await;
-    let bob = support::login(&harness.app, mailer::seed::DEMO_BOB_EMAIL).await;
+    let bob = support::login(&harness.app, wasi_mailer::seed::DEMO_BOB_EMAIL).await;
     let created = harness
         .app
         .post_json(
@@ -322,14 +322,17 @@ async fn templates_are_user_scoped_crud_and_html_is_sanitized() {
         .expect("Alice exists")
         .text("id")
         .expect("Alice id");
-    let actor = mailer::repo::find_user_by_id(harness.db.as_ref(), &user_id)
+    let actor = wasi_mailer::repo::find_user_by_id(harness.db.as_ref(), &user_id)
         .await
         .expect("user lookup")
         .expect("Alice is active");
-    let backup =
-        mailer::backup::export_backup(harness.db.as_ref(), &actor, harness.state.clock.now_unix())
-            .await
-            .expect("backup export");
+    let backup = wasi_mailer::backup::export_backup(
+        harness.db.as_ref(),
+        &actor,
+        harness.state.clock.now_unix(),
+    )
+    .await
+    .expect("backup export");
     let templates = backup
         .additional_tables
         .iter()
@@ -811,14 +814,14 @@ async fn inbound_reply_in_same_thread_clears_follow_up() {
         .expect("store inbound reply");
 
     let now = harness.state.clock.now_unix() + 30;
-    let job = mailer::inbound::InboundJob {
+    let job = wasi_mailer::inbound::InboundJob {
         idempotency_key: format!("same-thread-reply-{id}"),
         envelope_from: "reply@outside.test".to_owned(),
         envelope_to: DEMO_ALICE_EMAIL.to_owned(),
         raw_storage_key,
         received_at: now,
     };
-    mailer::inbound::process_inbound_job_with_resolver_and_secret(
+    wasi_mailer::inbound::process_inbound_job_with_resolver_and_secret(
         harness.db.as_ref(),
         harness.state.store.as_ref(),
         &job,

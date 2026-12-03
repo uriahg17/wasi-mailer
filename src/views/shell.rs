@@ -45,7 +45,7 @@ fn app_name(branding: Option<&DomainBranding>) -> &str {
     branding
         .map(|b| b.app_name.as_str())
         .filter(|s| !s.trim().is_empty())
-        .unwrap_or("Mailer")
+        .unwrap_or("WASI Mailer")
 }
 
 fn brand_mark_html(branding: Option<&DomainBranding>) -> String {

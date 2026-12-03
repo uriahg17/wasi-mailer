@@ -6,19 +6,19 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use http::{Method, StatusCode};
-use mailer::inbound::{InboundJob, process_inbound_job};
-use mailer::routes::{AppState, Clock, build_router};
-use mailer::schema::MIGRATIONS;
-use mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL, DEMO_PASSWORD, seed_demo_data};
-use rush::auth::DEFAULT_SESSION_COOKIE;
-use rush::db::sqlite::SqliteDatabase;
-use rush::db::{Database, run_migrations};
-use rush::mail::MemoryMailTransport;
-use rush::queue::{MemoryQueue, QueueOutcome};
-use rush::rate_limit::MemoryRateLimiter;
-use rush::realtime::MemoryEventBus;
-use rush::storage::{MemoryObjectStore, ObjectStore};
-use rush::testing::TestApp;
+use wasi_forge::auth::DEFAULT_SESSION_COOKIE;
+use wasi_forge::db::sqlite::SqliteDatabase;
+use wasi_forge::db::{Database, run_migrations};
+use wasi_forge::mail::MemoryMailTransport;
+use wasi_forge::queue::{MemoryQueue, QueueOutcome};
+use wasi_forge::rate_limit::MemoryRateLimiter;
+use wasi_forge::realtime::MemoryEventBus;
+use wasi_forge::storage::{MemoryObjectStore, ObjectStore};
+use wasi_forge::testing::TestApp;
+use wasi_mailer::inbound::{InboundJob, process_inbound_job};
+use wasi_mailer::routes::{AppState, Clock, build_router};
+use wasi_mailer::schema::MIGRATIONS;
+use wasi_mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL, DEMO_PASSWORD, seed_demo_data};
 
 struct FixedClock;
 impl Clock for FixedClock {
@@ -45,14 +45,14 @@ async fn setup() -> (TestApp, Arc<SqliteDatabase>, Arc<MemoryObjectStore>) {
         store: store.clone(),
         queue: Arc::new(MemoryQueue::new()),
         transport_resolver: Arc::new(MemoryMailTransport::new()),
-        provider_http: Arc::new(rush::http_client::MemoryHttpClient::new()),
+        provider_http: Arc::new(wasi_forge::http_client::MemoryHttpClient::new()),
         vapid_subject: None,
         relay_secret: None,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::default()),
         clock: Arc::new(FixedClock),
         secure_cookies: false,
-        secret_key: mailer::secret_box::key_from_secret(None),
+        secret_key: wasi_mailer::secret_box::key_from_secret(None),
         allowed_origins: vec!["http://localhost:8787".to_owned()],
     });
     (
@@ -439,7 +439,7 @@ async fn admin_api_keys_enforce_scopes_update_last_used_and_revoke() {
     let last_used = db
         .query_one(
             "SELECT last_used_at FROM admin_api_keys WHERE id = ?",
-            &[rush::db::SqlValue::from(id)],
+            &[wasi_forge::db::SqlValue::from(id)],
         )
         .await
         .expect("admin API key last-used query")
@@ -518,7 +518,7 @@ async fn backup_settings_lifecycle_dry_run_restore_and_schedule() {
         )
         .await;
     assert_eq!(created.status(), StatusCode::CREATED);
-    let created: mailer::backup::BackupJob =
+    let created: wasi_mailer::backup::BackupJob =
         serde_json::from_slice(created.body()).expect("created backup job");
     assert!(created.storage_key.starts_with("backups/"));
     let object = store
@@ -526,7 +526,7 @@ async fn backup_settings_lifecycle_dry_run_restore_and_schedule() {
         .await
         .expect("backup object lookup")
         .expect("backup object");
-    let document: mailer::backup::BackupDocument =
+    let document: wasi_mailer::backup::BackupDocument =
         serde_json::from_slice(&object.bytes).expect("backup document");
     let preview = app
         .post_json(
@@ -549,7 +549,7 @@ async fn backup_settings_lifecycle_dry_run_restore_and_schedule() {
         )
         .await;
     assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let document: mailer::backup::BackupDocument =
+    let document: wasi_mailer::backup::BackupDocument =
         serde_json::from_slice(&object.bytes).expect("backup document reload");
     let restored = app
         .post_json(
@@ -567,15 +567,21 @@ async fn backup_settings_lifecycle_dry_run_restore_and_schedule() {
         .await;
     assert_eq!(downloaded.status(), StatusCode::OK);
     assert_eq!(downloaded.body(), object.bytes.as_ref());
-    let second =
-        mailer::backup::run_scheduled_backup(db.as_ref(), store.as_ref(), 1_764_700_000 + 86_400)
-            .await
-            .expect("scheduled backup result");
+    let second = wasi_mailer::backup::run_scheduled_backup(
+        db.as_ref(),
+        store.as_ref(),
+        1_764_700_000 + 86_400,
+    )
+    .await
+    .expect("scheduled backup result");
     assert!(second.is_some());
-    let same_day =
-        mailer::backup::run_scheduled_backup(db.as_ref(), store.as_ref(), 1_764_700_000 + 86_401)
-            .await
-            .expect("duplicate scheduled run");
+    let same_day = wasi_mailer::backup::run_scheduled_backup(
+        db.as_ref(),
+        store.as_ref(),
+        1_764_700_000 + 86_401,
+    )
+    .await
+    .expect("duplicate scheduled run");
     assert!(same_day.is_none());
     let listed = app.get("/api/admin/backups", &[("cookie", &admin)]).await;
     let listed: serde_json::Value = serde_json::from_slice(listed.body()).expect("backup list");
@@ -803,7 +809,7 @@ async fn account_admin_lifecycle_is_scoped_audited_and_seeds_timezone() {
     let prefs = db
         .query_one(
             "SELECT prefs_json FROM user_preferences WHERE user_id = ?",
-            &[rush::db::SqlValue::from(id)],
+            &[wasi_forge::db::SqlValue::from(id)],
         )
         .await
         .expect("preferences query")
@@ -887,7 +893,7 @@ async fn account_admin_lifecycle_is_scoped_audited_and_seeds_timezone() {
     assert!(
         db.query_one(
             "SELECT id FROM sessions WHERE user_id = ?",
-            &[rush::db::SqlValue::from(id)],
+            &[wasi_forge::db::SqlValue::from(id)],
         )
         .await
         .expect("session query")
@@ -1088,7 +1094,7 @@ async fn mailbox_admin_requires_typed_delete_and_audits_mutations() {
     let initial_folders = db
         .query_one(
             "SELECT COUNT(*) AS count FROM folders WHERE mailbox_id = ? AND slug = 'inbox'",
-            &[rush::db::SqlValue::from(id)],
+            &[wasi_forge::db::SqlValue::from(id)],
         )
         .await
         .expect("new mailbox folder query")
@@ -1179,7 +1185,7 @@ async fn mailbox_admin_requires_typed_delete_and_audits_mutations() {
     let sharing = db
         .query_one(
             "SELECT is_shared FROM mailboxes WHERE id = ?",
-            &[rush::db::SqlValue::from(id)],
+            &[wasi_forge::db::SqlValue::from(id)],
         )
         .await
         .expect("mailbox sharing query")
@@ -1206,7 +1212,7 @@ async fn mailbox_admin_requires_typed_delete_and_audits_mutations() {
     assert!(
         db.query_one(
             "SELECT id FROM mailboxes WHERE id = ?",
-            &[rush::db::SqlValue::from(id)],
+            &[wasi_forge::db::SqlValue::from(id)],
         )
         .await
         .expect("mailbox query")
@@ -1503,7 +1509,7 @@ async fn routing_reject_exact_alias_and_catch_all_phases_are_ordered() {
         let stored = db
             .query_one(
                 "SELECT mailbox_id FROM messages WHERE rfc_message_id = ?",
-                &[rush::db::SqlValue::from(format!("<{message_id}>"))],
+                &[wasi_forge::db::SqlValue::from(format!("<{message_id}>"))],
             )
             .await
             .expect("inbound result query")
@@ -1538,7 +1544,7 @@ async fn routing_reject_exact_alias_and_catch_all_phases_are_ordered() {
     let event = db
         .query_one(
             "SELECT status, last_error FROM inbound_events WHERE idempotency_key = ?",
-            &[rush::db::SqlValue::from("route-forward-intent")],
+            &[wasi_forge::db::SqlValue::from("route-forward-intent")],
         )
         .await
         .expect("forward event query")
@@ -1595,7 +1601,7 @@ async fn routing_reject_exact_alias_and_catch_all_phases_are_ordered() {
     let rejected = db
         .query_one(
             "SELECT status FROM inbound_events WHERE idempotency_key = ?",
-            &[rush::db::SqlValue::from("route-rejected-event")],
+            &[wasi_forge::db::SqlValue::from("route-rejected-event")],
         )
         .await
         .expect("rejected event query")
@@ -1693,7 +1699,7 @@ async fn spam_policy_lists_and_feedback_are_admin_controlled() {
     let folder = db
         .query_one(
             "SELECT slug FROM folders WHERE id = ?",
-            &[rush::db::SqlValue::from(
+            &[wasi_forge::db::SqlValue::from(
                 message.text("folder_id").expect("folder id"),
             )],
         )
@@ -1715,7 +1721,7 @@ async fn spam_policy_lists_and_feedback_are_admin_controlled() {
     let trained = db
         .query_one(
             "SELECT label FROM spam_training WHERE message_id = ?",
-            &[rush::db::SqlValue::from(message_id.as_str())],
+            &[wasi_forge::db::SqlValue::from(message_id.as_str())],
         )
         .await
         .expect("training query")

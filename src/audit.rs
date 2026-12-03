@@ -1,9 +1,9 @@
 //! Best-effort audit event recording for security-relevant actions.
 
-use rush::auth::password::generate_opaque_token;
-use rush::db::{Database, SqlValue};
-use rush::error::Result;
 use serde_json::Value;
+use wasi_forge::auth::password::generate_opaque_token;
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::error::Result;
 
 /// Records an audit event without allowing storage failures to fail the request.
 pub async fn record(

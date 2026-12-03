@@ -1,4 +1,3 @@
 /target
 **/target
-/.mailer-data
-/.mailer-data*
+/.wasi-mailer-data*

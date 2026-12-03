@@ -1,12 +1,12 @@
 //! Typed domain models and `MailboxScope`-enforced database queries.
 
-use rush::db::{Database, SqlValue};
 use std::collections::BTreeMap;
+use wasi_forge::db::{Database, SqlValue};
 
-use rush::auth::password::generate_opaque_token;
-use rush::error::{Result, RushError};
-use rush::{Page, PageRequest};
 use serde::Serialize;
+use wasi_forge::auth::password::generate_opaque_token;
+use wasi_forge::error::{ForgeError, Result};
+use wasi_forge::{Page, PageRequest};
 
 use crate::access::{MailboxScope, UserRole};
 use crate::sanitize::sanitize_email_html_report;
@@ -348,7 +348,7 @@ pub async fn list_messages(
     let scoped_ids: Vec<&str> = match mailbox_id {
         Some(requested) => {
             if !scope.contains(requested) {
-                return Err(RushError::NotFound("mailbox not found".to_owned()));
+                return Err(ForgeError::NotFound("mailbox not found".to_owned()));
             }
             vec![requested]
         }
@@ -502,7 +502,7 @@ pub async fn message_counts(
     let mailbox_ids: Vec<&str> = match mailbox_id {
         Some(mailbox_id) => {
             if !scope.contains(mailbox_id) {
-                return Err(RushError::NotFound("mailbox not found".to_owned()));
+                return Err(ForgeError::NotFound("mailbox not found".to_owned()));
             }
             vec![mailbox_id]
         }
@@ -584,7 +584,7 @@ pub async fn list_messages_by_folder(
     let scoped_ids: Vec<&str> = match mailbox_id {
         Some(requested) => {
             if !scope.contains(requested) {
-                return Err(RushError::Forbidden("mailbox access denied".to_owned()));
+                return Err(ForgeError::Forbidden("mailbox access denied".to_owned()));
             }
             vec![requested]
         }

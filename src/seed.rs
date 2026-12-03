@@ -1,10 +1,10 @@
 //! Demo fixtures for local development and feature tests.
 
 use bytes::Bytes;
-use rush::auth::password::{PASSKEY_ONLY_SENTINEL, hash_password};
-use rush::db::{Database, SqlValue};
-use rush::error::Result;
-use rush::storage::ObjectStore;
+use wasi_forge::auth::password::{PASSKEY_ONLY_SENTINEL, hash_password};
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::error::Result;
+use wasi_forge::storage::ObjectStore;
 
 /// Demo admin email seeded by [`seed_demo_data`].
 pub const DEMO_ALICE_EMAIL: &str = "alice@example.test";
@@ -194,7 +194,7 @@ pub async fn seed_demo_data(db: &dyn Database, store: &dyn ObjectStore) -> Resul
          VALUES
             ('msg_alice_2', 'mb_alice', 'fld_mb_alice_archive', 'thr_3', '<m3@example.test>',
              'Alice Chen', 'alice@example.test', 'alice@example.test',
-             'Welcome to mailer',
+             'Welcome to WASI Mailer',
              'Clean-room Rust WebAssembly webmail.',
              'Clean-room Rust WebAssembly webmail.',
              NULL,
@@ -205,7 +205,7 @@ pub async fn seed_demo_data(db: &dyn Database, store: &dyn ObjectStore) -> Resul
 
     // Sample attachment in Alice's private message
     let att_bytes =
-        Bytes::from_static(b"mailer Milestone A checklist\n- D1/SQLite\n- R2/FS\n- ammonia\n");
+        Bytes::from_static(b"WASI Mailer Milestone A checklist\n- D1/SQLite\n- R2/FS\n- ammonia\n");
     let storage_key = "attachments/mb_alice/msg_alice_1/checklist.txt";
     store
         .put(
@@ -232,7 +232,7 @@ pub async fn seed_demo_data(db: &dyn Database, store: &dyn ObjectStore) -> Resul
 }
 
 async fn seed_mail_view_demo_data(db: &dyn Database, store: &dyn ObjectStore) -> Result<()> {
-    let now = if std::env::var_os("MAILER_REALISTIC_SEED").is_some() {
+    let now = if std::env::var_os("WASI_MAILER_REALISTIC_SEED").is_some() {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |duration| {
@@ -272,7 +272,9 @@ async fn seed_mail_view_demo_data(db: &dyn Database, store: &dyn ObjectStore) ->
             &[],
         )
         .await?
-        .ok_or_else(|| rush::error::RushError::Internal("Alice inbox folder missing".to_owned()))?
+        .ok_or_else(|| {
+            wasi_forge::error::ForgeError::Internal("Alice inbox folder missing".to_owned())
+        })?
         .text("id")?;
     let spam = db
         .query_one(
@@ -280,7 +282,9 @@ async fn seed_mail_view_demo_data(db: &dyn Database, store: &dyn ObjectStore) ->
             &[],
         )
         .await?
-        .ok_or_else(|| rush::error::RushError::Internal("Alice spam folder missing".to_owned()))?
+        .ok_or_else(|| {
+            wasi_forge::error::ForgeError::Internal("Alice spam folder missing".to_owned())
+        })?
         .text("id")?;
     let receipts = db
         .query_one(
@@ -289,7 +293,7 @@ async fn seed_mail_view_demo_data(db: &dyn Database, store: &dyn ObjectStore) ->
         )
         .await?
         .ok_or_else(|| {
-            rush::error::RushError::Internal("Alice Receipts folder missing".to_owned())
+            wasi_forge::error::ForgeError::Internal("Alice Receipts folder missing".to_owned())
         })?
         .text("id")?;
 
@@ -382,7 +386,7 @@ async fn seed_mail_view_demo_data(db: &dyn Database, store: &dyn ObjectStore) ->
         )
         .await?;
     }
-    if std::env::var_os("MAILER_REALISTIC_SEED").is_some() {
+    if std::env::var_os("WASI_MAILER_REALISTIC_SEED").is_some() {
         for (id, sender, subject, thread, read) in [
             (
                 "msg_seed_01",
@@ -512,7 +516,7 @@ async fn seed_mail_view_demo_data(db: &dyn Database, store: &dyn ObjectStore) ->
             )
             .await?
             .ok_or_else(|| {
-                rush::error::RushError::Internal("Alice Sent folder missing".to_owned())
+                wasi_forge::error::ForgeError::Internal("Alice Sent folder missing".to_owned())
             })?
             .text("id")?;
         let drafts = db
@@ -522,7 +526,7 @@ async fn seed_mail_view_demo_data(db: &dyn Database, store: &dyn ObjectStore) ->
             )
             .await?
             .ok_or_else(|| {
-                rush::error::RushError::Internal("Alice Drafts folder missing".to_owned())
+                wasi_forge::error::ForgeError::Internal("Alice Drafts folder missing".to_owned())
             })?
             .text("id")?;
         let scheduled = db
@@ -532,7 +536,7 @@ async fn seed_mail_view_demo_data(db: &dyn Database, store: &dyn ObjectStore) ->
             )
             .await?
             .ok_or_else(|| {
-                rush::error::RushError::Internal("Alice Scheduled folder missing".to_owned())
+                wasi_forge::error::ForgeError::Internal("Alice Scheduled folder missing".to_owned())
             })?
             .text("id")?;
         for (id, folder, sender, recipient, subject, body) in [
@@ -792,7 +796,7 @@ pub async fn seed_workspace_demo_data(db: &dyn Database, store: &dyn ObjectStore
             "drv_demo_1",
             "release-notes.md",
             "text/markdown; charset=utf-8",
-            b"# mailer v0.1 Release Notes\n\n- Pure-Rust WebAssembly webmail on rush\n- Warm Alabaster & Deep Teal Light/Dark theme\n- Cmd+K Account Switcher & Cmd+F / Cmd+Shift+F Search\n- Privacy-first opt-in remote images & Lightbox previews\n",
+            b"# WASI Mailer v0.1 Release Notes\n\n- Pure-Rust WebAssembly webmail on wasi-forge\n- Warm Alabaster & Deep Teal Light/Dark theme\n- Cmd+K Account Switcher & Cmd+F / Cmd+Shift+F Search\n- Privacy-first opt-in remote images & Lightbox previews\n",
         ),
         (
             "drv_demo_2",
@@ -804,7 +808,7 @@ pub async fn seed_workspace_demo_data(db: &dyn Database, store: &dyn ObjectStore
             "drv_demo_3",
             "runtime-config.json",
             "application/json",
-            b"{\n  \"app\": \"mailer\",\n  \"runtime\": [\"serve\", \"workers\", \"wasip2\"],\n  \"privacy\": { \"blockRemoteImages\": true, \"inlineSafeMimeOnly\": true }\n}\n",
+            b"{\n  \"app\": \"wasi-mailer\",\n  \"runtime\": [\"serve\", \"workers\", \"wasip2\"],\n  \"privacy\": { \"blockRemoteImages\": true, \"inlineSafeMimeOnly\": true }\n}\n",
         ),
         ("drv_demo_4", "brand-swatch.png", "image/png", TEAL_PNG),
     ];

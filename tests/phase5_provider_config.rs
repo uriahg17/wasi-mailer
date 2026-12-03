@@ -4,11 +4,11 @@
 
 use bytes::Bytes;
 use http::StatusCode;
-use mailer::providers::MailTransportResolver;
-use mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
-use rush::db::Database;
-use rush::http_client::HttpResponse;
-use rush::mail::OutboundEmail;
+use wasi_forge::db::Database;
+use wasi_forge::http_client::HttpResponse;
+use wasi_forge::mail::OutboundEmail;
+use wasi_mailer::providers::MailTransportResolver;
+use wasi_mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
 
 #[path = "support/phase5.rs"]
 mod support;
@@ -80,7 +80,8 @@ async fn provider_config_is_encrypted_masked_audited_and_used_by_resolver() {
         .expect("provider state row");
     let encrypted = saved.text("state_box").expect("encrypted state");
     assert!(!encrypted.contains("resend-api-key-secret"));
-    let decrypted = mailer::secret_box::decrypt(&harness.secret_key, &encrypted).expect("decrypt");
+    let decrypted =
+        wasi_mailer::secret_box::decrypt(&harness.secret_key, &encrypted).expect("decrypt");
     assert!(decrypted.contains("resend-api-key-secret"));
     let audit = harness
         .db
@@ -124,7 +125,7 @@ async fn provider_config_is_encrypted_masked_audited_and_used_by_resolver() {
     assert_eq!(requests.len(), 1);
     assert_eq!(
         requests[0].url,
-        mailer::providers::ResendMailTransport::DEFAULT_ENDPOINT
+        wasi_mailer::providers::ResendMailTransport::DEFAULT_ENDPOINT
     );
     assert!(
         requests[0]

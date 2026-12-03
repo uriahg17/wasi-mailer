@@ -4,10 +4,10 @@ use aes_gcm::aead::{Aead, KeyInit};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD_NO_PAD;
-use rush::auth::password::generate_opaque_token;
-use rush::error::{Result, RushError};
 use sha2::{Digest, Sha256};
 use std::sync::Once;
+use wasi_forge::auth::password::generate_opaque_token;
+use wasi_forge::error::{ForgeError, Result};
 
 // Keep the old project name in this derivation so existing encrypted demo data remains decryptable.
 const DEVELOPMENT_SECRET: &str = "mail-gol-development-secret-change-before-deployment";
@@ -17,7 +17,7 @@ static DEVELOPMENT_KEY_WARNING: Once = Once::new();
 pub fn key_from_secret(secret: Option<&str>) -> [u8; 32] {
     let Some(secret) = secret.filter(|value| !value.is_empty()) else {
         DEVELOPMENT_KEY_WARNING.call_once(|| {
-            tracing::warn!("MAILER_APP_SECRET is unset; using a fixed development key");
+            tracing::warn!("WASI_MAILER_APP_SECRET is unset; using a fixed development key");
         });
         return Sha256::digest(DEVELOPMENT_SECRET.as_bytes()).into();
     };
@@ -28,13 +28,13 @@ pub fn key_from_secret(secret: Option<&str>) -> [u8; 32] {
 pub fn encrypt(key: &[u8; 32], plaintext: &str) -> Result<String> {
     let token = generate_opaque_token("nonce")?;
     let nonce_bytes = hex::decode(&token[6..30])
-        .map_err(|error| RushError::Internal(format!("nonce decoding failed: {error}")))?;
+        .map_err(|error| ForgeError::Internal(format!("nonce decoding failed: {error}")))?;
     let nonce = Nonce::from_slice(&nonce_bytes);
     let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|_| RushError::Internal("invalid AES-256-GCM key".to_owned()))?;
+        .map_err(|_| ForgeError::Internal("invalid AES-256-GCM key".to_owned()))?;
     let ciphertext = cipher
         .encrypt(nonce, plaintext.as_bytes())
-        .map_err(|_| RushError::Internal("secret encryption failed".to_owned()))?;
+        .map_err(|_| ForgeError::Internal("secret encryption failed".to_owned()))?;
     Ok(format!(
         "v1:{}:{}",
         STANDARD_NO_PAD.encode(nonce_bytes),
@@ -48,29 +48,29 @@ pub fn decrypt(key: &[u8; 32], value: &str) -> Result<String> {
     let (Some("v1"), Some(encoded_nonce), Some(encoded_ciphertext), None) =
         (parts.next(), parts.next(), parts.next(), parts.next())
     else {
-        return Err(RushError::BadRequest(
+        return Err(ForgeError::BadRequest(
             "unsupported encrypted secret format".to_owned(),
         ));
     };
     let nonce_bytes = STANDARD_NO_PAD
         .decode(encoded_nonce)
-        .map_err(|_| RushError::BadRequest("invalid encrypted secret nonce".to_owned()))?;
+        .map_err(|_| ForgeError::BadRequest("invalid encrypted secret nonce".to_owned()))?;
     if nonce_bytes.len() != 12 {
-        return Err(RushError::BadRequest(
+        return Err(ForgeError::BadRequest(
             "invalid encrypted secret nonce length".to_owned(),
         ));
     }
     let ciphertext = STANDARD_NO_PAD
         .decode(encoded_ciphertext)
-        .map_err(|_| RushError::BadRequest("invalid encrypted secret ciphertext".to_owned()))?;
+        .map_err(|_| ForgeError::BadRequest("invalid encrypted secret ciphertext".to_owned()))?;
     let nonce = Nonce::from_slice(&nonce_bytes);
     let cipher = Aes256Gcm::new_from_slice(key)
-        .map_err(|_| RushError::Internal("invalid AES-256-GCM key".to_owned()))?;
+        .map_err(|_| ForgeError::Internal("invalid AES-256-GCM key".to_owned()))?;
     let plaintext = cipher
         .decrypt(nonce, ciphertext.as_ref())
-        .map_err(|_| RushError::BadRequest("encrypted secret authentication failed".to_owned()))?;
+        .map_err(|_| ForgeError::BadRequest("encrypted secret authentication failed".to_owned()))?;
     String::from_utf8(plaintext)
-        .map_err(|_| RushError::BadRequest("encrypted secret is not UTF-8".to_owned()))
+        .map_err(|_| ForgeError::BadRequest("encrypted secret is not UTF-8".to_owned()))
 }
 
 #[cfg(test)]

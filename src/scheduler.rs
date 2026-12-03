@@ -1,7 +1,7 @@
 //! Shared scheduled work for native Tokio and Cloudflare Workers cron events.
 
-use rush::db::{Database, SqlValue};
-use rush::error::{Result, RushError};
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::error::{ForgeError, Result};
 
 #[cfg(target_arch = "wasm32")]
 use bytes::Bytes;
@@ -129,7 +129,7 @@ pub async fn run_scheduled(state: &AppState, now: i64, cron: &str) -> Result<Sch
                         .enqueue(
                             "outbound",
                             Bytes::from(serde_json::to_vec(&payload).map_err(|error| {
-                                RushError::Internal(format!("serialize import retry: {error}"))
+                                ForgeError::Internal(format!("serialize import retry: {error}"))
                             })?),
                             None,
                         )
@@ -173,7 +173,7 @@ pub async fn run_scheduled(state: &AppState, now: i64, cron: &str) -> Result<Sch
                 );
         }
         _ => {
-            return Err(RushError::BadRequest(
+            return Err(ForgeError::BadRequest(
                 "unsupported scheduled cron expression".to_owned(),
             ));
         }
@@ -228,7 +228,7 @@ async fn dispatch_due_calendar_reminders(state: &AppState, now: i64) -> Result<u
         if claimed == 0 {
             continue;
         }
-        let notification = rush::realtime::RealtimeEvent {
+        let notification = wasi_forge::realtime::RealtimeEvent {
             topic: format!("mailbox:{mailbox_id}"),
             event_type: "calendar.reminder".to_owned(),
             payload: serde_json::json!({
@@ -276,7 +276,7 @@ async fn dispatch_due_calendar_reminders(state: &AppState, now: i64) -> Result<u
 
 async fn purge_expired_spam(
     db: &dyn Database,
-    store: &dyn rush::storage::ObjectStore,
+    store: &dyn wasi_forge::storage::ObjectStore,
     now: i64,
 ) -> Result<u64> {
     let cutoff = now.saturating_sub(30 * 86_400);
@@ -324,7 +324,7 @@ async fn purge_expired_spam(
 
 async fn remove_expired_raw_eml(
     db: &dyn Database,
-    store: &dyn rush::storage::ObjectStore,
+    store: &dyn wasi_forge::storage::ObjectStore,
     now: i64,
 ) -> Result<u64> {
     let cutoff = now.saturating_sub(30 * 86_400);

@@ -1,9 +1,9 @@
 //! Mailbox access-control lattice and role authorization.
 
-use rush::authz::{Decision, Policy};
-use rush::db::{Database, SqlValue};
-use rush::error::{Result, RushError};
 use serde::{Deserialize, Serialize};
+use wasi_forge::authz::{Decision, Policy};
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::error::{ForgeError, Result};
 
 /// Application user role (no paid-tier or license gates).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,7 +145,7 @@ impl Policy<UserRole, (), ()> for AdminPolicy {
 
 /// Enforces that `role` is [`UserRole::Admin`].
 pub fn require_admin(role: UserRole) -> Result<()> {
-    rush::authz::require(&AdminPolicy, &role, &(), &())
+    wasi_forge::authz::require(&AdminPolicy, &role, &(), &())
 }
 
 /// Enforces that `scope` contains `mailbox_id`, otherwise returns `403 Forbidden`.
@@ -153,6 +153,6 @@ pub fn require_mailbox_in_scope(scope: &MailboxScope, mailbox_id: &str) -> Resul
     if scope.contains(mailbox_id) {
         Ok(())
     } else {
-        Err(RushError::Forbidden("mailbox access denied".to_owned()))
+        Err(ForgeError::Forbidden("mailbox access denied".to_owned()))
     }
 }

@@ -1,8 +1,8 @@
 #![allow(missing_docs)]
 
 use http::StatusCode;
-use mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
-use rush::testing::TestApp;
+use wasi_forge::testing::TestApp;
+use wasi_mailer::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
 
 #[path = "support/phase5.rs"]
 mod support;

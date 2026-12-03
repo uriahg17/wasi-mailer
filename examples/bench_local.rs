@@ -1,4 +1,4 @@
-//! Reproducible local release benchmark suite for `mailer` (Milestones A–C).
+//! Reproducible local release benchmark suite for WASI Mailer (Milestones A–C).
 //!
 //! Run with: `cargo run --release --example bench_local`
 
@@ -8,22 +8,22 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use bytes::Bytes;
-use mailer::inbound::{InboundConsumer, ingest_raw_email};
-use mailer::outbound::{SendInput, build_outbound_mime};
-use mailer::providers::MailTransportResolver;
-use mailer::routes::{AppState, Clock, build_router};
-use mailer::sanitize::sanitize_email_html;
-use mailer::schema::MIGRATIONS;
-use mailer::seed::{DEMO_ALICE_EMAIL, DEMO_PASSWORD, seed_demo_data};
-use rush::auth::DEFAULT_SESSION_COOKIE;
-use rush::db::sqlite::SqliteDatabase;
-use rush::db::{Database, run_migrations};
-use rush::mail::MemoryMailTransport;
-use rush::queue::MemoryQueue;
-use rush::rate_limit::MemoryRateLimiter;
-use rush::realtime::MemoryEventBus;
-use rush::storage::{MemoryObjectStore, ObjectStore};
-use rush::testing::TestApp;
+use wasi_forge::auth::DEFAULT_SESSION_COOKIE;
+use wasi_forge::db::sqlite::SqliteDatabase;
+use wasi_forge::db::{Database, run_migrations};
+use wasi_forge::mail::MemoryMailTransport;
+use wasi_forge::queue::MemoryQueue;
+use wasi_forge::rate_limit::MemoryRateLimiter;
+use wasi_forge::realtime::MemoryEventBus;
+use wasi_forge::storage::{MemoryObjectStore, ObjectStore};
+use wasi_forge::testing::TestApp;
+use wasi_mailer::inbound::{InboundConsumer, ingest_raw_email};
+use wasi_mailer::outbound::{SendInput, build_outbound_mime};
+use wasi_mailer::providers::MailTransportResolver;
+use wasi_mailer::routes::{AppState, Clock, build_router};
+use wasi_mailer::sanitize::sanitize_email_html;
+use wasi_mailer::schema::MIGRATIONS;
+use wasi_mailer::seed::{DEMO_ALICE_EMAIL, DEMO_PASSWORD, seed_demo_data};
 
 struct FixedClock(i64);
 impl Clock for FixedClock {
@@ -58,9 +58,9 @@ async fn main() {
     let state = Arc::new(AppState {
         db: Arc::clone(&db) as Arc<dyn Database>,
         store: Arc::clone(&store) as Arc<dyn ObjectStore>,
-        queue: Arc::new(rush::queue::MemoryQueue::new()),
+        queue: Arc::new(wasi_forge::queue::MemoryQueue::new()),
         transport_resolver: Arc::clone(&transport) as Arc<dyn MailTransportResolver>,
-        provider_http: Arc::new(rush::http_client::MemoryHttpClient::new()),
+        provider_http: Arc::new(wasi_forge::http_client::MemoryHttpClient::new()),
         vapid_subject: None,
         relay_secret: None,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),

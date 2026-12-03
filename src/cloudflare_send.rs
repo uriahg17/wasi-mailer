@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use rush::error::{Result, RushError};
-use rush::http_client::{HttpClient, HttpRequest};
-use rush::mail::{MailTransport, OutboundEmail, SendReceipt};
 use serde::Deserialize;
+use wasi_forge::error::{ForgeError, Result};
+use wasi_forge::http_client::{HttpClient, HttpRequest};
+use wasi_forge::mail::{MailTransport, OutboundEmail, SendReceipt};
 
 /// Cloudflare Email Sending REST API adapter for native deployments.
 pub struct CloudflareMailTransport {
@@ -46,7 +46,7 @@ impl CloudflareMailTransport {
                 .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
             || api_token.trim().is_empty()
         {
-            return Err(RushError::BadRequest(
+            return Err(ForgeError::BadRequest(
                 "Cloudflare account ID and API token are required".to_owned(),
             ));
         }
@@ -68,7 +68,7 @@ impl CloudflareMailTransport {
     /// Checks an API token using Cloudflare's token verification endpoint.
     pub async fn validate_token(http: &dyn HttpClient, api_token: &str) -> Result<()> {
         if api_token.trim().is_empty() {
-            return Err(RushError::BadRequest(
+            return Err(ForgeError::BadRequest(
                 "Cloudflare API token is required".to_owned(),
             ));
         }
@@ -86,7 +86,7 @@ impl CloudflareMailTransport {
                 .and_then(|payload| payload.get("success").and_then(serde_json::Value::as_bool))
                 == Some(true);
         if !valid {
-            return Err(RushError::BadRequest(
+            return Err(ForgeError::BadRequest(
                 "Cloudflare API token validation failed".to_owned(),
             ));
         }
@@ -99,7 +99,7 @@ impl CloudflareMailTransport {
 impl MailTransport for CloudflareMailTransport {
     async fn send(&self, email: OutboundEmail) -> Result<SendReceipt> {
         if email.envelope_to.is_empty() {
-            return Err(RushError::BadRequest(
+            return Err(ForgeError::BadRequest(
                 "outbound email must have at least one recipient".to_owned(),
             ));
         }
@@ -112,8 +112,9 @@ impl MailTransport for CloudflareMailTransport {
             "recipients": email.envelope_to,
             "mime_message": String::from_utf8_lossy(&email.raw_mime),
         });
-        let body = serde_json::to_vec(&payload)
-            .map_err(|error| RushError::Internal(format!("serialize Cloudflare email: {error}")))?;
+        let body = serde_json::to_vec(&payload).map_err(|error| {
+            ForgeError::Internal(format!("serialize Cloudflare email: {error}"))
+        })?;
         let response = self
             .http
             .send(HttpRequest {
@@ -130,15 +131,15 @@ impl MailTransport for CloudflareMailTransport {
             })
             .await?;
         if !(200..300).contains(&response.status) {
-            return Err(RushError::Internal(format!(
+            return Err(ForgeError::Internal(format!(
                 "Cloudflare email send failed with HTTP {}",
                 response.status
             )));
         }
         let result: CloudflareResponse = serde_json::from_slice(&response.body)
-            .map_err(|_| RushError::Internal("invalid Cloudflare email response".to_owned()))?;
+            .map_err(|_| ForgeError::Internal("invalid Cloudflare email response".to_owned()))?;
         if !result.success {
-            return Err(RushError::Internal(
+            return Err(ForgeError::Internal(
                 "Cloudflare email send was not successful".to_owned(),
             ));
         }
@@ -147,7 +148,7 @@ impl MailTransport for CloudflareMailTransport {
             .map(|result| result.message_id)
             .filter(|message_id| !message_id.is_empty())
             .ok_or_else(|| {
-                RushError::Internal("Cloudflare response omitted message_id".to_owned())
+                ForgeError::Internal("Cloudflare response omitted message_id".to_owned())
             })?;
         Ok(SendReceipt {
             provider_message_id: message_id,

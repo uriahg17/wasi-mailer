@@ -1,9 +1,9 @@
 //! User-scoped interface preferences with forward-compatible JSON storage.
 
-use rush::db::{Database, SqlDialect, SqlValue};
-use rush::error::{Result, RushError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use wasi_forge::db::{Database, SqlDialect, SqlValue};
+use wasi_forge::error::{ForgeError, Result};
 
 /// Persisted presentation and behavior preferences for one user.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,7 +118,7 @@ pub async fn get_prefs(db: &dyn Database, user_id: &str) -> Result<UserPreferenc
     };
     let serialized = row.text("prefs_json")?;
     serde_json::from_str(&serialized).map_err(|error| {
-        RushError::Internal(format!("stored user preferences are invalid: {error}"))
+        ForgeError::Internal(format!("stored user preferences are invalid: {error}"))
     })
 }
 
@@ -131,13 +131,13 @@ pub async fn put_prefs(
 ) -> Result<UserPreferences> {
     let current = get_prefs(db, user_id).await?;
     let mut merged = serde_json::to_value(current).map_err(|error| {
-        RushError::Internal(format!("could not serialize preferences: {error}"))
+        ForgeError::Internal(format!("could not serialize preferences: {error}"))
     })?;
     merge_patch(&mut merged, patch);
     let preferences: UserPreferences = serde_json::from_value(merged)
-        .map_err(|error| RushError::BadRequest(format!("invalid preference patch: {error}")))?;
+        .map_err(|error| ForgeError::BadRequest(format!("invalid preference patch: {error}")))?;
     let serialized = serde_json::to_string(&preferences).map_err(|error| {
-        RushError::Internal(format!("could not serialize preferences: {error}"))
+        ForgeError::Internal(format!("could not serialize preferences: {error}"))
     })?;
     let sql = match db.dialect() {
         SqlDialect::Mysql => {

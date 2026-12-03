@@ -5,19 +5,21 @@
 use std::sync::Arc;
 
 use http::StatusCode;
-use mailer::repo::is_safe_inline_mime;
-use mailer::routes::{AppState, Clock, build_router};
-use mailer::sanitize::sanitize_email_html_report;
-use mailer::schema::MIGRATIONS;
-use mailer::seed::{DEMO_ALICE_EMAIL, DEMO_PASSWORD, seed_demo_data, seed_workspace_demo_data};
-use rush::db::run_migrations;
-use rush::db::sqlite::SqliteDatabase;
-use rush::mail::MemoryMailTransport;
-use rush::rate_limit::MemoryRateLimiter;
-use rush::realtime::MemoryEventBus;
-use rush::storage::MemoryObjectStore;
-use rush::testing::TestApp;
 use serde_json::Value;
+use wasi_forge::db::run_migrations;
+use wasi_forge::db::sqlite::SqliteDatabase;
+use wasi_forge::mail::MemoryMailTransport;
+use wasi_forge::rate_limit::MemoryRateLimiter;
+use wasi_forge::realtime::MemoryEventBus;
+use wasi_forge::storage::MemoryObjectStore;
+use wasi_forge::testing::TestApp;
+use wasi_mailer::repo::is_safe_inline_mime;
+use wasi_mailer::routes::{AppState, Clock, build_router};
+use wasi_mailer::sanitize::sanitize_email_html_report;
+use wasi_mailer::schema::MIGRATIONS;
+use wasi_mailer::seed::{
+    DEMO_ALICE_EMAIL, DEMO_PASSWORD, seed_demo_data, seed_workspace_demo_data,
+};
 
 struct FixedClock(i64);
 impl Clock for FixedClock {
@@ -39,16 +41,16 @@ async fn setup() -> TestApp {
     let state = Arc::new(AppState {
         db,
         store,
-        queue: Arc::new(rush::queue::MemoryQueue::new()),
+        queue: Arc::new(wasi_forge::queue::MemoryQueue::new()),
         transport_resolver: Arc::new(MemoryMailTransport::new()),
-        provider_http: Arc::new(rush::http_client::MemoryHttpClient::new()),
+        provider_http: Arc::new(wasi_forge::http_client::MemoryHttpClient::new()),
         vapid_subject: None,
         relay_secret: None,
         rate_limiter: Arc::new(MemoryRateLimiter::new()),
         events: Arc::new(MemoryEventBus::new(64)),
         clock: Arc::new(FixedClock(1_764_670_500)),
         secure_cookies: false,
-        secret_key: mailer::secret_box::key_from_secret(None),
+        secret_key: wasi_mailer::secret_box::key_from_secret(None),
         allowed_origins: vec!["http://localhost".to_owned()],
     });
     TestApp::new(build_router(state).ok().unwrap_or_else(|| unreachable!()))

@@ -40,7 +40,7 @@ async fn native_smtp_listener_routes_recipients_and_queues_mail() {
     let state = std::sync::Arc::clone(&harness.state);
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.expect("accept SMTP test client");
-        mailer::smtp::handle_client(state, stream)
+        wasi_mailer::smtp::handle_client(state, stream)
             .await
             .expect("serve SMTP test session");
     });

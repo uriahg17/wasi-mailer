@@ -1,4 +1,4 @@
-//! `mailer` — Clean-room pure-Rust WebAssembly webmail server built on `rush`.
+//! WASI Mailer — Clean-room pure-Rust WebAssembly webmail server built on `wasi-forge`.
 
 pub mod access;
 pub mod admin;

@@ -3,7 +3,7 @@
 Inventory source: every `page.tsx` path under `/home/ubuntu/repos/mailflare/src/app`
 (75 pages, paths only; route groups in parentheses are omitted from URL paths).
 
-| Mailflare route | mailer route | status |
+| Mailflare route | wasi-mailer route | status |
 | --- | --- | --- |
 | `/accounts/[id]/mailboxes` | `/accounts` | equivalent |
 | `/accounts/[id]` | `/accounts` | equivalent |
@@ -88,6 +88,6 @@ Inventory source: every `page.tsx` path under `/home/ubuntu/repos/mailflare/src/
 - Intentionally omitted: 1 (license/paywall route; MIT)
 
 The page families that take a message, folder, account, mailbox, user, event, or
-share identifier are represented by the mailer parameterized route shown above.
+share identifier are represented by the wasi-mailer parameterized route shown above.
 Public booking and share pages are intentionally unauthenticated; all other
 workspace and admin pages require a session, with admin pages restricted to admins.

@@ -1,4 +1,4 @@
-name = "mailer"
+name = "wasi-mailer"
 main = "build/worker/shim.mjs"
 compatibility_date = "2026-10-01"
 workers_dev = false
@@ -7,20 +7,20 @@ workers_dev = false
 command = "cargo install -q worker-build && worker-build --release -- --no-default-features --features workers"
 
 [vars]
-MAILER_STORAGE = "r2"
-MAILER_EMAIL_WORKER = "mailer"
+WASI_MAILER_STORAGE = "r2"
+WASI_MAILER_EMAIL_WORKER = "wasi-mailer"
 RUST_LOG = "info"
 
 [[d1_databases]]
 binding = "DB"
 # The database_name must match the resource created for production.
-database_name = "mailer-production"
+database_name = "wasi-mailer-production"
 # PLACEHOLDER: replace with the database_id printed by `wrangler d1 create`.
 database_id = "00000000-0000-0000-0000-000000000000"
 
 [[r2_buckets]]
 binding = "BUCKET"
-bucket_name = "mailer-production"
+bucket_name = "wasi-mailer-production"
 
 [[send_email]]
 name = "OUTBOUND_EMAIL"
@@ -32,33 +32,33 @@ destination_address = "mailer@example.invalid"
 
 [[queues.producers]]
 binding = "INBOUND_QUEUE"
-queue = "mailer-inbound"
+queue = "wasi-mailer-inbound"
 
 [[queues.consumers]]
-queue = "mailer-inbound"
+queue = "wasi-mailer-inbound"
 max_batch_size = 10
 max_retries = 3
-dead_letter_queue = "mailer-inbound-dlq"
+dead_letter_queue = "wasi-mailer-inbound-dlq"
 
 [[queues.producers]]
 binding = "OUTBOUND_QUEUE"
-queue = "mailer-outbound"
+queue = "wasi-mailer-outbound"
 
 [[queues.consumers]]
-queue = "mailer-outbound"
+queue = "wasi-mailer-outbound"
 max_batch_size = 10
 max_retries = 5
-dead_letter_queue = "mailer-outbound-dlq"
+dead_letter_queue = "wasi-mailer-outbound-dlq"
 
 [[queues.producers]]
 binding = "AGENT_QUEUE"
-queue = "mailer-agent"
+queue = "wasi-mailer-agent"
 
 [[queues.consumers]]
-queue = "mailer-agent"
+queue = "wasi-mailer-agent"
 max_batch_size = 10
 max_retries = 3
-dead_letter_queue = "mailer-agent-dlq"
+dead_letter_queue = "wasi-mailer-agent-dlq"
 
 [[durable_objects.bindings]]
 name = "MAILBOX_REALTIME"
@@ -69,7 +69,7 @@ tag = "v1"
 new_sqlite_classes = ["MailboxRealtime"]
 
 [[ratelimits]]
-name = "MAILER_RATE_LIMIT"
+name = "WASI_MAILER_RATE_LIMIT"
 # PLACEHOLDER: choose an unused namespace ID for this account.
 namespace_id = "1001"
 simple = { limit = 100, period = 60 }

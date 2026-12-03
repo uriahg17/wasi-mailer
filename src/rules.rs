@@ -1,8 +1,8 @@
 //! Mailbox-scoped inbox rules and their pure condition evaluator.
 
-use rush::db::{Database, SqlValue};
-use rush::error::{Result, RushError};
 use serde::{Deserialize, Serialize};
+use wasi_forge::db::{Database, SqlValue};
+use wasi_forge::error::{ForgeError, Result};
 
 /// Condition matching mode for a rule.
 #[derive(Debug, Default, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -268,7 +268,7 @@ async fn system_folder_id(db: &dyn Database, mailbox_id: &str, role: &str) -> Re
         )
         .await?
     else {
-        return Err(RushError::NotFound(format!(
+        return Err(ForgeError::NotFound(format!(
             "mailbox `{mailbox_id}` has no {role} folder"
         )));
     };

@@ -1,4 +1,4 @@
-//! Server-rendered HTML views for Mailer.
+//! Server-rendered HTML views for WASI Mailer.
 
 use crate::admin::DomainBranding;
 use crate::repo::{FolderSummary, MailboxSummary, User};

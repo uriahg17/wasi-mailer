@@ -9,14 +9,14 @@ use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use mail_parser::MessageParser;
-use rush::config::SecretString;
-use rush::db::Database;
-use rush::db::SqlValue;
-use rush::error::{Result, RushError};
-use rush::http_client::{HttpClient, HttpRequest};
-use rush::mail::{MailTransport, OutboundEmail, SendReceipt};
 use serde::Deserialize;
 use sha2::Sha256;
+use wasi_forge::config::SecretString;
+use wasi_forge::db::Database;
+use wasi_forge::db::SqlValue;
+use wasi_forge::error::{ForgeError, Result};
+use wasi_forge::http_client::{HttpClient, HttpRequest};
+use wasi_forge::mail::{MailTransport, OutboundEmail, SendReceipt};
 
 type HmacSha256 = Hmac<Sha256>;
 const SIGNATURE_WINDOW_SECS: i64 = 300;
@@ -101,7 +101,7 @@ impl DomainTransportResolver {
         let mut providers = self
             .providers
             .write()
-            .map_err(|_| RushError::Internal("provider registry lock poisoned".to_owned()))?;
+            .map_err(|_| ForgeError::Internal("provider registry lock poisoned".to_owned()))?;
         providers.insert(provider.to_ascii_lowercase(), transport);
         Ok(())
     }
@@ -124,7 +124,7 @@ impl DomainTransportResolver {
             return Ok(Arc::clone(&self.fallback));
         }
         if provider == "none" || provider.is_empty() {
-            return Err(RushError::BadRequest(format!(
+            return Err(ForgeError::BadRequest(format!(
                 "no sending provider is configured for `{domain}`"
             )));
         }
@@ -132,17 +132,17 @@ impl DomainTransportResolver {
             let registered = self
                 .providers
                 .read()
-                .map_err(|_| RushError::Internal("provider registry lock poisoned".to_owned()))?
+                .map_err(|_| ForgeError::Internal("provider registry lock poisoned".to_owned()))?
                 .get(&provider)
                 .cloned();
             if let Some(transport) = registered {
                 return Ok(transport);
             }
             let http = self.http.as_ref().ok_or_else(|| {
-                RushError::Internal("Resend provider HTTP client is not configured".to_owned())
+                ForgeError::Internal("Resend provider HTTP client is not configured".to_owned())
             })?;
             let db = self.db.as_deref().ok_or_else(|| {
-                RushError::Internal("Resend provider database is not configured".to_owned())
+                ForgeError::Internal("Resend provider database is not configured".to_owned())
             })?;
             let state = db
                 .query_one(
@@ -150,15 +150,15 @@ impl DomainTransportResolver {
                     &[SqlValue::from(row.text("id")?.as_str())],
                 )
                 .await?
-                .ok_or_else(|| RushError::BadRequest("Resend credentials are not configured".to_owned()))?;
+                .ok_or_else(|| ForgeError::BadRequest("Resend credentials are not configured".to_owned()))?;
             let clear = crate::secret_box::decrypt(&self.secret_key, &state.text("state_box")?)?;
             let credentials: serde_json::Value = serde_json::from_str(&clear)
-                .map_err(|_| RushError::BadRequest("invalid Resend provider state".to_owned()))?;
+                .map_err(|_| ForgeError::BadRequest("invalid Resend provider state".to_owned()))?;
             let api_key = credentials
                 .get("api_key")
                 .and_then(serde_json::Value::as_str)
                 .filter(|value| !value.is_empty())
-                .ok_or_else(|| RushError::BadRequest("Resend API key is missing".to_owned()))?;
+                .ok_or_else(|| ForgeError::BadRequest("Resend API key is missing".to_owned()))?;
             return Ok(Arc::new(ResendMailTransport::new(
                 Arc::clone(http),
                 SecretString::new(api_key),
@@ -168,14 +168,14 @@ impl DomainTransportResolver {
             let registered = self
                 .providers
                 .read()
-                .map_err(|_| RushError::Internal("provider registry lock poisoned".to_owned()))?
+                .map_err(|_| ForgeError::Internal("provider registry lock poisoned".to_owned()))?
                 .get(&provider)
                 .cloned();
             if let Some(transport) = registered {
                 return Ok(transport);
             }
             let http = self.http.as_ref().ok_or_else(|| {
-                RushError::Internal("SES provider HTTP client is not configured".to_owned())
+                ForgeError::Internal("SES provider HTTP client is not configured".to_owned())
             })?;
             let state = db
                 .query_one(
@@ -183,10 +183,10 @@ impl DomainTransportResolver {
                     &[SqlValue::from(row.text("id")?.as_str())],
                 )
                 .await?
-                .ok_or_else(|| RushError::BadRequest("SES credentials are not configured".to_owned()))?;
+                .ok_or_else(|| ForgeError::BadRequest("SES credentials are not configured".to_owned()))?;
             let clear = crate::secret_box::decrypt(&self.secret_key, &state.text("state_box")?)?;
             let value: serde_json::Value = serde_json::from_str(&clear)
-                .map_err(|_| RushError::BadRequest("invalid SES provider state".to_owned()))?;
+                .map_err(|_| ForgeError::BadRequest("invalid SES provider state".to_owned()))?;
             let credentials = crate::aws::AwsCredentials::from_value(&value)?;
             return Ok(Arc::new(crate::aws::SesMailTransport::new(
                 Arc::clone(http),
@@ -196,14 +196,14 @@ impl DomainTransportResolver {
         if provider == "smtp" {
             #[cfg(target_arch = "wasm32")]
             {
-                return Err(RushError::BadRequest(
+                return Err(ForgeError::BadRequest(
                     "SMTP unsupported on this runtime".to_owned(),
                 ));
             }
             #[cfg(all(not(target_arch = "wasm32"), feature = "serve"))]
             {
                 let db = self.db.as_deref().ok_or_else(|| {
-                    RushError::Internal("SMTP provider database is not configured".to_owned())
+                    ForgeError::Internal("SMTP provider database is not configured".to_owned())
                 })?;
                 let state = db
                     .query_one(
@@ -212,18 +212,19 @@ impl DomainTransportResolver {
                     )
                     .await?
                     .ok_or_else(|| {
-                        RushError::BadRequest("SMTP settings are not configured".to_owned())
+                        ForgeError::BadRequest("SMTP settings are not configured".to_owned())
                     })?;
                 let clear =
                     crate::secret_box::decrypt(&self.secret_key, &state.text("state_box")?)?;
-                let value: serde_json::Value = serde_json::from_str(&clear)
-                    .map_err(|_| RushError::BadRequest("invalid SMTP provider state".to_owned()))?;
+                let value: serde_json::Value = serde_json::from_str(&clear).map_err(|_| {
+                    ForgeError::BadRequest("invalid SMTP provider state".to_owned())
+                })?;
                 let settings = crate::smtp::SmtpSettings::from_value(&value)?;
                 return Ok(Arc::new(crate::smtp::SmtpMailTransport::new(settings)?));
             }
             #[cfg(all(not(target_arch = "wasm32"), not(feature = "serve")))]
             {
-                return Err(RushError::BadRequest(
+                return Err(ForgeError::BadRequest(
                     "SMTP unsupported on this runtime".to_owned(),
                 ));
             }
@@ -232,7 +233,7 @@ impl DomainTransportResolver {
             let registered = self
                 .providers
                 .read()
-                .map_err(|_| RushError::Internal("provider registry lock poisoned".to_owned()))?
+                .map_err(|_| ForgeError::Internal("provider registry lock poisoned".to_owned()))?
                 .get(&provider)
                 .cloned();
             if let Some(transport) = registered {
@@ -240,14 +241,14 @@ impl DomainTransportResolver {
             }
             #[cfg(target_arch = "wasm32")]
             {
-                return Err(RushError::BadRequest(
+                return Err(ForgeError::BadRequest(
                     "Cloudflare EMAIL binding is not configured".to_owned(),
                 ));
             }
             #[cfg(not(target_arch = "wasm32"))]
             {
                 let http = self.http.as_ref().ok_or_else(|| {
-                    RushError::Internal(
+                    ForgeError::Internal(
                         "Cloudflare provider HTTP client is not configured".to_owned(),
                     )
                 })?;
@@ -258,24 +259,24 @@ impl DomainTransportResolver {
                     )
                     .await?
                     .ok_or_else(|| {
-                        RushError::BadRequest("Cloudflare settings are not configured".to_owned())
+                        ForgeError::BadRequest("Cloudflare settings are not configured".to_owned())
                     })?;
                 let clear =
                     crate::secret_box::decrypt(&self.secret_key, &state.text("state_box")?)?;
                 let value: serde_json::Value = serde_json::from_str(&clear).map_err(|_| {
-                    RushError::BadRequest("invalid Cloudflare provider state".to_owned())
+                    ForgeError::BadRequest("invalid Cloudflare provider state".to_owned())
                 })?;
                 let account_id = value
                     .get("account_id")
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| {
-                        RushError::BadRequest("Cloudflare account ID is missing".to_owned())
+                        ForgeError::BadRequest("Cloudflare account ID is missing".to_owned())
                     })?;
                 let api_token = value
                     .get("api_token")
                     .and_then(serde_json::Value::as_str)
                     .ok_or_else(|| {
-                        RushError::BadRequest("Cloudflare API token is missing".to_owned())
+                        ForgeError::BadRequest("Cloudflare API token is missing".to_owned())
                     })?;
                 return Ok(Arc::new(
                     crate::cloudflare_send::CloudflareMailTransport::new(
@@ -288,10 +289,12 @@ impl DomainTransportResolver {
         }
         self.providers
             .read()
-            .map_err(|_| RushError::Internal("provider registry lock poisoned".to_owned()))?
+            .map_err(|_| ForgeError::Internal("provider registry lock poisoned".to_owned()))?
             .get(&provider)
             .cloned()
-            .ok_or_else(|| RushError::Internal(format!("no transport registered for `{provider}`")))
+            .ok_or_else(|| {
+                ForgeError::Internal(format!("no transport registered for `{provider}`"))
+            })
     }
 }
 
@@ -309,7 +312,7 @@ pub fn verify_svix_signature(
     let key = STANDARD
         .decode(encoded)
         .or_else(|_| STANDARD_NO_PAD.decode(encoded))
-        .map_err(|_| RushError::Unauthorized("invalid Svix secret".to_owned()))?;
+        .map_err(|_| ForgeError::Unauthorized("invalid Svix secret".to_owned()))?;
     let signed = [
         message_id.as_bytes(),
         b".",
@@ -334,22 +337,22 @@ pub fn verify_relay_signature(
     let signed = [timestamp.as_bytes(), b".", body].concat();
     let encoded = signature
         .strip_prefix("sha256=")
-        .ok_or_else(|| RushError::Unauthorized("invalid relay signature".to_owned()))?;
+        .ok_or_else(|| ForgeError::Unauthorized("invalid relay signature".to_owned()))?;
     let provided = hex::decode(encoded)
-        .map_err(|_| RushError::Unauthorized("invalid relay signature".to_owned()))?;
+        .map_err(|_| ForgeError::Unauthorized("invalid relay signature".to_owned()))?;
     let mut mac = HmacSha256::new_from_slice(secret)
-        .map_err(|_| RushError::Internal("invalid relay signing key".to_owned()))?;
+        .map_err(|_| ForgeError::Internal("invalid relay signing key".to_owned()))?;
     mac.update(&signed);
     mac.verify_slice(&provided)
-        .map_err(|_| RushError::Unauthorized("invalid relay signature".to_owned()))
+        .map_err(|_| ForgeError::Unauthorized("invalid relay signature".to_owned()))
 }
 
 fn validate_timestamp(timestamp: &str, now: i64) -> Result<()> {
     let timestamp = timestamp
         .parse::<i64>()
-        .map_err(|_| RushError::Unauthorized("invalid webhook timestamp".to_owned()))?;
+        .map_err(|_| ForgeError::Unauthorized("invalid webhook timestamp".to_owned()))?;
     if timestamp.abs_diff(now) > SIGNATURE_WINDOW_SECS as u64 {
-        return Err(RushError::Unauthorized(
+        return Err(ForgeError::Unauthorized(
             "webhook timestamp is outside the allowed window".to_owned(),
         ));
     }
@@ -358,7 +361,7 @@ fn validate_timestamp(timestamp: &str, now: i64) -> Result<()> {
 
 fn verify_hmac(key: &[u8], body: &[u8], signature: &str, message: &str) -> Result<()> {
     let mut mac = HmacSha256::new_from_slice(key)
-        .map_err(|_| RushError::Internal("invalid webhook signing key".to_owned()))?;
+        .map_err(|_| ForgeError::Internal("invalid webhook signing key".to_owned()))?;
     mac.update(body);
     for candidate in signature.split_ascii_whitespace().filter_map(|part| {
         part.strip_prefix("v1,")
@@ -368,7 +371,7 @@ fn verify_hmac(key: &[u8], body: &[u8], signature: &str, message: &str) -> Resul
             return Ok(());
         }
     }
-    Err(RushError::Unauthorized(message.to_owned()))
+    Err(ForgeError::Unauthorized(message.to_owned()))
 }
 
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
@@ -386,7 +389,7 @@ impl MailTransportResolver for DomainTransportResolver {
     }
 }
 
-/// Resend REST API outbound mail transport built over [`rush::http_client::HttpClient`].
+/// Resend REST API outbound mail transport built over [`wasi_forge::http_client::HttpClient`].
 pub struct ResendMailTransport {
     http: Arc<dyn HttpClient>,
     api_key: SecretString,
@@ -456,7 +459,7 @@ impl MailTransport for ResendMailTransport {
         }
 
         let body = serde_json::to_vec(&payload)
-            .map_err(|e| RushError::Internal(format!("serialize resend payload failed: {e}")))?;
+            .map_err(|e| ForgeError::Internal(format!("serialize resend payload failed: {e}")))?;
 
         let resp = self
             .http
@@ -475,19 +478,19 @@ impl MailTransport for ResendMailTransport {
             .await?;
 
         if resp.status == 429 {
-            return Err(RushError::TooManyRequests {
+            return Err(ForgeError::TooManyRequests {
                 retry_after_secs: 60,
             });
         }
         if !(200..300).contains(&resp.status) {
-            return Err(RushError::Internal(format!(
+            return Err(ForgeError::Internal(format!(
                 "resend API returned HTTP {}",
                 resp.status
             )));
         }
 
         let parsed_resp: ResendResponse = serde_json::from_slice(&resp.body)
-            .map_err(|e| RushError::Internal(format!("invalid resend response json: {e}")))?;
+            .map_err(|e| ForgeError::Internal(format!("invalid resend response json: {e}")))?;
         Ok(SendReceipt {
             provider_message_id: parsed_resp.id,
         })

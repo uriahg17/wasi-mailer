@@ -6,10 +6,10 @@ use base64::Engine;
 use bytes::Bytes;
 use hmac::{Hmac, Mac};
 use http::{Method, StatusCode};
-use mailer::providers::verify_svix_signature;
-use mailer::seed::DEMO_ALICE_EMAIL;
-use rush::http_client::HttpResponse;
 use sha2::Sha256;
+use wasi_forge::http_client::HttpResponse;
+use wasi_mailer::providers::verify_svix_signature;
+use wasi_mailer::seed::DEMO_ALICE_EMAIL;
 
 #[path = "support/phase5.rs"]
 mod support;
