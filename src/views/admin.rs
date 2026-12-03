@@ -403,6 +403,7 @@ pub fn render_admin_section_page(
       <label><input type="checkbox" name="allowed_tools" value="search_messages" checked> Search messages</label>
       <label><input type="checkbox" name="allowed_tools" value="read_message" checked> Read messages</label>
       <label><input type="checkbox" name="allowed_tools" value="list_threads" checked> List threads</label>
+      <label><input type="checkbox" name="allowed_tools" value="list_messages" checked> List messages</label>
       <label><input type="checkbox" name="allowed_tools" value="draft_reply" checked> Draft replies</label>
       <label><input type="checkbox" name="allowed_tools" value="send_message" checked> Send messages</label>
       <label><input type="checkbox" name="allowed_tools" value="list_events" checked> List calendar events</label>

@@ -672,7 +672,7 @@
       html += '<a class="ico-btn sm" href="/compose?reply_to=' + encodeURIComponent(s.id) + '" title="Reply">' + ICO.reply + "</a>";
       html += "</div>";
       html += '<div class="reader-toolbar-right">';
-      html += '<button type="button" class="ico-btn sm" id="reader-ask-ai" title="Ask AI about this email">' + ICO.sparkle + "</button>";
+      html += '<button type="button" class="ico-btn sm" id="reader-ask-ai" data-msg-id="' + esc(s.id) + '" data-msg-subject="' + esc(s.subject) + '" title="Ask AI about this email" aria-label="Ask AI about this email">' + ICO.sparkle + "</button>";
       html += '<a class="ico-btn sm" href="/messages/' + encodeURIComponent(s.id) + '" title="Open full view">' + ICO.ext + "</a>";
       html += "</div></div>";
 
@@ -5270,13 +5270,14 @@
     }
 
     // AI Assistant controls
-    if (e.target.closest("#ai-toggle-btn") || e.target.closest("#reader-ask-ai")) {
+    if (e.target.closest("#ai-toggle-btn")) {
       document.body.classList.toggle("ai-open");
       if (!document.body.classList.contains("ai-open")) document.body.classList.remove("ai-expanded");
       return;
     }
-    if (e.target.closest("#ai-open-for-msg")) {
-      const b = e.target.closest("#ai-open-for-msg");
+    const aiMessageButton = e.target.closest("#ai-open-for-msg, #reader-ask-ai");
+    if (aiMessageButton) {
+      const b = aiMessageButton;
       setAiContext(b.dataset.msgId, b.dataset.msgSubject);
       document.body.classList.add("ai-open");
       return;

@@ -831,6 +831,7 @@ pub fn tool_definitions() -> Vec<serde_json::Value> {
         ("search_messages", "Search messages in authorized mailboxes.", serde_json::json!({"type":"object","properties":{"query":{"type":"string"}},"required":["query"]})),
         ("read_message", "Read one message by its ID.", serde_json::json!({"type":"object","properties":{"id":{"type":"string"}},"required":["id"]})),
         ("list_threads", "List recent message threads.", serde_json::json!({"type":"object","properties":{"limit":{"type":"integer"}}})),
+        ("list_messages", "List messages in a folder, newest first. Use unread_only to find unread mail.", serde_json::json!({"type":"object","properties":{"folder":{"type":"string","default":"inbox"},"unread_only":{"type":"boolean","default":false},"limit":{"type":"integer","minimum":1,"maximum":50,"default":20}}})),
         ("draft_reply", "Create a draft reply for review.", serde_json::json!({"type":"object","properties":{"message_id":{"type":"string"},"to":{"type":"array","items":{"type":"string"}},"subject":{"type":"string"},"body_text":{"type":"string"},"mailbox_id":{"type":"string"}},"required":["body_text"]})),
         ("send_message", "Request to send a message; approval may be required.", serde_json::json!({"type":"object","properties":{"mailbox_id":{"type":"string"},"to":{"type":"array","items":{"type":"string"}},"subject":{"type":"string"},"body_text":{"type":"string"}},"required":["to","subject","body_text"]})),
         ("list_events", "List upcoming calendar events.", serde_json::json!({"type":"object","properties":{"from":{"type":"integer"},"to":{"type":"integer"}}})),
@@ -915,6 +916,79 @@ pub async fn execute_tool(
                 "message_count":row.i64("message_count").unwrap_or(0),
             })).collect::<Vec<_>>() }),
             )
+        }
+        "list_messages" => {
+            let mailbox_ids = scope.mailbox_ids();
+            if mailbox_ids.is_empty() {
+                return Ok(serde_json::json!({"items":[],"unread_count":0}));
+            }
+            let folder = arguments["folder"]
+                .as_str()
+                .filter(|folder| !folder.is_empty())
+                .unwrap_or("inbox");
+            let unread_only = arguments["unread_only"].as_bool().unwrap_or(false);
+            let limit = arguments["limit"].as_i64().unwrap_or(20).clamp(1, 50);
+            let placeholders = std::iter::repeat_n("?", mailbox_ids.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let folder_filter =
+                format!("m.mailbox_id IN ({placeholders}) AND (f.system_role = ? OR f.slug = ?)");
+            let mut count_params = mailbox_ids
+                .iter()
+                .map(|id| SqlValue::from(id.as_str()))
+                .collect::<Vec<_>>();
+            count_params.push(SqlValue::from(folder));
+            count_params.push(SqlValue::from(folder));
+            let unread_count = db
+                .query_one(
+                    &format!(
+                        "SELECT COUNT(*) AS unread_count FROM messages m
+                         JOIN folders f ON f.id = m.folder_id
+                         WHERE {folder_filter} AND NOT m.is_read"
+                    ),
+                    &count_params,
+                )
+                .await?
+                .map(|row| row.i64("unread_count").unwrap_or_default())
+                .unwrap_or_default();
+
+            let mut params = mailbox_ids
+                .iter()
+                .map(|id| SqlValue::from(id.as_str()))
+                .collect::<Vec<_>>();
+            params.push(SqlValue::from(folder));
+            params.push(SqlValue::from(folder));
+            params.push(SqlValue::from(limit));
+            let unread_filter = if unread_only {
+                " AND NOT m.is_read"
+            } else {
+                ""
+            };
+            let rows = db
+                .query(
+                    &format!(
+                        "SELECT m.id, m.subject, m.sender_address, m.sender_name,
+                                m.received_at, m.is_read, m.is_starred
+                         FROM messages m
+                         JOIN folders f ON f.id = m.folder_id
+                         WHERE {folder_filter}{unread_filter}
+                         ORDER BY m.received_at DESC LIMIT ?"
+                    ),
+                    &params,
+                )
+                .await?;
+            Ok(serde_json::json!({
+                "items":rows.into_iter().map(|row| serde_json::json!({
+                    "id":row.text("id").unwrap_or_default(),
+                    "subject":row.text("subject").unwrap_or_default(),
+                    "sender":row.text("sender_address").unwrap_or_default(),
+                    "sender_name":row.text("sender_name").unwrap_or_default(),
+                    "received_at":row.i64("received_at").unwrap_or_default(),
+                    "is_read":row.bool("is_read").unwrap_or_default(),
+                    "is_starred":row.bool("is_starred").unwrap_or_default(),
+                })).collect::<Vec<_>>(),
+                "unread_count":unread_count,
+            }))
         }
         "draft_reply" => {
             let context_mailbox_id = if let Some(message_id) = arguments["message_id"].as_str() {
@@ -1206,10 +1280,20 @@ async fn process_queued_job_inner(
             job.text("input_text")?,
             local_summary
         );
+        let display_name = crate::repo::find_user_by_id(db, &user_id)
+            .await?
+            .map_or_else(|| "the user".to_owned(), |user| user.display_name);
+        let current_utc = chrono::DateTime::<chrono::Utc>::from_timestamp(now_unix, 0).map_or_else(
+            || "unknown".to_owned(),
+            |datetime| datetime.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        );
+        let system_prompt = format!(
+            "Summarize the supplied unread messages accurately and concisely for {display_name} in mailbox {mailbox_id}. Current UTC date/time: {current_utc}. When the user says \"this email\" or \"this message\", use the current message context below. Use list_messages for unread or folder questions. This queued summary already includes the authorized unread messages below. Do not invent details or claim to have performed actions."
+        );
         let messages = [
             ChatMessage {
                 role: "system".to_owned(),
-                content: "Summarize the supplied unread messages accurately and concisely. Do not invent details or claim to have performed actions.".to_owned(),
+                content: system_prompt,
                 tool_calls: None,
                 tool_call_id: None,
             },

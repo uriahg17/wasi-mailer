@@ -455,6 +455,87 @@ async fn local_agent_persists_history_settings_and_usage_report() {
 #[tokio::test]
 #[expect(
     clippy::expect_used,
+    reason = "chat history regression requires provider and database assertions"
+)]
+async fn chat_history_keeps_user_before_assistant_within_same_second() {
+    let harness = support::setup().await;
+    let cookie = login(&harness.app).await;
+    let headers = [("cookie", cookie.as_str()), ("origin", ORIGIN)];
+    set_provider_config(
+        &harness,
+        Provider::Anthropic,
+        "claude-3-5-sonnet-latest",
+        "mock-key",
+        0,
+        64,
+    )
+    .await;
+    for answer in ["First answer", "Second answer"] {
+        harness
+            .http
+            .push_response(mock_response(&format!(
+                r#"{{"content":[{{"type":"text","text":"{answer}"}}],"usage":{{"input_tokens":12,"output_tokens":2}}}}"#
+            )))
+            .expect("queue Anthropic response");
+    }
+
+    let first = harness
+        .app
+        .post_json(
+            "/api/ai/chat",
+            &serde_json::json!({"mailbox_id":"mb_alice","prompt":"First question"}),
+            &headers,
+        )
+        .await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let first: Value = serde_json::from_slice(first.body()).expect("first chat response");
+    let conversation_id = first["conversation_id"].as_str().expect("conversation ID");
+    harness
+        .db
+        .execute(
+            "UPDATE agent_chat_messages
+             SET id = CASE role WHEN 'user' THEN 'zzz_user' ELSE 'aaa_assistant' END
+             WHERE conversation_id = ?",
+            &[SqlValue::from(conversation_id)],
+        )
+        .await
+        .expect("set deterministic same-second IDs");
+
+    let second = harness
+        .app
+        .post_json(
+            "/api/ai/chat",
+            &serde_json::json!({
+                "mailbox_id":"mb_alice",
+                "conversation_id":conversation_id,
+                "prompt":"Second question"
+            }),
+            &headers,
+        )
+        .await;
+    assert_eq!(second.status(), StatusCode::OK);
+
+    let requests = harness
+        .http
+        .recorded_requests()
+        .expect("recorded Anthropic requests");
+    let request: Value = serde_json::from_slice(&requests[1].body).expect("second request body");
+    let messages = request["messages"].as_array().expect("chat messages");
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| message["role"].as_str().expect("message role"))
+            .collect::<Vec<_>>(),
+        ["user", "assistant", "user"]
+    );
+    assert_eq!(messages[0]["content"], "First question");
+    assert_eq!(messages[1]["content"], "First answer");
+    assert_eq!(messages[2]["content"], "Second question");
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
     reason = "agent approval tests require provider and mail fixtures"
 )]
 async fn provider_send_tool_requires_approval_and_decision_is_idempotent() {
@@ -703,6 +784,228 @@ async fn tools_cannot_read_messages_outside_mailbox_scope() {
             .iter()
             .any(|thread| thread["thread_id"] == bob_thread_id)
     }));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "list messages scope test requires mailbox and message fixtures"
+)]
+async fn list_messages_tool_filters_unread_inbox_within_scope() {
+    let harness = support::setup().await;
+    let alice_id = harness
+        .db
+        .query_one(
+            "SELECT id FROM users WHERE email = ?",
+            &[SqlValue::from(DEMO_ALICE_EMAIL)],
+        )
+        .await
+        .expect("Alice query")
+        .expect("Alice")
+        .text("id")
+        .expect("user ID");
+    let read_scope =
+        resolve_mailbox_scope(harness.db.as_ref(), &alice_id, MailboxPermission::ReadOnly)
+            .await
+            .expect("read scope");
+    let send_scope = resolve_mailbox_scope(
+        harness.db.as_ref(),
+        &alice_id,
+        MailboxPermission::SendOnBehalf,
+    )
+    .await
+    .expect("send scope");
+    assert!(!read_scope.mailbox_ids().is_empty());
+    let placeholders = std::iter::repeat_n("?", read_scope.mailbox_ids().len())
+        .collect::<Vec<_>>()
+        .join(",");
+    let scope_params = read_scope
+        .mailbox_ids()
+        .iter()
+        .map(|id| SqlValue::from(id.as_str()))
+        .collect::<Vec<_>>();
+    harness
+        .db
+        .execute(
+            &format!("UPDATE messages SET is_read = 1 WHERE mailbox_id IN ({placeholders})"),
+            &scope_params,
+        )
+        .await
+        .expect("mark existing scoped messages read");
+
+    let alice_inbox = harness
+        .db
+        .query_one(
+            "SELECT id FROM folders WHERE mailbox_id = 'mb_alice' AND slug = 'inbox'",
+            &[],
+        )
+        .await
+        .expect("Alice inbox query")
+        .expect("Alice inbox")
+        .text("id")
+        .expect("Alice inbox ID");
+    let alice_archive = harness
+        .db
+        .query_one(
+            "SELECT id FROM folders WHERE mailbox_id = 'mb_alice' AND slug = 'archive'",
+            &[],
+        )
+        .await
+        .expect("Alice archive query")
+        .expect("Alice archive")
+        .text("id")
+        .expect("Alice archive ID");
+    let bob_inbox = harness
+        .db
+        .query_one(
+            "SELECT id FROM folders WHERE mailbox_id = 'mb_bob' AND slug = 'inbox'",
+            &[],
+        )
+        .await
+        .expect("Bob inbox query")
+        .expect("Bob inbox")
+        .text("id")
+        .expect("Bob inbox ID");
+
+    for (id, mailbox_id, folder, is_read) in [
+        ("msg_list_unread", "mb_alice", alice_inbox.as_str(), 0_i64),
+        ("msg_list_read", "mb_alice", alice_inbox.as_str(), 1_i64),
+        (
+            "msg_list_archive",
+            "mb_alice",
+            alice_archive.as_str(),
+            0_i64,
+        ),
+        ("msg_list_bob", "mb_bob", bob_inbox.as_str(), 0_i64),
+    ] {
+        let rfc_message_id = format!("<{id}@example.test>");
+        let subject = format!("Subject {id}");
+        harness
+            .db
+            .execute(
+                "INSERT INTO messages
+                 (id, mailbox_id, folder_id, thread_id, rfc_message_id, sender_name,
+                  sender_address, recipient_addresses, subject, snippet, body_text,
+                  is_read, is_starred, received_at)
+                 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                &[
+                    SqlValue::from(id),
+                    SqlValue::from(mailbox_id),
+                    SqlValue::from(folder),
+                    SqlValue::from(id),
+                    SqlValue::from(rfc_message_id),
+                    SqlValue::from("Test Sender"),
+                    SqlValue::from("sender@example.test"),
+                    SqlValue::from("alice@example.test"),
+                    SqlValue::from(subject),
+                    SqlValue::from("Test snippet"),
+                    SqlValue::from("Test body"),
+                    SqlValue::from(is_read),
+                    SqlValue::from(0_i64),
+                    SqlValue::from(1_764_690_000_i64),
+                ],
+            )
+            .await
+            .expect("insert scoped message fixture");
+    }
+
+    let result = wasi_mailer::agent::execute_tool(
+        "list_messages",
+        &serde_json::json!({"unread_only":true}),
+        harness.db.as_ref(),
+        harness.state.store.as_ref(),
+        &read_scope,
+        &send_scope,
+        &alice_id,
+        1_764_690_000,
+    )
+    .await
+    .expect("list unread inbox messages");
+    let items = result["items"].as_array().expect("message items");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["id"], "msg_list_unread");
+    assert_eq!(items[0]["subject"], "Subject msg_list_unread");
+    assert_eq!(items[0]["sender"], "sender@example.test");
+    assert_eq!(items[0]["sender_name"], "Test Sender");
+    assert_eq!(items[0]["is_read"], false);
+    assert_eq!(result["unread_count"], 1);
+    assert!(!items.iter().any(|message| message["id"] == "msg_list_bob"));
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "message-context test requires provider and message fixtures"
+)]
+async fn chat_with_message_id_puts_message_in_system_prompt() {
+    let harness = support::setup().await;
+    let cookie = login(&harness.app).await;
+    let headers = [("cookie", cookie.as_str()), ("origin", ORIGIN)];
+    set_provider_config(
+        &harness,
+        Provider::Anthropic,
+        "claude-3-5-sonnet-latest",
+        "mock-key",
+        0,
+        64,
+    )
+    .await;
+    harness
+        .http
+        .push_response(mock_response(
+            r#"{"content":[{"type":"text","text":"Context noted."}],"usage":{"input_tokens":10,"output_tokens":2}}"#,
+        ))
+        .expect("queue Anthropic response");
+    let message = harness
+        .db
+        .query_one(
+            "SELECT id, subject FROM messages WHERE mailbox_id = 'mb_alice' ORDER BY received_at DESC LIMIT 1",
+            &[],
+        )
+        .await
+        .expect("message query")
+        .expect("Alice message");
+    let message_id = message.text("id").expect("message ID");
+    let subject = message.text("subject").expect("message subject");
+    let user_name = harness
+        .db
+        .query_one(
+            "SELECT display_name FROM users WHERE email = ?",
+            &[SqlValue::from(DEMO_ALICE_EMAIL)],
+        )
+        .await
+        .expect("display name query")
+        .expect("Alice display name")
+        .text("display_name")
+        .expect("display name");
+
+    let response = harness
+        .app
+        .post_json(
+            "/api/ai/chat",
+            &serde_json::json!({
+                "mailbox_id":"mb_alice",
+                "message_id":message_id,
+                "prompt":"Tell me what this email is about."
+            }),
+            &headers,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let requests = harness
+        .http
+        .recorded_requests()
+        .expect("recorded Anthropic request");
+    let request: Value = serde_json::from_slice(&requests[0].body).expect("request body");
+    let system = request["system"].as_str().expect("system prompt");
+    let expected_utc =
+        chrono::DateTime::<chrono::Utc>::from_timestamp(harness.state.clock.now_unix(), 0)
+            .expect("test clock timestamp")
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    assert!(system.contains(&subject));
+    assert!(system.contains("this email"));
+    assert!(system.contains(&user_name));
+    assert!(system.contains(&expected_utc));
 }
 
 #[tokio::test]

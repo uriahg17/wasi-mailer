@@ -12285,7 +12285,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     "mailbox_id": mailbox_id,
                     "enabled": true,
                     "instructions": "",
-                    "allowed_tools": ["search_messages","read_message","list_threads","draft_reply","send_message","list_events","create_event","search_contacts"],
+                    "allowed_tools": ["search_messages","read_message","list_threads","list_messages","draft_reply","send_message","list_events","create_event","search_contacts"],
                     "require_approval_before_send": true,
                 })).into_response(),
                 Err(error) => error.into_response(),
@@ -12306,7 +12306,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             let valid_tools = [
-                "search_messages", "read_message", "list_threads", "draft_reply",
+                "search_messages", "read_message", "list_threads", "list_messages", "draft_reply",
                 "send_message", "list_events", "create_event", "search_contacts",
             ];
             if input.instructions.len() > 8_000
@@ -12459,7 +12459,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(error) => return error.into_response(),
             };
             let rows = match s.db.query(
-                "SELECT id, role, content, tool_trace_json, created_at FROM agent_chat_messages WHERE conversation_id = ? ORDER BY created_at, id",
+                "SELECT id, role, content, tool_trace_json, created_at FROM agent_chat_messages WHERE conversation_id = ? ORDER BY created_at ASC, CASE WHEN role = 'user' THEN 0 ELSE 1 END ASC, id ASC",
                 &[SqlValue::from(id)],
             ).await {
                 Ok(rows) => rows,
@@ -12740,6 +12740,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 .and_then(|text| serde_json::from_str::<Vec<String>>(&text).ok())
                 .unwrap_or_else(|| vec![
                     "search_messages".to_owned(), "read_message".to_owned(), "list_threads".to_owned(),
+                    "list_messages".to_owned(),
                     "draft_reply".to_owned(), "send_message".to_owned(), "list_events".to_owned(),
                     "create_event".to_owned(), "search_contacts".to_owned(),
                 ]);
@@ -13019,8 +13020,15 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     .filter(|tool| allowed_tools.iter().any(|name| tool["function"]["name"] == name.as_str()))
                     .collect::<Vec<_>>();
                 let mut messages = Vec::new();
+                let current_utc = chrono::DateTime::<Utc>::from_timestamp(now, 0).map_or_else(
+                    || "unknown".to_owned(),
+                    |datetime| {
+                        datetime.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    },
+                );
                 let mut system = format!(
-                    "You are the WASI Mailer assistant for mailbox {mailbox_id}. Use only the tools provided."
+                    "You are the WASI Mailer assistant for {} in mailbox {mailbox_id}. Current UTC date/time: {current_utc}. Use only the tools provided. When the user says \"this email\" or \"this message\", use the current message context below. Use list_messages for unread or folder questions.",
+                    user.display_name
                 );
                 if !instructions.trim().is_empty() {
                     system.push_str("\n\nMailbox instructions: ");
@@ -13045,7 +13053,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     });
                 }
                 let history = match s.db.query(
-                    "SELECT role, content FROM agent_chat_messages WHERE conversation_id = ? AND id <> ? ORDER BY created_at DESC, id DESC LIMIT 19",
+                    "SELECT role, content FROM agent_chat_messages WHERE conversation_id = ? AND id <> ? ORDER BY created_at DESC, CASE WHEN role = 'user' THEN 0 ELSE 1 END DESC, id DESC LIMIT 19",
                     &[SqlValue::from(conversation_id.as_str()), SqlValue::from(user_message_id.as_str())],
                 ).await {
                     Ok(rows) => rows,

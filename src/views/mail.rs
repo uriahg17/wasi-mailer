@@ -682,7 +682,7 @@ pub fn render_message_page(
       <button type="button" class="ico-btn sm" data-reader-nav="next" data-message-id="{id}" data-view="{folder}" title="Next message" aria-label="Next message">{ICO_CHEV_R}</button>
     </div>
     <div class="reader-toolbar-right">
-      <button type="button" class="ico-btn sm" id="ai-open-for-msg" data-msg-id="{id}" data-msg-subject="{subject}" title="Ask AI about this email">{ICO_SPARKLE}</button>
+      <button type="button" class="ico-btn sm" id="ai-open-for-msg" data-msg-id="{id}" data-msg-subject="{subject}" title="Ask AI about this email" aria-label="Ask AI about this email">{ICO_SPARKLE}</button>
       <div class="reader-overflow">
         <button type="button" class="ico-btn sm" data-reader-overflow aria-label="More message actions" title="More actions">···</button>
         <div class="reader-overflow-menu">
