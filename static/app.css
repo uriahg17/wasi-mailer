@@ -2256,7 +2256,7 @@ body:not(.crm-inspector-open) .crm-layout { grid-template-columns: 204px minmax(
   .section-heading { align-items: stretch; flex-direction: column; }
   .section-heading .pill-btn { align-self: flex-start; }
   .domain-provider-selects { grid-template-columns: 1fr; max-width: none; }
-  .domain-dns-section { padding: 0; border: 0; border-radius: 0; background: transparent; }
+  #admin-domains-app, .domain-dns-section { padding: 0; border: 0; border-radius: 0; background: transparent; }
   .domain-dns-table { overflow: visible; }
   .domain-dns { display: none; }
   .domain-dns-cards { display: grid; gap: 10px; }
