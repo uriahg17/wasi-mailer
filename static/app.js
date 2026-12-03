@@ -335,6 +335,182 @@
     container.appendChild(card);
   }
 
+  function renderAiMarkdown(el, text) {
+    const lines = String(text ?? "").replace(/\r\n?/g, "\n").split("\n");
+    el.replaceChildren();
+    let paragraphLines = [];
+    let activeList = null;
+    let fencedLines = null;
+
+    function appendText(parent, value) {
+      if (!value) return;
+      const textSpan = document.createElement("span");
+      textSpan.textContent = value;
+      parent.appendChild(textSpan);
+    }
+
+    function renderInline(parent, value) {
+      let index = 0;
+      let plainText = "";
+      const flushText = () => {
+        appendText(parent, plainText);
+        plainText = "";
+      };
+      const appendFormatted = (tagName, content) => {
+        flushText();
+        const formatted = document.createElement(tagName);
+        renderInline(formatted, content);
+        parent.appendChild(formatted);
+      };
+      const isWordCharacter = (character) => Boolean(character && /[\p{L}\p{N}]/u.test(character));
+
+      while (index < value.length) {
+        const remaining = value.slice(index);
+        let match = remaining.match(/^\*\*(.+?)\*\*/);
+        if (!match) match = remaining.match(/^__(.+?)__/);
+        if (match) {
+          appendFormatted("strong", match[1]);
+          index += match[0].length;
+          continue;
+        }
+
+        match = remaining.match(/^`([^`]+)`/);
+        if (match) {
+          flushText();
+          const code = document.createElement("code");
+          code.textContent = match[1];
+          parent.appendChild(code);
+          index += match[0].length;
+          continue;
+        }
+
+        if (value[index] === "[") {
+          const labelEnd = value.indexOf("](", index + 1);
+          const linkEnd = labelEnd < 0 ? -1 : value.indexOf(")", labelEnd + 2);
+          if (labelEnd > index + 1 && linkEnd > labelEnd + 2) {
+            const label = value.slice(index + 1, labelEnd);
+            const href = value.slice(labelEnd + 2, linkEnd);
+            if (/^(https?:\/\/|\/)/i.test(href)) {
+              flushText();
+              const link = document.createElement("a");
+              link.setAttribute("href", href);
+              link.target = "_blank";
+              link.rel = "noopener noreferrer";
+              renderInline(link, label);
+              parent.appendChild(link);
+            } else {
+              plainText += value.slice(index, linkEnd + 1);
+            }
+            index = linkEnd + 1;
+            continue;
+          }
+        }
+
+        if (value[index] === "*" && value[index + 1] !== "*") {
+          match = remaining.match(/^\*([^*]+?)\*(?!\*)/);
+          if (match) {
+            appendFormatted("em", match[1]);
+            index += match[0].length;
+            continue;
+          }
+        }
+
+        if (value[index] === "_" && value[index + 1] !== "_" && !isWordCharacter(value[index - 1])) {
+          match = remaining.match(/^_([^_]+)_/);
+          if (match) {
+            const afterDelimiter = value[index + match[0].length];
+            if (afterDelimiter !== "_" && !isWordCharacter(afterDelimiter)) {
+              appendFormatted("em", match[1]);
+              index += match[0].length;
+              continue;
+            }
+          }
+        }
+
+        plainText += value[index];
+        index += 1;
+      }
+      flushText();
+    }
+
+    function appendParagraph() {
+      if (!paragraphLines.length) return;
+      const paragraph = document.createElement("p");
+      paragraphLines.forEach((line, index) => {
+        if (index) paragraph.appendChild(document.createElement("br"));
+        renderInline(paragraph, line);
+      });
+      el.appendChild(paragraph);
+      paragraphLines = [];
+    }
+
+    function appendCodeBlock(codeLines) {
+      const pre = document.createElement("pre");
+      const code = document.createElement("code");
+      code.textContent = codeLines.join("\n");
+      pre.appendChild(code);
+      el.appendChild(pre);
+    }
+
+    for (const line of lines) {
+      if (fencedLines !== null) {
+        if (/^\s*```\s*$/.test(line)) {
+          appendCodeBlock(fencedLines);
+          fencedLines = null;
+        } else {
+          fencedLines.push(line);
+        }
+        continue;
+      }
+
+      if (/^\s*```/.test(line)) {
+        appendParagraph();
+        activeList = null;
+        fencedLines = [];
+        continue;
+      }
+
+      if (!line.trim()) {
+        appendParagraph();
+        activeList = null;
+        continue;
+      }
+
+      const heading = line.match(/^ {0,3}#{1,3}[ \t]+(.*)$/);
+      if (heading) {
+        appendParagraph();
+        activeList = null;
+        const paragraph = document.createElement("p");
+        paragraph.className = "ai-md-h";
+        renderInline(paragraph, heading[1]);
+        el.appendChild(paragraph);
+        continue;
+      }
+
+      const unordered = line.match(/^\s*[-*•]\s+(.*)$/);
+      const ordered = line.match(/^\s*(\d+)[.)]\s+(.*)$/);
+      if (unordered || ordered) {
+        appendParagraph();
+        const type = ordered ? "ol" : "ul";
+        if (!activeList || activeList.tagName.toLowerCase() !== type) {
+          activeList = document.createElement(type);
+          if (ordered && Number(ordered[1]) > 1) activeList.start = Number(ordered[1]);
+          el.appendChild(activeList);
+        }
+        const item = document.createElement("li");
+        renderInline(item, unordered ? unordered[1] : ordered[2]);
+        activeList.appendChild(item);
+        continue;
+      }
+
+      activeList = null;
+      paragraphLines.push(line);
+    }
+
+    if (fencedLines !== null) appendCodeBlock(fencedLines);
+    appendParagraph();
+  }
+
   function renderAiStoredMessage(message, approvals) {
     const box = document.getElementById("ai-messages");
     if (!box) return;
@@ -343,7 +519,11 @@
       && typeof message.content === "string"
       && message.content.startsWith("AI provider error:");
     item.className = "ai-msg " + (message.role === "user" ? "user" : "assistant") + (providerError ? " error" : "");
-    item.textContent = message.content || "";
+    if (message.role === "assistant" && !providerError) {
+      renderAiMarkdown(item, message.content || "");
+    } else {
+      item.textContent = message.content || "";
+    }
     const trace = Array.isArray(message.tool_trace) ? message.tool_trace : [];
     if (trace.length) {
       const details = document.createElement("details");
@@ -501,7 +681,7 @@
         pending.textContent = data.error || "Could not reach assistant.";
         return;
       }
-      pending.textContent = data.reply || "Assistant returned an empty response.";
+      renderAiMarkdown(pending, data.reply || "Assistant returned an empty response.");
       if (data.conversation_id) aiConversationId = data.conversation_id;
       if (data.draft_reply && aiContext.id) {
         const link = document.createElement("a");
@@ -537,6 +717,8 @@
           if (job.status === "failed") {
             progress.classList.add("error");
             progress.textContent = job.error || job.progress || "Provider request failed.";
+          } else if (job.status === "completed" && typeof job.result === "string" && job.result) {
+            renderAiMarkdown(pending, job.result);
           } else {
             progress.textContent = job.progress || job.status || "Working…";
           }

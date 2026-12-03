@@ -1341,6 +1341,39 @@ body.ai-expanded .ai-foot-inner {
   color: var(--text-2);
   width: 100%;
 }
+.ai-msg.assistant p { margin: 0 0 6px; }
+.ai-msg.assistant p:last-child { margin-bottom: 0; }
+.ai-msg.assistant .ai-md-h { color: var(--text); font-weight: 650; }
+.ai-msg.assistant ul,
+.ai-msg.assistant ol { margin: 4px 0 6px; padding-left: 18px; }
+.ai-msg.assistant li { margin: 2px 0; }
+.ai-msg.assistant a { color: var(--accent-text); text-decoration: underline; text-underline-offset: 2px; }
+.ai-msg.assistant code {
+  padding: 2px 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: color-mix(in srgb, var(--border-strong) 35%, var(--elevated));
+  font-family: var(--font-mono);
+  font-size: 11px;
+}
+.ai-msg.assistant pre {
+  max-width: 100%;
+  margin: 6px 0;
+  padding: 9px 10px;
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  white-space: pre;
+}
+.ai-msg.assistant pre code {
+  display: block;
+  padding: 0;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  white-space: pre;
+}
 .ai-msg.error {
   background: var(--danger-soft);
   border-color: var(--danger);
