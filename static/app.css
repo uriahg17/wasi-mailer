@@ -2391,6 +2391,59 @@ input[type="file"]::file-selector-button:hover { background: var(--hover); color
 }
 .auth-links a { color: var(--accent); text-decoration: none; }
 .auth-links a:hover { text-decoration: underline; }
+.login-card.setup-card { max-width: 520px; }
+.setup-steps {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 7px;
+  margin: 0 0 18px;
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.45;
+}
+.setup-step { white-space: nowrap; }
+.setup-step.is-active { color: var(--text); font-weight: 650; }
+.setup-step-separator { color: var(--muted); }
+.setup-checks { list-style: none; margin: 0; padding: 0; }
+.setup-check {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 0;
+  border-bottom: 1px solid var(--border);
+}
+.setup-check:first-child { padding-top: 2px; }
+.setup-check-copy { display: grid; gap: 4px; min-width: 0; }
+.setup-check-copy strong { color: var(--text); font-size: 13px; font-weight: 600; }
+.setup-check-copy > span { color: var(--muted); font-size: 12px; line-height: 1.45; }
+.setup-state { flex: 0 0 auto; font-size: 11px; font-weight: 650; white-space: nowrap; }
+.setup-state.is-good { color: var(--ok); }
+.setup-state.is-blocked { color: var(--danger); }
+.setup-state.is-warning { color: var(--accent); }
+.setup-actions { display: grid; gap: 9px; margin-top: 18px; }
+.setup-action-form { margin: 0; }
+.setup-action-form .pill-btn,
+.setup-continue,
+.setup-submit {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  min-height: 40px;
+}
+.setup-continue[disabled] { cursor: not-allowed; opacity: 0.48; }
+.setup-field-hint { margin: 5px 0 0; color: var(--muted); font-size: 11px; line-height: 1.4; }
+.setup-provider-note { margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.setup-skip { margin: 16px 0 0; text-align: center; font-size: 12px; }
+.setup-skip a { color: var(--accent); text-decoration: none; text-underline-offset: 3px; }
+.setup-skip a:hover { text-decoration: underline; }
+@media (max-width: 480px) {
+  .login-card.setup-card { padding: 24px 20px; }
+  .setup-steps { gap: 5px; font-size: 10.5px; }
+  .setup-check { gap: 10px; }
+}
 
 /* Modals: Command Palette, Search, Create Contact, Lightbox */
 .modal-backdrop {

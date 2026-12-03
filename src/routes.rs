@@ -17,7 +17,7 @@ use wasi_forge::auth::{
     build_session_cookie, clear_session_cookie, extract_session_token, password,
 };
 use wasi_forge::db::SqlValue;
-use wasi_forge::db::{Database, SqlDialect};
+use wasi_forge::db::{Database, SqlDialect, migration_status, run_migrations};
 use wasi_forge::error::{ForgeError, Result, ValidationErrors};
 use wasi_forge::http_client::HttpRequest;
 use wasi_forge::mail::OutboundEmail;
@@ -94,7 +94,8 @@ use crate::views::{
     render_admin_section_page, render_calendar_page, render_compose_page, render_contacts_page,
     render_drive_page, render_forgot_password_page, render_inbox_page, render_login_page,
     render_mailbox_detail_page, render_message_page, render_onboarding_page, render_register_page,
-    render_reset_password_page, render_search_page, render_settings_page, render_setup_page,
+    render_reset_password_page, render_search_page, render_settings_page, render_setup_domain_page,
+    render_setup_page, render_setup_system_page,
 };
 
 static DNS_STATUS_CACHE: OnceLock<Mutex<HashMap<String, (Instant, serde_json::Value)>>> =
@@ -174,6 +175,8 @@ pub struct AppState {
     pub secure_cookies: bool,
     /// SHA-256-derived key used to encrypt application-managed secrets.
     pub secret_key: [u8; 32],
+    /// Whether the app encryption key came from the development fallback secret.
+    pub secret_is_default: bool,
     /// Raw HMAC key from `WASI_MAILER_RELAY_SECRET` for signed inbound relay requests.
     pub relay_secret: Option<Vec<u8>>,
     /// Allowed origins for cookie-authenticated mutations.
@@ -694,6 +697,19 @@ struct CreateDomainInput {
 }
 
 #[derive(Debug, Deserialize)]
+struct SetupDomainPayload {
+    hostname: String,
+    local_part: String,
+    display_name: String,
+}
+
+struct CreatedDomain {
+    id: String,
+    name: String,
+    dns_mode: String,
+}
+
+#[derive(Debug, Deserialize)]
 struct UpdateDomainInput {
     name: String,
     dns_mode: String,
@@ -852,6 +868,131 @@ fn validate_domain_name(value: &str) -> Result<String> {
         return Err(ForgeError::BadRequest("invalid domain name".to_owned()));
     }
     Ok(name)
+}
+
+async fn create_domain_record(
+    state: &AppState,
+    raw_name: &str,
+    dns_mode: &str,
+) -> Result<CreatedDomain> {
+    let name = validate_domain_name(raw_name)?;
+    if !matches!(dns_mode, "manual" | "cloudflare") {
+        return Err(ForgeError::BadRequest(
+            "dns_mode must be manual or cloudflare".to_owned(),
+        ));
+    }
+    if state
+        .db
+        .query_one(
+            "SELECT id FROM domains WHERE lower(name) = lower(?)",
+            &[wasi_forge::db::SqlValue::from(name.as_str())],
+        )
+        .await?
+        .is_some()
+    {
+        return Err(ForgeError::Conflict("domain already exists".to_owned()));
+    }
+    let id = password::generate_opaque_token("dom")?;
+    state
+        .db
+        .execute(
+            "INSERT INTO domains (id, name, sending_provider, receiving_provider, dns_mode, status, created_at)
+             VALUES (?, ?, 'none', 'none', ?, 'pending', ?)",
+            &[
+                wasi_forge::db::SqlValue::from(id.as_str()),
+                wasi_forge::db::SqlValue::from(name.as_str()),
+                wasi_forge::db::SqlValue::from(dns_mode),
+                wasi_forge::db::SqlValue::from(state.clock.now_unix()),
+            ],
+        )
+        .await?;
+    Ok(CreatedDomain {
+        id,
+        name,
+        dns_mode: dns_mode.to_owned(),
+    })
+}
+
+async fn create_mailbox_record(
+    state: &AppState,
+    domain_id: &str,
+    address: &str,
+    display_name: &str,
+    owner_id: &str,
+) -> Result<String> {
+    let id = password::generate_opaque_token("mb")?;
+    let now = state.clock.now_unix();
+    state
+        .db
+        .execute(
+            "INSERT INTO mailboxes (id, domain_id, address, display_name, is_shared, created_at)
+             VALUES (?, ?, ?, ?, ?, ?)",
+            &[
+                wasi_forge::db::SqlValue::from(id.as_str()),
+                wasi_forge::db::SqlValue::from(domain_id),
+                wasi_forge::db::SqlValue::from(address),
+                wasi_forge::db::SqlValue::from(display_name),
+                wasi_forge::db::SqlValue::from(false),
+                wasi_forge::db::SqlValue::from(now),
+            ],
+        )
+        .await?;
+    state
+        .db
+        .execute(
+            "INSERT INTO mailbox_members (mailbox_id, user_id, permission, created_at)
+             VALUES (?, ?, 'full_access', ?)",
+            &[
+                wasi_forge::db::SqlValue::from(id.as_str()),
+                wasi_forge::db::SqlValue::from(owner_id),
+                wasi_forge::db::SqlValue::from(now),
+            ],
+        )
+        .await?;
+    ensure_system_folders(state.db.as_ref(), &id).await?;
+    Ok(id)
+}
+
+async fn first_domain_setup_available(state: &AppState) -> Result<bool> {
+    let row = state
+        .db
+        .query_one("SELECT COUNT(*) AS count FROM domains", &[])
+        .await?
+        .ok_or_else(|| ForgeError::Internal("domains count returned no row".to_owned()))?;
+    Ok(row.i64("count")? == 0)
+}
+
+async fn check_setup_storage(state: &AppState) -> Result<()> {
+    let token = password::generate_opaque_token("probe")?;
+    let key = format!("setup/probe-{}", token.trim_start_matches("probe_"));
+    let contents = Bytes::from_static(b"wasi-mailer setup probe");
+    if let Err(error) = state
+        .store
+        .put(&key, contents.clone(), Some("text/plain"))
+        .await
+    {
+        let _ = state.store.delete(&key).await;
+        return Err(error);
+    }
+    let stored = state.store.get(&key).await;
+    let deleted = state.store.delete(&key).await;
+    deleted?;
+    let stored = stored?;
+    if stored.is_some_and(|object| object.bytes == contents) {
+        Ok(())
+    } else {
+        Err(ForgeError::Internal(
+            "object storage probe could not be read back".to_owned(),
+        ))
+    }
+}
+
+async fn setup_system_ready(state: &AppState) -> Result<bool> {
+    let statuses = migration_status(state.db.as_ref(), crate::schema::MIGRATIONS).await?;
+    if statuses.iter().any(|status| status.applied_at.is_none()) {
+        return Ok(false);
+    }
+    Ok(check_setup_storage(state).await.is_ok())
 }
 
 async fn load_provider_credentials(
@@ -3417,6 +3558,7 @@ async fn create_auth_account(
     display_name: &str,
     pw: &str,
     primary_admin: bool,
+    create_default_mailbox: bool,
 ) -> Result<User> {
     let email = email.trim().to_ascii_lowercase();
     let display_name = display_name.trim();
@@ -3448,34 +3590,44 @@ async fn create_auth_account(
             "an account already exists for this email".to_owned(),
         ));
     }
-    let domain_name = email
-        .rsplit_once('@')
-        .map(|(_, domain)| domain)
-        .ok_or_else(|| ForgeError::BadRequest("enter a valid email address".to_owned()))?;
-    let domain_id = if let Some(row) = state
-        .db
-        .query_one(
-            "SELECT id FROM domains WHERE lower(name) = lower(?)",
-            &[wasi_forge::db::SqlValue::from(domain_name)],
+    let domain_id = if create_default_mailbox {
+        let domain_name = email
+            .rsplit_once('@')
+            .map(|(_, domain)| domain)
+            .ok_or_else(|| ForgeError::BadRequest("enter a valid email address".to_owned()))?;
+        Some(
+            if let Some(row) = state
+                .db
+                .query_one(
+                    "SELECT id FROM domains WHERE lower(name) = lower(?)",
+                    &[wasi_forge::db::SqlValue::from(domain_name)],
+                )
+                .await?
+            {
+                row.text("id")?
+            } else {
+                let id = password::generate_opaque_token("dom")?;
+                state.db.execute(
+                    "INSERT INTO domains (id, name, sending_provider, receiving_provider, dns_mode, status, created_at)
+                     VALUES (?, ?, 'none', 'none', 'manual', 'pending', ?)",
+                    &[
+                        wasi_forge::db::SqlValue::from(id.as_str()),
+                        wasi_forge::db::SqlValue::from(domain_name),
+                        wasi_forge::db::SqlValue::from(state.clock.now_unix()),
+                    ],
+                ).await?;
+                id
+            },
         )
-        .await?
-    {
-        row.text("id")?
     } else {
-        let id = password::generate_opaque_token("dom")?;
-        state.db.execute(
-            "INSERT INTO domains (id, name, sending_provider, receiving_provider, dns_mode, status, created_at)
-             VALUES (?, ?, 'none', 'none', 'manual', 'pending', ?)",
-            &[
-                wasi_forge::db::SqlValue::from(id.as_str()),
-                wasi_forge::db::SqlValue::from(domain_name),
-                wasi_forge::db::SqlValue::from(state.clock.now_unix()),
-            ],
-        ).await?;
-        id
+        None
     };
     let user_id = password::generate_opaque_token("usr")?;
-    let mailbox_id = password::generate_opaque_token("mb")?;
+    let mailbox_id = if create_default_mailbox {
+        Some(password::generate_opaque_token("mb")?)
+    } else {
+        None
+    };
     let password_hash = password::hash_password(pw, 10)?;
     let now = state.clock.now_unix();
     let role = if primary_admin { "admin" } else { "member" };
@@ -3493,34 +3645,36 @@ async fn create_auth_account(
             wasi_forge::db::SqlValue::from(primary_admin),
         ],
     ).await?;
-    state
-        .db
-        .execute(
-            "INSERT INTO mailboxes (id, domain_id, address, display_name, is_shared, created_at)
-         VALUES (?, ?, ?, ?, ?, ?)",
-            &[
-                wasi_forge::db::SqlValue::from(mailbox_id.as_str()),
-                wasi_forge::db::SqlValue::from(domain_id.as_str()),
-                wasi_forge::db::SqlValue::from(email.as_str()),
-                wasi_forge::db::SqlValue::from(display_name),
-                wasi_forge::db::SqlValue::from(false),
-                wasi_forge::db::SqlValue::from(now),
-            ],
-        )
-        .await?;
-    state
-        .db
-        .execute(
-            "INSERT INTO mailbox_members (mailbox_id, user_id, permission, created_at)
-         VALUES (?, ?, 'full_access', ?)",
-            &[
-                wasi_forge::db::SqlValue::from(mailbox_id.as_str()),
-                wasi_forge::db::SqlValue::from(user_id.as_str()),
-                wasi_forge::db::SqlValue::from(now),
-            ],
-        )
-        .await?;
-    ensure_system_folders(state.db.as_ref(), &mailbox_id).await?;
+    if let (Some(domain_id), Some(mailbox_id)) = (domain_id.as_deref(), mailbox_id.as_deref()) {
+        state
+            .db
+            .execute(
+                "INSERT INTO mailboxes (id, domain_id, address, display_name, is_shared, created_at)
+                 VALUES (?, ?, ?, ?, ?, ?)",
+                &[
+                    wasi_forge::db::SqlValue::from(mailbox_id),
+                    wasi_forge::db::SqlValue::from(domain_id),
+                    wasi_forge::db::SqlValue::from(email.as_str()),
+                    wasi_forge::db::SqlValue::from(display_name),
+                    wasi_forge::db::SqlValue::from(false),
+                    wasi_forge::db::SqlValue::from(now),
+                ],
+            )
+            .await?;
+        state
+            .db
+            .execute(
+                "INSERT INTO mailbox_members (mailbox_id, user_id, permission, created_at)
+                 VALUES (?, ?, 'full_access', ?)",
+                &[
+                    wasi_forge::db::SqlValue::from(mailbox_id),
+                    wasi_forge::db::SqlValue::from(user_id.as_str()),
+                    wasi_forge::db::SqlValue::from(now),
+                ],
+            )
+            .await?;
+        ensure_system_folders(state.db.as_ref(), mailbox_id).await?;
+    }
     let general = load_general(state.db.as_ref()).await?;
     let preferences = crate::prefs::UserPreferences {
         time_zone: Some(general.default_timezone),
@@ -3552,13 +3706,28 @@ async fn create_auth_account(
 }
 
 async fn first_run_setup_available(state: &AppState) -> Result<bool> {
-    let count = state
+    let users_table = match state.db.dialect() {
+        SqlDialect::Sqlite => {
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'users'"
+        }
+        SqlDialect::Postgres => {
+            "SELECT table_name AS name FROM information_schema.tables
+             WHERE table_schema = current_schema() AND table_name = 'users'"
+        }
+        SqlDialect::Mysql => {
+            "SELECT TABLE_NAME AS name FROM information_schema.TABLES
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'users'"
+        }
+    };
+    if state.db.query_one(users_table, &[]).await?.is_none() {
+        return Ok(true);
+    }
+    let row = state
         .db
         .query_one("SELECT COUNT(*) AS count FROM users", &[])
         .await?
-        .map(|row| row.i64("count").unwrap_or(0))
-        .unwrap_or(0);
-    Ok(count == 0)
+        .ok_or_else(|| ForgeError::Internal("users count returned no row".to_owned()))?;
+    Ok(row.i64("count")? == 0)
 }
 
 async fn claim_first_run_setup(state: &AppState) -> Result<bool> {
@@ -3840,6 +4009,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     let router = router.get("/register", move |req| {
         let s = Arc::clone(&s);
         async move {
+            match first_run_setup_available(&s).await {
+                Ok(true) => return Redirect::see_other("/setup").into_response(),
+                Ok(false) => {}
+                Err(error) => return error.into_response(),
+            }
             let general = match load_general(s.db.as_ref()).await {
                 Ok(general) => general,
                 Err(error) => return error.into_response(),
@@ -3969,6 +4143,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 &input.display_name,
                 &input.password,
                 false,
+                true,
             )
             .await
             {
@@ -4016,6 +4191,72 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 return response;
             }
             let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            let pending = migration_status(s.db.as_ref(), crate::schema::MIGRATIONS)
+                .await
+                .ok()
+                .map(|statuses| {
+                    statuses
+                        .iter()
+                        .filter(|status| status.applied_at.is_none())
+                        .count()
+                });
+            let storage_writable = check_setup_storage(&s).await.is_ok();
+            Html(render_setup_system_page(
+                true,
+                pending,
+                storage_writable,
+                !s.secret_is_default,
+                branding.as_ref(),
+            ))
+            .into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.post("/setup/prepare", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            match first_run_setup_available(&s).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    return ForgeError::NotFound("setup is not available".to_owned())
+                        .into_response();
+                }
+                Err(error) => return error.into_response(),
+            }
+            if let Err(error) = run_migrations(s.db.as_ref(), crate::schema::MIGRATIONS).await {
+                return error.into_response();
+            }
+            audit_request(
+                &s,
+                &req,
+                None,
+                "auth.setup.prepare",
+                None,
+                serde_json::json!({ "migrations": crate::schema::MIGRATIONS.len() }),
+            )
+            .await;
+            Redirect::see_other("/setup").into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/setup/admin", move |_req| {
+        let s = Arc::clone(&s);
+        async move {
+            let available = match first_run_setup_available(&s).await {
+                Ok(available) => available,
+                Err(error) => return error.into_response(),
+            };
+            if !available {
+                return ForgeError::NotFound("setup is not available".to_owned()).into_response();
+            }
+            match setup_system_ready(&s).await {
+                Ok(true) => {}
+                Ok(false) => return Redirect::see_other("/setup").into_response(),
+                Err(error) => return error.into_response(),
+            }
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
             Html(render_setup_page(None, branding.as_ref())).into_response()
         }
     })?;
@@ -4035,6 +4276,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         .into_response();
                 *response.status_mut() = StatusCode::NOT_FOUND;
                 return response;
+            }
+            match setup_system_ready(&s).await {
+                Ok(true) => {}
+                Ok(false) => return Redirect::see_other("/setup").into_response(),
+                Err(error) => return error.into_response(),
             }
             let claimed = match claim_first_run_setup(&s).await {
                 Ok(claimed) => claimed,
@@ -4075,8 +4321,15 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 *response.status_mut() = StatusCode::NOT_FOUND;
                 return response;
             }
-            match create_auth_account(&s, &input.email, &input.display_name, &input.password, true)
-                .await
+            match create_auth_account(
+                &s,
+                &input.email,
+                &input.display_name,
+                &input.password,
+                true,
+                false,
+            )
+            .await
             {
                 Ok(user) => {
                     release_first_run_setup(&s).await;
@@ -4089,7 +4342,23 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         serde_json::json!({ "primary_admin": true }),
                     )
                     .await;
-                    Redirect::see_other("/login").into_response()
+                    let sessions = DbSessionStore::new(s.db.as_ref());
+                    let issued = match sessions
+                        .create(&user.id, s.clock.now_unix(), DEFAULT_SESSION_TTL_SECS)
+                        .await
+                    {
+                        Ok(issued) => issued,
+                        Err(error) => return error.into_response(),
+                    };
+                    let cookie = build_session_cookie(
+                        DEFAULT_SESSION_COOKIE,
+                        &issued.raw_token,
+                        DEFAULT_SESSION_TTL_SECS,
+                        s.secure_cookies,
+                    );
+                    let mut response = Redirect::see_other("/setup/domain").into_response();
+                    append_header(&mut response, header::SET_COOKIE, &cookie);
+                    response
                 }
                 Err(error) => {
                     release_first_run_setup(&s).await;
@@ -4104,6 +4373,197 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             }
         }
     })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/setup/domain", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            match first_domain_setup_available(&s).await {
+                Ok(true) => {}
+                Ok(false) => return Redirect::see_other("/inbox").into_response(),
+                Err(error) => return error.into_response(),
+            }
+            let local_part = actor.email.split_once('@').map_or("", |(local, _)| local);
+            let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+            Html(render_setup_domain_page(
+                "",
+                local_part,
+                &actor.display_name,
+                None,
+                branding.as_ref(),
+            ))
+            .into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router =
+        router.post("/setup/domain", move |req| {
+            let s = Arc::clone(&s);
+            async move {
+                let actor = match authenticate_admin(&s, &req).await {
+                    Ok(actor) => actor,
+                    Err(error) => return error.into_response(),
+                };
+                match first_domain_setup_available(&s).await {
+                    Ok(true) => {}
+                    Ok(false) => return Redirect::see_other("/inbox").into_response(),
+                    Err(error) => return error.into_response(),
+                }
+                let branding = get_domain_branding(s.db.as_ref(), "dom_demo").await.ok();
+                let input: SetupDomainPayload = match req.form() {
+                    Ok(input) => input,
+                    Err(_) => {
+                        let mut response = Html(render_setup_domain_page(
+                            "",
+                            "",
+                            &actor.display_name,
+                            Some("Check the domain and mailbox details and try again"),
+                            branding.as_ref(),
+                        ))
+                        .into_response();
+                        *response.status_mut() = StatusCode::BAD_REQUEST;
+                        return response;
+                    }
+                };
+                let hostname = input.hostname.trim();
+                let local_part = input.local_part.trim().to_ascii_lowercase();
+                let display_name = input.display_name.trim();
+                let domain_name = validate_domain_name(hostname).ok();
+                let mut validation_error = None;
+                if domain_name.is_none() {
+                    validation_error = Some("Enter a valid domain name");
+                } else if local_part.is_empty()
+                    || local_part.len() > 64
+                    || !local_part.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+')
+                    })
+                {
+                    validation_error = Some(
+                        "Use letters, numbers, dots, plus, underscore, or hyphen for the mailbox",
+                    );
+                } else if !(2..=80).contains(&display_name.chars().count()) {
+                    validation_error = Some("Display name must be between 2 and 80 characters");
+                }
+                if let Some(error) = validation_error {
+                    let mut response = Html(render_setup_domain_page(
+                        hostname,
+                        &local_part,
+                        display_name,
+                        Some(error),
+                        branding.as_ref(),
+                    ))
+                    .into_response();
+                    *response.status_mut() = StatusCode::BAD_REQUEST;
+                    return response;
+                }
+
+                let Some(domain_name) = domain_name else {
+                    return ForgeError::BadRequest("invalid domain name".to_owned())
+                        .into_response();
+                };
+                let address = format!("{local_part}@{domain_name}");
+                if !wasi_forge::validation::is_valid_email(&address) {
+                    let mut response = Html(render_setup_domain_page(
+                        hostname,
+                        &local_part,
+                        display_name,
+                        Some("Enter a valid mailbox address"),
+                        branding.as_ref(),
+                    ))
+                    .into_response();
+                    *response.status_mut() = StatusCode::BAD_REQUEST;
+                    return response;
+                }
+                match s
+                    .db
+                    .query_one(
+                        "SELECT id FROM mailboxes WHERE lower(address) = ?
+                     UNION ALL SELECT id FROM mailbox_aliases WHERE lower(address) = ? LIMIT 1",
+                        &[
+                            wasi_forge::db::SqlValue::from(address.as_str()),
+                            wasi_forge::db::SqlValue::from(address.as_str()),
+                        ],
+                    )
+                    .await
+                {
+                    Ok(Some(_)) => {
+                        let mut response = Html(render_setup_domain_page(
+                            hostname,
+                            &local_part,
+                            display_name,
+                            Some("That mailbox address is already in use"),
+                            branding.as_ref(),
+                        ))
+                        .into_response();
+                        *response.status_mut() = StatusCode::CONFLICT;
+                        return response;
+                    }
+                    Ok(None) => {}
+                    Err(error) => return error.into_response(),
+                }
+                let domain = match create_domain_record(&s, &domain_name, "manual").await {
+                    Ok(domain) => domain,
+                    Err(error) => {
+                        let message = match &error {
+                            ForgeError::Conflict(_) => "This domain is already in use",
+                            ForgeError::BadRequest(_) => "Enter a valid domain name",
+                            _ => "The domain could not be created. Try again.",
+                        };
+                        let mut response = Html(render_setup_domain_page(
+                            hostname,
+                            &local_part,
+                            display_name,
+                            Some(message),
+                            branding.as_ref(),
+                        ))
+                        .into_response();
+                        *response.status_mut() = error.status_code();
+                        return response;
+                    }
+                };
+                let mailbox_id =
+                    match create_mailbox_record(&s, &domain.id, &address, display_name, &actor.id)
+                        .await
+                    {
+                        Ok(id) => id,
+                        Err(error) => {
+                            let _ =
+                                s.db.execute(
+                                    "DELETE FROM mailboxes WHERE domain_id = ?",
+                                    &[wasi_forge::db::SqlValue::from(domain.id.as_str())],
+                                )
+                                .await;
+                            let _ =
+                                s.db.execute(
+                                    "DELETE FROM domains WHERE id = ?",
+                                    &[wasi_forge::db::SqlValue::from(domain.id.as_str())],
+                                )
+                                .await;
+                            return error.into_response();
+                        }
+                    };
+                audit_request(
+                    &s,
+                    &req,
+                    Some(&actor.id),
+                    "auth.setup.domain",
+                    Some(("domain", &domain.id)),
+                    serde_json::json!({
+                        "mailbox_id": mailbox_id,
+                        "address": address,
+                        "sending_provider": "none",
+                        "receiving_provider": "none"
+                    }),
+                )
+                .await;
+                Redirect::see_other("/inbox").into_response()
+            }
+        })?;
 
     let s = Arc::clone(&state);
     let router = router.get("/api/admin/invites", move |req| {
@@ -7995,6 +8455,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     let router = router.get("/", move |req| {
         let s = Arc::clone(&s);
         async move {
+            match first_run_setup_available(&s).await {
+                Ok(true) => return Redirect::see_other("/setup").into_response(),
+                Ok(false) => {}
+                Err(error) => return error.into_response(),
+            }
             if let Ok(user) = authenticate(&s, &req).await {
                 let target = if user_needs_onboarding(&s, &user).await {
                     "/onboarding"
@@ -9901,71 +10366,122 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     let router = router.post("/api/admin/mailboxes", move |req| {
         let s = Arc::clone(&s);
         async move {
-            let actor = match authenticate_admin(&s, &req).await { Ok(user) => user, Err(error) => return error.into_response() };
-            let input: AdminMailboxCreateInput = match req.json() { Ok(input) => input, Err(_) => return settings_validation_response("mailbox", "invalid mailbox request") };
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let input: AdminMailboxCreateInput = match req.json() {
+                Ok(input) => input,
+                Err(_) => {
+                    return settings_validation_response("mailbox", "invalid mailbox request");
+                }
+            };
             let local = input.local_part.trim().to_ascii_lowercase();
-            if local.is_empty() || local.len() > 64 || !local.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+')) {
-                return settings_validation_response("local_part", "use letters, numbers, dots, plus, underscore or hyphen");
+            if local.is_empty()
+                || local.len() > 64
+                || !local.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'+')
+                })
+            {
+                return settings_validation_response(
+                    "local_part",
+                    "use letters, numbers, dots, plus, underscore or hyphen",
+                );
             }
-            let Some(domain) = (match s.db.query_one(
-                "SELECT name FROM domains WHERE id = ?",
-                &[wasi_forge::db::SqlValue::from(input.domain_id.as_str())],
-            ).await { Ok(row) => row, Err(error) => return error.into_response() }) else {
+            let Some(domain) = (match s
+                .db
+                .query_one(
+                    "SELECT name FROM domains WHERE id = ?",
+                    &[wasi_forge::db::SqlValue::from(input.domain_id.as_str())],
+                )
+                .await
+            {
+                Ok(row) => row,
+                Err(error) => return error.into_response(),
+            }) else {
                 return settings_validation_response("domain_id", "domain not found");
             };
-            let domain_name = match domain.text("name") { Ok(name) => name.to_ascii_lowercase(), Err(error) => return error.into_response() };
+            let domain_name = match domain.text("name") {
+                Ok(name) => name.to_ascii_lowercase(),
+                Err(error) => return error.into_response(),
+            };
             let address = format!("{local}@{domain_name}");
-            if !wasi_forge::validation::is_valid_email(&address) || input.display_name.trim().is_empty() {
-                return settings_validation_response("mailbox", "valid address and display name are required");
+            if !wasi_forge::validation::is_valid_email(&address)
+                || input.display_name.trim().is_empty()
+            {
+                return settings_validation_response(
+                    "mailbox",
+                    "valid address and display name are required",
+                );
             }
-            match s.db.query_one(
-                "SELECT id FROM mailboxes WHERE lower(address) = ?
+            match s
+                .db
+                .query_one(
+                    "SELECT id FROM mailboxes WHERE lower(address) = ?
                  UNION ALL SELECT id FROM mailbox_aliases WHERE lower(address) = ? LIMIT 1",
-                &[wasi_forge::db::SqlValue::from(address.as_str()), wasi_forge::db::SqlValue::from(address.as_str())],
-            ).await {
-                Ok(Some(_)) => return settings_validation_response("local_part", "mailbox address is already in use"),
+                    &[
+                        wasi_forge::db::SqlValue::from(address.as_str()),
+                        wasi_forge::db::SqlValue::from(address.as_str()),
+                    ],
+                )
+                .await
+            {
+                Ok(Some(_)) => {
+                    return settings_validation_response(
+                        "local_part",
+                        "mailbox address is already in use",
+                    );
+                }
                 Ok(None) => {}
                 Err(error) => return error.into_response(),
             }
-            let owner = match s.db.query_one(
-                "SELECT id, display_name FROM users WHERE id = ? AND deleted_at IS NULL",
-                &[wasi_forge::db::SqlValue::from(input.owner_id.as_str())],
-            ).await {
+            let owner = match s
+                .db
+                .query_one(
+                    "SELECT id, display_name FROM users WHERE id = ? AND deleted_at IS NULL",
+                    &[wasi_forge::db::SqlValue::from(input.owner_id.as_str())],
+                )
+                .await
+            {
                 Ok(Some(row)) => row,
-                Ok(None) => return settings_validation_response("owner_id", "active account not found"),
+                Ok(None) => {
+                    return settings_validation_response("owner_id", "active account not found");
+                }
                 Err(error) => return error.into_response(),
             };
-            let id = match password::generate_opaque_token("mb") { Ok(id) => id, Err(error) => return error.into_response() };
             let owner_id = owner.text("id").unwrap_or_default();
             let owner_name = owner.text("display_name").unwrap_or_default();
-            let name = if input.display_name.trim().is_empty() { owner_name } else { input.display_name.trim().to_owned() };
-            let now = s.clock.now_unix();
-            if let Err(error) = s.db.execute(
-                "INSERT INTO mailboxes (id, domain_id, address, display_name, is_shared, created_at)
-                 VALUES (?, ?, ?, ?, ?, ?)",
-                &[
-                    wasi_forge::db::SqlValue::from(id.as_str()),
-                    wasi_forge::db::SqlValue::from(input.domain_id.as_str()),
-                    wasi_forge::db::SqlValue::from(address.as_str()),
-                    wasi_forge::db::SqlValue::from(name.as_str()),
-                    wasi_forge::db::SqlValue::from(false),
-                    wasi_forge::db::SqlValue::from(now),
-                ],
-            ).await { return error.into_response(); }
-            if let Err(error) = s.db.execute(
-                "INSERT INTO mailbox_members (mailbox_id, user_id, permission, created_at) VALUES (?, ?, 'full_access', ?)",
-                &[wasi_forge::db::SqlValue::from(id.as_str()), wasi_forge::db::SqlValue::from(owner_id.as_str()), wasi_forge::db::SqlValue::from(now)],
-            ).await { return error.into_response(); }
-            if let Err(error) = ensure_system_folders(s.db.as_ref(), &id).await { return error.into_response(); }
+            let name = if input.display_name.trim().is_empty() {
+                owner_name
+            } else {
+                input.display_name.trim().to_owned()
+            };
+            let id = match create_mailbox_record(&s, &input.domain_id, &address, &name, &owner_id)
+                .await
+            {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
             if let Err(error) = sync_cloudflare_address(&s, &address, true).await {
-                let _ = s.db.execute(
-                    "DELETE FROM mailboxes WHERE id = ?",
-                    &[wasi_forge::db::SqlValue::from(id.as_str())],
-                ).await;
+                let _ =
+                    s.db.execute(
+                        "DELETE FROM mailboxes WHERE id = ?",
+                        &[wasi_forge::db::SqlValue::from(id.as_str())],
+                    )
+                    .await;
                 return error.into_response();
             }
-            audit_request(&s, &req, Some(&actor.id), "admin.mailbox.create", Some(("mailbox", &id)), serde_json::json!({ "address": address, "owner_id": owner_id })).await;
-            let mut response = Json(serde_json::json!({ "id": id, "address": address })).into_response();
+            audit_request(
+                &s,
+                &req,
+                Some(&actor.id),
+                "admin.mailbox.create",
+                Some(("mailbox", &id)),
+                serde_json::json!({ "address": address, "owner_id": owner_id }),
+            )
+            .await;
+            let mut response =
+                Json(serde_json::json!({ "id": id, "address": address })).into_response();
             *response.status_mut() = StatusCode::CREATED;
             response
         }
@@ -10652,42 +11168,29 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(input) => input,
                 Err(error) => return error.into_response(),
             };
-            let name = match validate_domain_name(&input.name) {
-                Ok(name) => name,
-                Err(error) => return error.into_response(),
-            };
             let dns_mode = input.dns_mode.unwrap_or_else(|| "manual".to_owned());
-            if !matches!(dns_mode.as_str(), "manual" | "cloudflare") {
-                return ForgeError::BadRequest("dns_mode must be manual or cloudflare".to_owned())
-                    .into_response();
-            }
-            let exists = s.db.query_one(
-                "SELECT id FROM domains WHERE lower(name) = lower(?)",
-                &[wasi_forge::db::SqlValue::from(name.as_str())],
-            ).await;
-            if matches!(exists, Ok(Some(_))) {
-                return ForgeError::Conflict("domain already exists".to_owned()).into_response();
-            }
-            if let Err(error) = exists {
-                return error.into_response();
-            }
-            let id = match password::generate_opaque_token("dom") {
-                Ok(id) => id,
+            let domain = match create_domain_record(&s, &input.name, &dns_mode).await {
+                Ok(domain) => domain,
                 Err(error) => return error.into_response(),
             };
-            if let Err(error) = s.db.execute(
-                "INSERT INTO domains (id, name, sending_provider, receiving_provider, dns_mode, status, created_at) VALUES (?, ?, 'none', 'none', ?, 'pending', ?)",
-                &[
-                    wasi_forge::db::SqlValue::from(id.as_str()),
-                    wasi_forge::db::SqlValue::from(name.as_str()),
-                    wasi_forge::db::SqlValue::from(dns_mode.as_str()),
-                    wasi_forge::db::SqlValue::from(s.clock.now_unix()),
-                ],
-            ).await {
-                return error.into_response();
-            }
-            audit_request(&s, &req, Some(&actor.id), "admin.domain.create", Some(("domain", &id)), serde_json::json!({"name":name})).await;
-            Json(serde_json::json!({"id":id,"name":name,"sending_provider":"none","receiving_provider":"none","dns_mode":dns_mode,"status":"pending"})).into_response()
+            audit_request(
+                &s,
+                &req,
+                Some(&actor.id),
+                "admin.domain.create",
+                Some(("domain", &domain.id)),
+                serde_json::json!({ "name": domain.name.clone() }),
+            )
+            .await;
+            Json(serde_json::json!({
+                "id": domain.id,
+                "name": domain.name,
+                "sending_provider": "none",
+                "receiving_provider": "none",
+                "dns_mode": domain.dns_mode,
+                "status": "pending"
+            }))
+            .into_response()
         }
     })?;
 
@@ -17660,6 +18163,11 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     let router = router.get("/login", move |req| {
         let s = Arc::clone(&s);
         async move {
+            match first_run_setup_available(&s).await {
+                Ok(true) => return Redirect::see_other("/setup").into_response(),
+                Ok(false) => {}
+                Err(error) => return error.into_response(),
+            }
             if let Ok(user) = authenticate(&s, &req).await {
                 let target = if user_needs_onboarding(&s, &user).await {
                     "/onboarding"

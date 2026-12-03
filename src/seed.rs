@@ -4,6 +4,7 @@ use bytes::Bytes;
 use wasi_forge::auth::password::{PASSKEY_ONLY_SENTINEL, hash_password};
 use wasi_forge::db::{Database, SqlValue};
 use wasi_forge::error::Result;
+use wasi_forge::seed::Seeder;
 use wasi_forge::storage::ObjectStore;
 
 /// Demo admin email seeded by [`seed_demo_data`].
@@ -14,6 +15,22 @@ pub const DEMO_BOB_EMAIL: &str = "bob@example.test";
 pub const DEMO_PASSKEY_EMAIL: &str = "passkey@example.test";
 /// Demo password shared by Alice and Bob in local fixtures.
 pub const DEMO_PASSWORD: &str = "demo-password-123";
+
+/// Seeds the complete local demo workspace.
+pub struct DemoSeeder;
+
+#[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
+#[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
+impl Seeder for DemoSeeder {
+    fn name(&self) -> &'static str {
+        "demo"
+    }
+
+    async fn run(&self, db: &dyn Database, store: &dyn ObjectStore) -> Result<()> {
+        seed_demo_data(db, store).await?;
+        seed_workspace_demo_data(db, store).await
+    }
+}
 
 /// Idempotently seeds demo domain, users, personal/shared mailboxes, folders, messages, and an attachment.
 pub async fn seed_demo_data(db: &dyn Database, store: &dyn ObjectStore) -> Result<()> {

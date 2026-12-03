@@ -591,6 +591,17 @@ fn render_public_auth_page(
     error: Option<&str>,
     branding: Option<&DomainBranding>,
 ) -> String {
+    render_public_auth_page_with_class(title, subtitle, body, error, branding, "")
+}
+
+fn render_public_auth_page_with_class(
+    title: &str,
+    subtitle: &str,
+    body: &str,
+    error: Option<&str>,
+    branding: Option<&DomainBranding>,
+    card_class: &str,
+) -> String {
     let brand = app_name(branding);
     let brand_mark = brand_mark_html(branding);
     let feedback = error.map_or_else(String::new, |message| {
@@ -611,7 +622,7 @@ fn render_public_auth_page(
 </head>
 <body>
   <main class="login-shell">
-    <section class="login-card">
+    <section class="login-card {card_class}">
       <div class="login-head">
         <a class="brand-link" href="/login">{brand_mark}<span>{brand}</span></a>
         <div class="seg-pills">
@@ -630,6 +641,7 @@ fn render_public_auth_page(
         title = encode_text(title),
         brand = encode_text(brand),
         subtitle = encode_text(subtitle),
+        card_class = card_class,
     )
 }
 
@@ -671,19 +683,205 @@ pub fn render_register_page(
 /// Renders the first-run administrator form.
 #[must_use]
 pub fn render_setup_page(error: Option<&str>, branding: Option<&DomainBranding>) -> String {
-    let body = r#"<form method="post" action="/setup" class="form-stack">
+    let body = format!(
+        r#"{}
+<form method="post" action="/setup" class="form-stack">
   <div><label class="field-label" for="display-name">Display name</label><input class="input" id="display-name" name="display_name" minlength="2" maxlength="80" autocomplete="name" required></div>
   <div><label class="field-label" for="email">Administrator email</label><input class="input" id="email" name="email" type="email" autocomplete="username" required></div>
   <div><label class="field-label" for="password">Password</label><input class="input" id="password" name="password" type="password" minlength="8" autocomplete="new-password" required></div>
   <button type="submit" class="pill-btn primary" style="justify-content:center;height:36px;width:100%">Create administrator</button>
-</form>"#;
-    render_public_auth_page(
+</form>"#,
+        render_setup_steps(2)
+    );
+    render_public_auth_page_with_class(
         "First-run setup",
         "Create the primary administrator",
-        body,
+        &body,
         error,
         branding,
+        "setup-card",
     )
+}
+
+/// Renders the first-run system checks and migration preparation step.
+#[must_use]
+pub fn render_setup_system_page(
+    database_connected: bool,
+    pending_migrations: Option<usize>,
+    storage_writable: bool,
+    secret_configured: bool,
+    branding: Option<&DomainBranding>,
+) -> String {
+    let migration_detail = match pending_migrations {
+        Some(0) => "0 migrations pending. All migrations are applied.".to_owned(),
+        Some(count) => format!(
+            "{count} migration{} pending.",
+            if count == 1 { "" } else { "s" }
+        ),
+        None => "Pending migrations could not be checked.".to_owned(),
+    };
+    let migration_state = if pending_migrations == Some(0) {
+        "Ready"
+    } else {
+        "Action needed"
+    };
+    let migration_tone = if pending_migrations == Some(0) {
+        "is-good"
+    } else {
+        "is-blocked"
+    };
+    let database_state = if database_connected {
+        "Connected"
+    } else {
+        "Unavailable"
+    };
+    let database_tone = if database_connected {
+        "is-good"
+    } else {
+        "is-blocked"
+    };
+    let storage_detail = if storage_writable {
+        "A temporary object was written, read back, and removed."
+    } else {
+        "Object storage could not complete a write-and-read check."
+    };
+    let storage_state = if storage_writable {
+        "Writable"
+    } else {
+        "Unavailable"
+    };
+    let storage_tone = if storage_writable {
+        "is-good"
+    } else {
+        "is-blocked"
+    };
+    let secret_detail = if secret_configured {
+        "WASI_MAILER_APP_SECRET is set."
+    } else {
+        "WASI_MAILER_APP_SECRET is unset or empty. Set it before exposing this server publicly."
+    };
+    let secret_state = if secret_configured {
+        "Configured"
+    } else {
+        "Review"
+    };
+    let secret_tone = if secret_configured {
+        "is-good"
+    } else {
+        "is-warning"
+    };
+    let prepare_button = if pending_migrations != Some(0) {
+        r#"<form method="post" action="/setup/prepare" class="setup-action-form">
+  <button type="submit" class="pill-btn primary">Prepare database</button>
+</form>"#
+    } else {
+        ""
+    };
+    let continue_button = if database_connected && pending_migrations == Some(0) && storage_writable
+    {
+        r#"<a class="pill-btn primary setup-continue" href="/setup/admin">Continue</a>"#
+    } else {
+        r#"<button type="button" class="pill-btn primary setup-continue" disabled>Continue</button>"#
+    };
+    let body = format!(
+        r#"{}
+<ul class="setup-checks">
+  <li class="setup-check">
+    <div class="setup-check-copy"><strong>Database connected</strong><span>{}</span></div>
+    <span class="setup-state {}">{}</span>
+  </li>
+  <li class="setup-check">
+    <div class="setup-check-copy"><strong>Migrations up to date</strong><span>{}</span></div>
+    <span class="setup-state {}">{}</span>
+  </li>
+  <li class="setup-check">
+    <div class="setup-check-copy"><strong>Storage writable</strong><span>{storage_detail}</span></div>
+    <span class="setup-state {storage_tone}">{storage_state}</span>
+  </li>
+  <li class="setup-check">
+    <div class="setup-check-copy"><strong>App secret configured</strong><span>{secret_detail}</span></div>
+    <span class="setup-state {secret_tone}">{secret_state}</span>
+  </li>
+</ul>
+<div class="setup-actions">{prepare_button}{continue_button}</div>"#,
+        render_setup_steps(1),
+        database_state,
+        database_tone,
+        database_state,
+        migration_detail,
+        migration_tone,
+        migration_state,
+    );
+    render_public_auth_page_with_class(
+        "System check",
+        "Check the database and storage before creating your administrator.",
+        &body,
+        None,
+        branding,
+        "setup-card",
+    )
+}
+
+/// Renders the first-run domain and mailbox form.
+#[must_use]
+pub fn render_setup_domain_page(
+    hostname: &str,
+    local_part: &str,
+    display_name: &str,
+    error: Option<&str>,
+    branding: Option<&DomainBranding>,
+) -> String {
+    let body = format!(
+        r#"{}
+<form method="post" action="/setup/domain" class="form-stack">
+  <div><label class="field-label" for="setup-hostname">Domain hostname</label><input class="input" id="setup-hostname" name="hostname" value="{}" placeholder="example.com" autocomplete="off" required></div>
+  <div><label class="field-label" for="setup-local-part">Mailbox address — local part</label><input class="input" id="setup-local-part" name="local_part" value="{}" autocomplete="off" required><p class="setup-field-hint">The address will use this domain.</p></div>
+  <div><label class="field-label" for="setup-display-name">Mailbox display name</label><input class="input" id="setup-display-name" name="display_name" value="{}" minlength="2" maxlength="80" autocomplete="name" required></div>
+  <p class="setup-provider-note">Providers and DNS can be configured later in Admin → Domains.</p>
+  <button type="submit" class="pill-btn primary setup-submit">Create domain &amp; mailbox</button>
+</form>
+<p class="setup-skip"><a href="/inbox">Skip for now</a></p>"#,
+        render_setup_steps(3),
+        encode_text(hostname),
+        encode_text(local_part),
+        encode_text(display_name),
+    );
+    render_public_auth_page_with_class(
+        "Domain & mailbox",
+        "Create your first domain and the mailbox you’ll use to receive mail.",
+        &body,
+        error,
+        branding,
+        "setup-card",
+    )
+}
+
+fn render_setup_steps(active_step: u8) -> String {
+    let steps = [
+        ("System check", 1),
+        ("Admin account", 2),
+        ("Domain & mailbox", 3),
+    ];
+    let mut output = String::from(r#"<nav class="setup-steps" aria-label="Setup progress">"#);
+    for (index, (label, step)) in steps.iter().enumerate() {
+        if index > 0 {
+            output.push_str(r#"<span class="setup-step-separator" aria-hidden="true">·</span>"#);
+        }
+        let class = if *step == active_step {
+            "setup-step is-active"
+        } else {
+            "setup-step"
+        };
+        if *step == active_step {
+            output.push_str(&format!(
+                r#"<span class="{class}" aria-current="step">{step} {label}</span>"#
+            ));
+        } else {
+            output.push_str(&format!(r#"<span class="{class}">{step} {label}</span>"#));
+        }
+    }
+    output.push_str("</nav>");
+    output
 }
 
 /// Renders the post-registration profile and preference onboarding form.

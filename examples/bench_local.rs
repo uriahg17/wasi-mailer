@@ -68,6 +68,7 @@ async fn main() {
         clock: Arc::new(FixedClock(1_764_680_000)),
         secure_cookies: false,
         secret_key: [0; 32],
+        secret_is_default: false,
         allowed_origins: vec!["http://localhost:8787".to_owned()],
     });
     let router = build_router(state).ok().unwrap_or_default();

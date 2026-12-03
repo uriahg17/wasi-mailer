@@ -170,6 +170,7 @@ fn app_with_provider_http(
         clock: Arc::clone(&harness.state.clock),
         secure_cookies: harness.state.secure_cookies,
         secret_key: harness.state.secret_key,
+        secret_is_default: harness.state.secret_is_default,
         relay_secret: harness.state.relay_secret.clone(),
         allowed_origins: harness.state.allowed_origins.clone(),
     });

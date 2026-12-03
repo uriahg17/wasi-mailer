@@ -3,7 +3,8 @@
 This repository's production Worker uses D1, R2, three Queues, the Email
 binding, a per-user Durable Object, and a rate-limit binding. Replace the
 placeholders in `wrangler.toml` with resources created in the intended
-Cloudflare account before deployment.
+Cloudflare account before deployment. For first-time database setup and the
+administrator/domain wizard, see [Fresh install](fresh-install.md).
 
 ## Create the resources
 

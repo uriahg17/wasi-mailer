@@ -441,6 +441,25 @@ async fn first_run_setup_is_available_only_without_users() {
     .await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     assert_eq!(
+        response
+            .headers()
+            .get(http::header::LOCATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("/setup/domain")
+    );
+    let session = TestApp::extract_cookie(&response, wasi_forge::auth::DEFAULT_SESSION_COOKIE)
+        .expect("first-run admin session");
+    assert_eq!(
+        harness
+            .app
+            .get("/setup/domain", &[("cookie", &session)])
+            .await
+            .headers()
+            .get(http::header::LOCATION)
+            .and_then(|value| value.to_str().ok()),
+        Some("/inbox")
+    );
+    assert_eq!(
         harness.app.get("/setup", &[]).await.status(),
         StatusCode::NOT_FOUND
     );

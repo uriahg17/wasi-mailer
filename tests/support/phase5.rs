@@ -40,6 +40,15 @@ pub struct Harness {
 
 #[expect(clippy::expect_used, reason = "test setup failures must be actionable")]
 pub async fn setup() -> Harness {
+    let harness = setup_empty().await;
+    seed_demo_data(harness.db.as_ref(), harness.state.store.as_ref())
+        .await
+        .expect("demo seed");
+    harness
+}
+
+#[expect(clippy::expect_used, reason = "test setup failures must be actionable")]
+pub async fn setup_empty() -> Harness {
     let db = Arc::new(SqliteDatabase::in_memory().expect("database"));
     let store = Arc::new(MemoryObjectStore::new());
     let queue = Arc::new(MemoryQueue::new());
@@ -50,9 +59,6 @@ pub async fn setup() -> Harness {
     run_migrations(db.as_ref(), MIGRATIONS)
         .await
         .expect("migrations");
-    seed_demo_data(db.as_ref(), store.as_ref())
-        .await
-        .expect("demo seed");
     let resolver = Arc::new(DomainTransportResolver::with_runtime(
         Arc::clone(&db) as Arc<dyn Database>,
         Arc::clone(&fallback) as Arc<dyn MailTransport>,
@@ -71,6 +77,7 @@ pub async fn setup() -> Harness {
         clock: Arc::new(FixedClock(1_764_690_000)),
         secure_cookies: false,
         secret_key,
+        secret_is_default: true,
         relay_secret: Some(relay_secret.clone()),
         allowed_origins: vec!["http://localhost:8787".to_owned()],
     });

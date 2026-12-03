@@ -57,6 +57,7 @@ async fn setup_app() -> (
         clock: Arc::new(FixedClock(1_764_672_000)),
         secure_cookies: false,
         secret_key: wasi_mailer::secret_box::key_from_secret(None),
+        secret_is_default: true,
         allowed_origins: vec!["http://localhost:8787".to_owned()],
     });
     let router = build_router(Arc::clone(&state)).ok().unwrap_or_default();
