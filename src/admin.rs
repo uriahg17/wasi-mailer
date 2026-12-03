@@ -84,7 +84,7 @@ pub async fn list_users(db: &dyn Database, actor: &User) -> Result<Vec<User>> {
     require(&AdminOnlyPolicy, actor, &(), &())?;
     let rows = db
         .query(
-            "SELECT id, email, display_name, role, disabled FROM users
+            "SELECT id, email, display_name, role, disabled, is_primary FROM users
              WHERE deleted_at IS NULL ORDER BY created_at ASC, id ASC",
             &[],
         )
@@ -98,6 +98,7 @@ pub async fn list_users(db: &dyn Database, actor: &User) -> Result<Vec<User>> {
             display_name: r.text("display_name")?,
             role: UserRole::parse(&role_str),
             disabled: r.bool("disabled")?,
+            is_primary: r.bool("is_primary")?,
         });
     }
     Ok(users)
@@ -190,6 +191,7 @@ pub async fn create_user_with_mailbox(
             display_name: input.display_name.trim().to_owned(),
             role: UserRole::parse(&input.role),
             disabled: false,
+            is_primary: false,
         },
         mailbox_id,
     })

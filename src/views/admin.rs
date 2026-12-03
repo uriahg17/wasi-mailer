@@ -83,16 +83,27 @@ pub fn render_admin_section_page(
         } else {
             "Member"
         };
+        let status = if u.disabled { "Disabled" } else { "Enabled" };
+        let initials = u
+            .display_name
+            .split_whitespace()
+            .filter_map(|part| part.chars().next())
+            .take(2)
+            .flat_map(char::to_uppercase)
+            .collect::<String>();
+        let primary = if u.is_primary {
+            r#"<span class="admin-account-pill primary-account">Primary</span>"#
+        } else {
+            ""
+        };
         user_rows.push_str(&format!(
-            r#"<div class="drive-list-row admin-account-row">
-  <a href="/accounts/{id}" style="min-width:0;text-decoration:none;color:inherit">
-    <div class="admin-account-identity"><div class="crm-row-name">{name}</div><div class="crm-row-sub">{email}</div></div>
-  </a>
-  <span class="crm-org-pill" style="justify-self:end">{role}</span>
-</div>"#,
+            r#"<tr><td><a class="admin-account-identity" href="/accounts/{id}"><span class="admin-account-avatar">{initials}</span><span class="admin-account-copy"><span class="admin-account-name"><strong>{name}</strong>{primary}</span><small>{email}</small></span></a></td><td><span class="admin-account-pill">{role}</span></td><td><span class="admin-account-pill {status_class}">{status}</span></td></tr>"#,
             id = encode_text(&u.id),
+            initials = encode_text(&initials),
             name = encode_text(&u.display_name),
             email = encode_text(&u.email),
+            status_class = status.to_ascii_lowercase(),
+            primary = primary,
         ));
     }
 
@@ -118,51 +129,46 @@ pub fn render_admin_section_page(
         "accounts" => (
             "Accounts",
             format!(
-                r#"<section class="card settings-section">
-  <header><h2>User Accounts ({cnt})</h2><p>Search people, manage lifecycle and access.</p></header>
-  <div class="settings-inline"><input class="input" id="admin-account-search" placeholder="Search by name or email" aria-label="Search accounts"><select class="input" id="admin-account-role"><option value="">All roles</option><option value="admin">Admins</option><option value="member">Members</option></select><select class="input" id="admin-account-status"><option value="">All status</option><option value="enabled">Enabled</option><option value="disabled">Disabled</option><option value="deleted">Deleted</option></select></div>
-  <div class="drive-list" id="admin-account-list" style="display:flex">{user_rows}</div>
+                r#"<section class="settings-section admin-accounts">
+  <header class="admin-accounts-heading">
+    <div><h2>Accounts <span id="admin-account-count">{cnt}</span></h2></div>
+    <div class="admin-account-actions"><button class="pill-btn primary" id="admin-account-new" type="button">New account</button><button class="pill-btn" id="admin-account-invite" type="button">Invite</button></div>
+  </header>
+  <div class="admin-account-toolbar">
+    <label class="admin-account-search"><svg aria-hidden="true" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"></circle><path d="m16 16 4 4"></path></svg><span class="sr-only">Search accounts</span><input class="input" id="admin-account-search" placeholder="Search by name or email" aria-label="Search accounts"></label>
+    <select class="input" id="admin-account-role" aria-label="Filter by role"><option value="">All roles</option><option value="admin">Admins</option><option value="member">Members</option></select>
+    <select class="input" id="admin-account-status" aria-label="Filter by status"><option value="">All status</option><option value="enabled">Enabled</option><option value="disabled">Disabled</option><option value="deleted">Deleted</option></select>
+    <div class="settings-segmented" id="admin-account-views" role="group" aria-label="Account view"><button type="button" data-account-view="list" aria-label="List view" title="List"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 6h12M8 12h12M8 18h12M4 6h.01M4 12h.01M4 18h.01"></path></svg></button><button type="button" data-account-view="table" aria-label="Table view" title="Table" aria-pressed="true"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"></rect><path d="M3 10h18M9 10v10"></path></svg></button><button type="button" data-account-view="cards" aria-label="Cards view" title="Cards"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="1"></rect><rect x="13" y="3" width="8" height="8" rx="1"></rect><rect x="3" y="13" width="8" height="8" rx="1"></rect><rect x="13" y="13" width="8" height="8" rx="1"></rect></svg></button></div>
+  </div>
+  <div id="admin-account-list" class="admin-account-results"><table class="admin-account-table"><thead><tr><th>Name</th><th>Role</th><th>Status</th></tr></thead><tbody>{user_rows}</tbody></table></div>
+  <div id="admin-account-empty" class="settings-empty" hidden>No accounts match these filters. <button class="pill-btn" type="button" data-account-clear>Clear filters</button></div>
 </section>
-<div class="card">
-  <h2>Provision New Account</h2>
-  <form id="admin-create-user-form" class="form-stack">
-    <input type="hidden" name="domain_id" value="dom_demo">
-    <div class="admin-create-user-row">
-      <div><label class="field-label">Display Name</label><input class="input" name="display_name" required placeholder="Jane Doe"></div>
-      <div><label class="field-label">Email Address</label><input class="input" name="email" type="email" required placeholder="jane@example.test"></div>
-    </div>
-    <div class="admin-create-user-row">
-      <div><label class="field-label">Role</label><select class="input" name="role"><option value="member">Member</option><option value="admin">Admin</option></select></div>
-      <div><label class="field-label">Initial Password (optional for passkey-only)</label><input class="input" name="password" type="password" placeholder="Leave blank for passkey-only"></div>
-    </div>
-    <div><button type="submit" class="pill-btn primary">Create Account</button></div>
-  </form>
-</div>
-<div class="card">
-  <h2>Invite someone</h2>
-  <p>Create a single-use registration link. The token is shown once.</p>
-  <form id="admin-invite-form" class="settings-inline">
-    <div><label class="field-label" for="admin-invite-email">Email restriction (optional)</label><input class="input" id="admin-invite-email" name="email" type="email" placeholder="person@example.com"></div>
-    <div><label class="field-label" for="admin-invite-days">Expires in</label><select class="input" id="admin-invite-days" name="expires_in_days"><option value="1">1 day</option><option value="7" selected>7 days</option><option value="30">30 days</option></select></div>
-    <button type="submit" class="pill-btn primary">Create invite</button>
-  </form>
-  <div id="admin-invite-result" class="settings-empty" role="status" hidden></div>
-</div>"#,
+<section id="admin-pending-invites" class="settings-section" hidden><h2>Pending invites</h2><div id="admin-pending-invite-list"></div></section>
+<dialog class="app-modal" id="admin-create-user-modal"><form id="admin-create-user-form">
+  <header class="app-modal-header"><h2>New account</h2><button class="ico-btn sm" type="button" data-modal-close aria-label="Close" title="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"></path></svg></button></header>
+  <div class="app-modal-body"><input type="hidden" name="domain_id" value="dom_demo"><label>Display name<input class="input" name="display_name" required></label><label>Email<input class="input" name="email" type="email" required></label><label>Role<select class="input" name="role"><option value="member">Member</option><option value="admin">Admin</option></select></label><label>Initial password<input class="input" name="password" type="password" autocomplete="new-password"><small>Leave blank for passkey-only sign-in</small></label><p class="admin-modal-error" role="alert" hidden></p></div>
+  <footer><button class="pill-btn" type="button" data-modal-close>Cancel</button><button class="pill-btn primary" type="submit">Create account</button></footer>
+</form></dialog>
+<dialog class="app-modal" id="admin-invite-modal"><form id="admin-invite-form">
+  <header class="app-modal-header"><h2>Invite someone</h2><button class="ico-btn sm" type="button" data-modal-close aria-label="Close" title="Close"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"></path></svg></button></header>
+  <div class="app-modal-body"><label>Email restriction (optional)<input class="input" name="email" type="email"></label><label>Expires in<select class="input" name="expires_in_days"><option value="1">1 day</option><option value="7" selected>7 days</option><option value="30">30 days</option></select></label><div class="admin-invite-link" hidden><label>Invite link<input class="input" readonly data-invite-link></label><p>This link is shown once.</p><button class="pill-btn" type="button" data-copy-invite>Copy</button></div><p class="admin-modal-error" role="alert" hidden></p></div>
+  <footer><button class="pill-btn" type="button" data-modal-close>Cancel</button><button class="pill-btn primary" type="submit">Create invite</button></footer>
+</form></dialog>"#,
                 cnt = users.len()
             ),
         ),
         "domains" => (
             "Domains",
-            r#"<section class="card settings-section" id="admin-domains-app">
-  <header class="settings-actions" id="admin-domain-list-header"><div><h2>Domains</h2><p>Manage sending and receiving providers, credentials and DNS health.</p></div><button class="pill-btn primary" id="admin-domain-add" type="button">Add domain</button></header>
+            r#"<section class="card settings-section admin-domains-app" id="admin-domains-app">
+  <header class="section-heading" id="admin-domain-list-header"><div><h2>Domains</h2><p>Manage sending and receiving providers, credentials and DNS health.</p></div><button class="pill-btn primary" id="admin-domain-add" type="button">Add domain</button></header>
   <div id="admin-domain-list" class="settings-list"><p class="settings-empty">Loading domains…</p></div>
-  <section id="admin-domain-detail" class="settings-stack" hidden></section>
+  <section id="admin-domain-detail" class="domain-detail" hidden></section>
 </section>
 <dialog id="admin-domain-wizard" class="card domain-dialog"><form method="dialog" id="admin-domain-wizard-form">
-  <header class="settings-actions"><div><h2>Add domain</h2><p id="admin-domain-step-label">Step 1 of 6 · Domain</p></div><button class="pill-btn" value="cancel" aria-label="Close">×</button></header>
+  <header class="section-heading"><div><h2>Add domain</h2><p id="admin-domain-step-label">Step 1 of 6 · Domain</p></div><button class="pill-btn" value="cancel" aria-label="Close">×</button></header>
   <div class="domain-step" data-domain-step="1"><label class="settings-form-row">Domain name<input class="input" name="name" required placeholder="example.com"></label><label class="settings-form-row">DNS mode<select class="input" name="dns_mode"><option value="manual">Manual DNS</option><option value="cloudflare">Cloudflare-managed</option></select></label></div>
-  <div class="domain-step" data-domain-step="2" hidden><label class="settings-form-row">Receiving provider<select class="input" name="receiving_provider"><option>none</option><option>cloudflare</option><option>resend</option><option>ses</option><option>smtp</option></select></label><p>Inbound MX records are displayed for review; provider switching never changes DNS.</p><div data-inbound-webhook></div></div>
-  <div class="domain-step" data-domain-step="3" hidden><label class="settings-form-row">Sending provider<select class="input" name="sending_provider"><option>none</option><option>memory</option><option>cloudflare</option><option>resend</option><option>ses</option><option>smtp</option></select></label></div>
+  <div class="domain-step" data-domain-step="2" hidden><label class="settings-form-row">Receiving provider<select class="input" name="receiving_provider"><option value="none">None</option><option value="memory">Memory (local testing)</option><option value="cloudflare">Cloudflare</option><option value="resend">Resend</option><option value="ses">Amazon SES</option><option value="smtp">SMTP</option></select></label><p>Inbound MX records are displayed for review; provider switching never changes DNS.</p><div data-inbound-webhook></div></div>
+  <div class="domain-step" data-domain-step="3" hidden><label class="settings-form-row">Sending provider<select class="input" name="sending_provider"><option value="none">None</option><option value="memory">Memory (local testing)</option><option value="cloudflare">Cloudflare</option><option value="resend">Resend</option><option value="ses">Amazon SES</option><option value="smtp">SMTP</option></select></label></div>
   <div class="domain-step" data-domain-step="4" hidden><h3>Provider credentials</h3><p>Secrets are encrypted and masked after saving. Leave fields blank to keep saved credentials.</p><div data-wizard-credential-forms></div></div>
   <div class="domain-step" data-domain-step="5" hidden><h3>DNS records</h3><div class="domain-dns-table" data-wizard-dns></div></div>
   <div class="domain-step" data-domain-step="6" hidden><h3>Verify domain</h3><p data-wizard-verify>DNS records are checked through Cloudflare DNS-over-HTTPS.</p><button class="pill-btn" type="button" data-domain-verify>Run verification</button></div>
@@ -223,7 +229,7 @@ pub fn render_admin_section_page(
   </form>
 </section>
 <section class="card settings-section"><header><h2>Endpoints</h2><p>Signed requests use HMAC-SHA256 and a ten-second timeout.</p></header><div id="admin-webhook-list" class="settings-list"><p class="settings-empty">Loading endpoints…</p></div></section>
-<aside id="admin-webhook-drawer" class="card settings-section" hidden aria-label="Webhook deliveries"><div class="settings-actions"><h2>Recent deliveries</h2><button class="pill-btn" id="admin-webhook-drawer-close" type="button">Close</button></div><div id="admin-webhook-deliveries" class="settings-list"></div></aside>
+<aside id="admin-webhook-drawer" class="card settings-section" hidden aria-label="Webhook deliveries"><div class="section-heading"><h2>Recent deliveries</h2><button class="pill-btn" id="admin-webhook-drawer-close" type="button">Close</button></div><div id="admin-webhook-deliveries" class="settings-list"></div></aside>
 <dialog id="webhook-secret-dialog" class="card" style="width:min(520px,calc(100vw - 32px));border:1px solid var(--border);border-radius:16px;background:var(--panel);color:var(--text)"><form method="dialog"><h2>Webhook created</h2><p>Copy this signing secret now. It will not be shown again.</p><code id="webhook-secret-value"></code><div class="settings-actions"><button class="pill-btn" type="button" id="webhook-secret-copy">Copy secret</button><button class="pill-btn primary" type="submit">Done</button></div></form></dialog>"#
                 .to_owned(),
         ),

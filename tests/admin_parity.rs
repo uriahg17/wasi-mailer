@@ -755,6 +755,17 @@ async fn account_admin_lifecycle_is_scoped_audited_and_seeds_timezone() {
         .status(),
         StatusCode::FORBIDDEN
     );
+    let accounts_page = app.get("/accounts", &[("cookie", &alice)]).await;
+    assert_eq!(accounts_page.status(), StatusCode::OK);
+    let accounts_html = String::from_utf8_lossy(accounts_page.body());
+    assert!(
+        accounts_html.contains("admin-account-pill primary-account\">Primary</span>"),
+        "initial server-rendered account table should retain the Primary badge"
+    );
+    assert!(
+        !accounts_html.contains("<th>Primary</th>"),
+        "Primary should be displayed next to the name, not in its own column"
+    );
     let settings = serde_json::json!({
         "workspace_name":"Example Mail", "app_url":"https://mail.example.test",
         "signup_mode":"closed", "trash_retention_days":14,

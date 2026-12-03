@@ -24,6 +24,8 @@ pub struct User {
     pub role: UserRole,
     /// Whether the account is disabled.
     pub disabled: bool,
+    /// Whether this account is the primary administrator.
+    pub is_primary: bool,
 }
 
 /// Internal user row including stored password hash for login verification.
@@ -247,7 +249,7 @@ pub async fn find_user_for_login(db: &dyn Database, email: &str) -> Result<Optio
     let normalized = email.trim().to_ascii_lowercase();
     let Some(row) = db
         .query_one(
-            "SELECT id, email, display_name, password_hash, role, disabled FROM users WHERE lower(email) = ? AND deleted_at IS NULL",
+            "SELECT id, email, display_name, password_hash, role, disabled, is_primary FROM users WHERE lower(email) = ? AND deleted_at IS NULL",
             &[SqlValue::from(normalized)],
         )
         .await?
@@ -261,6 +263,7 @@ pub async fn find_user_for_login(db: &dyn Database, email: &str) -> Result<Optio
             display_name: row.text("display_name")?,
             role: UserRole::parse(&row.text("role")?),
             disabled: row.bool("disabled")?,
+            is_primary: row.bool("is_primary")?,
         },
         password_hash: row.text("password_hash")?,
     }))
@@ -270,7 +273,7 @@ pub async fn find_user_for_login(db: &dyn Database, email: &str) -> Result<Optio
 pub async fn find_user_by_id(db: &dyn Database, user_id: &str) -> Result<Option<User>> {
     let Some(row) = db
         .query_one(
-            "SELECT id, email, display_name, role, disabled FROM users WHERE id = ? AND deleted_at IS NULL",
+            "SELECT id, email, display_name, role, disabled, is_primary FROM users WHERE id = ? AND deleted_at IS NULL",
             &[SqlValue::from(user_id)],
         )
         .await?
@@ -283,6 +286,7 @@ pub async fn find_user_by_id(db: &dyn Database, user_id: &str) -> Result<Option<
         display_name: row.text("display_name")?,
         role: UserRole::parse(&row.text("role")?),
         disabled: row.bool("disabled")?,
+        is_primary: row.bool("is_primary")?,
     }))
 }
 

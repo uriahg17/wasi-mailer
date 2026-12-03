@@ -8,7 +8,7 @@ use gol::testing::TestApp;
 use http::{Method, StatusCode};
 use mail_gol::general::{load_general, save_general};
 use mail_gol::mfa::{PasskeyAssertionInput, issue_passkey_challenge, verify_passkey_assertion};
-use mail_gol::seed::DEMO_ALICE_EMAIL;
+use mail_gol::seed::{DEMO_ALICE_EMAIL, DEMO_BOB_EMAIL};
 use p256::ecdsa::{SigningKey, signature::Signer};
 use p256::pkcs8::EncodePublicKey;
 use sha2::{Digest, Sha256};
@@ -267,6 +267,145 @@ async fn invite_registration_is_single_use_and_expiry_checked() {
     )
     .await;
     assert_eq!(expired.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::expect_used,
+    reason = "invite management requires fixture and response assertions"
+)]
+async fn admin_can_list_and_revoke_pending_invites_without_exposing_tokens() {
+    let harness = support::setup().await;
+    let admin = support::login(&harness.app, DEMO_ALICE_EMAIL).await;
+    let member = support::login(&harness.app, DEMO_BOB_EMAIL).await;
+    let origin = "http://localhost:8787";
+    set_signup_mode(&harness, "invite").await;
+
+    let created = harness
+        .app
+        .post_json(
+            "/api/admin/invites",
+            &serde_json::json!({"email":"revoked@example.test","expires_in_days":7}),
+            &[("cookie", &admin), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let created: serde_json::Value =
+        serde_json::from_slice(created.body()).expect("created invite");
+    let invite_id = created["id"].as_str().expect("invite ID");
+    let token = created["token"].as_str().expect("invite token");
+
+    let listed = harness
+        .app
+        .get("/api/admin/invites", &[("cookie", &admin)])
+        .await;
+    assert_eq!(listed.status(), StatusCode::OK);
+    let listed: serde_json::Value = serde_json::from_slice(listed.body()).expect("invite list");
+    let invite = listed["invites"]
+        .as_array()
+        .and_then(|invites| invites.iter().find(|invite| invite["id"] == invite_id))
+        .expect("pending invite listed");
+    assert_eq!(invite["email"], "revoked@example.test");
+    assert!(invite.get("token").is_none());
+    assert!(invite.get("token_hash").is_none());
+
+    let forbidden = harness
+        .app
+        .get("/api/admin/invites", &[("cookie", &member)])
+        .await;
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+    let forbidden = harness
+        .app
+        .delete(
+            &format!("/api/admin/invites/{invite_id}"),
+            &[("cookie", &member), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+    let revoked = harness
+        .app
+        .delete(
+            &format!("/api/admin/invites/{invite_id}"),
+            &[("cookie", &admin), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(revoked.status(), StatusCode::NO_CONTENT);
+    let redemption = post_form(
+        &harness.app,
+        "/register",
+        &[
+            ("display_name", "Revoked Member"),
+            ("email", "revoked@example.test"),
+            ("password", "revoked-password-123"),
+            ("invite_token", token),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(redemption.status(), StatusCode::BAD_REQUEST);
+
+    let repeated_revoke = harness
+        .app
+        .delete(
+            &format!("/api/admin/invites/{invite_id}"),
+            &[("cookie", &admin), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(repeated_revoke.status(), StatusCode::NOT_FOUND);
+    let unknown_revoke = harness
+        .app
+        .delete(
+            "/api/admin/invites/unknown-invite",
+            &[("cookie", &admin), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(unknown_revoke.status(), StatusCode::NOT_FOUND);
+
+    let used_invite = harness
+        .app
+        .post_json(
+            "/api/admin/invites",
+            &serde_json::json!({"email":"used@example.test","expires_in_days":7}),
+            &[("cookie", &admin), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(used_invite.status(), StatusCode::CREATED);
+    let used_invite: serde_json::Value =
+        serde_json::from_slice(used_invite.body()).expect("used invite");
+    let used_invite_id = used_invite["id"].as_str().expect("used invite ID");
+    let used_token = used_invite["token"].as_str().expect("used invite token");
+    let redeemed = post_form(
+        &harness.app,
+        "/register",
+        &[
+            ("display_name", "Used Member"),
+            ("email", "used@example.test"),
+            ("password", "used-password-123"),
+            ("invite_token", used_token),
+        ],
+        &[],
+    )
+    .await;
+    assert_eq!(redeemed.status(), StatusCode::SEE_OTHER);
+    let used_revoke = harness
+        .app
+        .delete(
+            &format!("/api/admin/invites/{used_invite_id}"),
+            &[("cookie", &admin), ("origin", origin)],
+        )
+        .await;
+    assert_eq!(used_revoke.status(), StatusCode::NOT_FOUND);
+
+    let audit = harness
+        .db
+        .query(
+            "SELECT id FROM audit_logs WHERE action = 'admin.invite.revoke'",
+            &[],
+        )
+        .await
+        .expect("invite revoke audit query");
+    assert_eq!(audit.len(), 1, "only the successful revoke is audited");
 }
 
 #[tokio::test]

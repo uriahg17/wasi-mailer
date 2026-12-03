@@ -3533,6 +3533,7 @@ async fn create_auth_account(
         display_name: display_name.to_owned(),
         role: UserRole::parse(role),
         disabled: false,
+        is_primary: primary_admin,
     })
 }
 
@@ -4086,6 +4087,79 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     *response.status_mut() = error.status_code();
                     response
                 }
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/admin/invites", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            if let Err(error) = authenticate_admin(&s, &req).await {
+                return error.into_response();
+            }
+            match s
+                .db
+                .query(
+                    "SELECT id, email, created_at, expires_at
+                     FROM invites WHERE used_at IS NULL ORDER BY created_at DESC",
+                    &[],
+                )
+                .await
+            {
+                Ok(rows) => {
+                    let invites = rows
+                        .iter()
+                        .map(|row| {
+                            serde_json::json!({
+                                "id": row.text("id").unwrap_or_default(),
+                                "email": row.opt_text("email").unwrap_or(None),
+                                "created_at": row.i64("created_at").unwrap_or_default(),
+                                "expires_at": row.i64("expires_at").unwrap_or_default(),
+                            })
+                        })
+                        .collect::<Vec<_>>();
+                    Json(serde_json::json!({ "invites": invites })).into_response()
+                }
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/admin/invites/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let actor = match authenticate_admin(&s, &req).await {
+                Ok(actor) => actor,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id.to_owned(),
+                Err(error) => return error.into_response(),
+            };
+            match s
+                .db
+                .execute(
+                    "DELETE FROM invites WHERE id = ? AND used_at IS NULL",
+                    &[gol::db::SqlValue::from(id.as_str())],
+                )
+                .await
+            {
+                Ok(0) => GolError::NotFound("invite not found".to_owned()).into_response(),
+                Ok(_) => {
+                    audit_request(
+                        &s,
+                        &req,
+                        Some(&actor.id),
+                        "admin.invite.revoke",
+                        Some(("invite", &id)),
+                        serde_json::json!({}),
+                    )
+                    .await;
+                    StatusCode::NO_CONTENT.into_response()
+                }
+                Err(error) => error.into_response(),
             }
         }
     })?;
@@ -16429,6 +16503,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     display_name: row.text("display_name").unwrap_or_default(),
                     role: UserRole::parse(&row.text("role").unwrap_or_default()),
                     disabled: row.bool("disabled").unwrap_or(false),
+                    is_primary: row.bool("is_primary").unwrap_or(false),
                 };
                 let is_primary = row.bool("is_primary").unwrap_or(false);
                 let is_deleted = row.opt_i64("deleted_at").unwrap_or(None).is_some();

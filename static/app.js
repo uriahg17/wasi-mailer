@@ -1954,6 +1954,10 @@
     const detail = document.getElementById("admin-domain-detail");
     const wizard = document.getElementById("admin-domain-wizard");
     const providers = ["none", "memory", "cloudflare", "resend", "ses", "smtp"];
+    const providerLabel = (provider) => ({
+      cloudflare: "Cloudflare", resend: "Resend", ses: "Amazon SES",
+      smtp: "SMTP", memory: "Memory (local testing)", none: "None",
+    }[provider] || provider);
     let current = null;
     let currentDns = null;
     const credentialForms = (saved = {}) => `
@@ -1994,9 +1998,12 @@
       body: body ? JSON.stringify(body) : undefined,
     });
     const renderDns = (target, data) => {
-      target.innerHTML = '<p class="domain-source">Live values · ' + esc(data.source) + '</p><div class="domain-dns-table"><table class="domain-dns"><thead><tr><th>Type</th><th>Name</th><th>Expected</th><th>Live</th><th>Status</th><th></th></tr></thead><tbody>' +
-        data.records.map((row) => '<tr><td>' + esc(row.kind) + '</td><td>' + esc(row.name) + '</td><td>' + esc(row.expected) + '</td><td>' + esc(row.live) + '</td><td><span class="status-pill ' + (row.status === "pass" ? "ok" : row.status === "missing" ? "warn" : "bad") + '">' + esc(row.status) + '</span></td><td><button class="pill-btn domain-copy" type="button" data-copy="' + esc(row.expected) + '" aria-label="Copy expected DNS value">' + ICO.clip + '</button></td></tr>').join("") +
-        '</tbody></table></div>';
+      const copyButton = (row) => '<button class="ico-btn sm domain-copy" type="button" title="Copy expected value" data-copy="' + esc(row.expected) + '" aria-label="Copy expected value"><svg aria-hidden="true" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"></rect><path d="M16 8V5a1 1 0 0 0-1-1H5a1 1 0 0 0-1 1v10a1 1 0 0 0 1 1h3"></path></svg></button>';
+      const statusText = (row) => row.status[0].toUpperCase() + row.status.slice(1);
+      const statusClass = (row) => row.status === "pass" ? "ok" : row.status === "missing" ? "warn" : "bad";
+      const tableRows = data.records.map((row) => '<tr><td>' + esc(row.kind) + '</td><td>' + esc(row.name) + '</td><td>' + esc(row.expected) + '</td><td>' + esc(row.live) + '</td><td><span class="status-pill ' + statusClass(row) + '">' + esc(statusText(row)) + '</span></td><td>' + copyButton(row) + '</td></tr>').join("");
+      const cards = data.records.map((row) => '<article class="domain-dns-card"><header class="domain-dns-card-header"><span class="domain-dns-type">' + esc(row.kind) + '</span><span class="status-pill ' + statusClass(row) + '">' + esc(statusText(row)) + '</span>' + copyButton(row) + '</header><dl class="domain-dns-fields"><div><dt>Name</dt><dd>' + esc(row.name) + '</dd></div><div><dt>Expected</dt><dd>' + esc(row.expected) + '</dd></div><div><dt>Live</dt><dd>' + esc(row.live) + '</dd></div></dl></article>').join("");
+      target.innerHTML = '<p class="domain-source">Live values · ' + esc(data.source) + '</p><div class="domain-dns-table"><table class="domain-dns"><thead><tr><th>Type</th><th>Name</th><th>Expected</th><th>Live</th><th>Status</th><th>Copy</th></tr></thead><tbody>' + tableRows + '</tbody></table><div class="domain-dns-cards">' + cards + '</div></div>';
       target.querySelectorAll("[data-copy]").forEach((button) => button.onclick = () => navigator.clipboard?.writeText(button.dataset.copy).then(() => toast("DNS value copied")));
     };
     const loadDns = async (id, target) => {
@@ -2044,7 +2051,7 @@
       const response = await api("/api/admin/domains");
       if (!response.ok) { list.innerHTML = '<p class="settings-empty">Could not load domains.</p>'; return; }
       const data = await response.json();
-      list.innerHTML = data.domains.map((domain) => '<button class="domain-row" type="button" data-domain-open="' + esc(domain.id) + '"><span><strong>' + esc(domain.name) + '</strong><small>' + esc(domain.status) + ' · ' + esc(domain.dns_mode) + '</small></span><span class="status-pill">' + esc(domain.sending_provider) + ' send</span><span class="status-pill">' + esc(domain.receiving_provider) + ' receive</span><span class="status-pill ' + esc(domain.dns_health_status === "ok" ? "ok" : domain.dns_health_status === "warn" ? "warn" : "bad") + '">' + esc(domain.dns_health || "0/5") + ' passing</span></button>').join("") || '<p class="settings-empty">No domains yet. Add one to configure mail delivery.</p>';
+      list.innerHTML = data.domains.map((domain) => '<button class="domain-row" type="button" data-domain-open="' + esc(domain.id) + '"><span><strong>' + esc(domain.name) + '</strong><small>' + esc(domain.status) + ' · ' + esc(domain.dns_mode) + '</small></span><span><small>Sending</small>' + esc(providerLabel(domain.sending_provider)) + '</span><span><small>Receiving</small>' + esc(providerLabel(domain.receiving_provider)) + '</span><span class="status-pill ' + esc(domain.dns_health_status === "ok" ? "ok" : domain.dns_health_status === "warn" ? "warn" : "bad") + '">' + esc(domain.dns_health || "0/5") + ' passing</span></button>').join("") || '<p class="settings-empty">No domains yet. Add one to configure mail delivery.</p>';
       list.querySelectorAll("[data-domain-open]").forEach((button) => button.onclick = () => openDomain(button.dataset.domainOpen));
     };
     const openDomain = async (id) => {
@@ -2055,9 +2062,26 @@
       listHeader.hidden = true;
       list.hidden = true;
       detail.hidden = false;
-      detail.innerHTML = '<button class="pill-btn" type="button" data-domain-back>← Domains</button><header><h2>' + esc(current.name) + '</h2><p>Provider switching never edits DNS records.</p></header><div class="domain-provider-cards">' +
-        providers.map((provider) => '<article class="domain-provider-card"><strong>' + esc(provider[0].toUpperCase() + provider.slice(1)) + '</strong><small>' + (data.providers.credentials[provider] ? 'Credentials saved · ' + esc(JSON.stringify(data.providers.credentials[provider])) : 'Not configured') + '</small></article>').join("") +
-        '</div><form id="domain-provider-form" class="settings-stack"><div class="settings-inline"><label>Sending<select class="input" name="sending_provider">' + providers.map((provider) => '<option value="' + provider + '"' + (current.sending_provider === provider ? ' selected' : '') + '>' + provider + '</option>').join("") + '</select></label><label>Receiving<select class="input" name="receiving_provider">' + providers.filter((provider) => provider !== "memory").map((provider) => '<option value="' + provider + '"' + (current.receiving_provider === provider ? ' selected' : '') + '>' + provider + '</option>').join("") + '</select></label></div><div data-domain-credential-forms>' + credentialForms(data.providers.credentials) + '</div><div data-domain-webhook></div><div class="settings-actions"><button class="pill-btn primary" type="submit">Save providers</button></div></form><form id="domain-test-form" class="settings-inline"><input class="input" name="to" type="email" placeholder="Send test email to" required><button class="pill-btn" type="submit">Send test email</button></form><section class="card settings-section"><header><h3>DNS records</h3><p>MX, SPF, provider DKIM, DMARC and return-path.</p></header><div id="domain-dns-table"></div></section>';
+      detail.innerHTML = `
+        <header class="domain-detail-heading">
+          <button class="domain-back-button" type="button" data-domain-back><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m15 18-6-6 6-6"></path></svg><span>Domains</span></button>
+          <div><h2>${esc(current.name)}</h2><p>Provider switching never edits DNS records.</p></div>
+        </header>
+        <div class="domain-provider-cards">${providers.map((provider) => '<article class="domain-provider-card"><strong>' + esc(providerLabel(provider)) + '</strong><small>' + (data.providers.credentials[provider] ? 'Credentials saved · ' + esc(JSON.stringify(data.providers.credentials[provider])) : 'Not configured') + '</small></article>').join("")}</div>
+        <form id="domain-provider-form" class="domain-provider-editor">
+          <div class="domain-provider-selects">
+            <label class="domain-field-label">Sending<select class="input" name="sending_provider">${providers.map((provider) => '<option value="' + provider + '"' + (current.sending_provider === provider ? ' selected' : '') + '>' + esc(providerLabel(provider)) + '</option>').join("")}</select></label>
+            <label class="domain-field-label">Receiving<select class="input" name="receiving_provider">${providers.map((provider) => '<option value="' + provider + '"' + (current.receiving_provider === provider ? ' selected' : '') + '>' + esc(providerLabel(provider)) + '</option>').join("")}</select></label>
+          </div>
+          <div data-domain-credential-forms class="domain-credential-forms">${credentialForms(data.providers.credentials)}</div>
+          <div data-domain-webhook class="domain-provider-webhook"></div>
+          <footer class="domain-provider-actions"><button class="pill-btn primary" type="submit">Save providers</button></footer>
+        </form>
+        <form id="domain-test-form" class="domain-test-row">
+          <label class="domain-field-label">Send a test email<input class="input" name="to" type="email" placeholder="name@example.com" required></label>
+          <button class="pill-btn" type="submit">Send email</button>
+        </form>
+        <section class="card settings-section domain-dns-section"><header><h3>DNS records</h3><p>MX, SPF, provider DKIM, DMARC and return-path.</p></header><div id="domain-dns-table"></div></section>`;
       detail.querySelector("[data-domain-back]").onclick = () => { detail.hidden = true; list.hidden = false; listHeader.hidden = false; };
       const dnsTarget = document.getElementById("domain-dns-table");
       await loadDns(id, dnsTarget);
@@ -2822,85 +2846,114 @@
       if (response.ok) window.location.reload();
       else applyMigrations.disabled = false;
     };
-    const createUserForm = document.getElementById("admin-create-user-form");
-    if (createUserForm) {
-      createUserForm.onsubmit = async (e) => {
-        e.preventDefault();
-        const fd = new FormData(createUserForm);
-        const r = await fetch("/api/admin/users", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            display_name: fd.get("display_name"),
-            email: fd.get("email"),
-            role: fd.get("role") || "member",
-            password: fd.get("password") || null,
-            domain_id: fd.get("domain_id") || "dom_demo",
-          }),
-        });
-        if (r.ok) {
-          toast("Account provisioned");
-          pjaxNavigate("/accounts");
-        } else {
-          toast("Could not create account");
-        }
-      };
-    }
-    const inviteForm = document.getElementById("admin-invite-form");
-    if (inviteForm) {
-      inviteForm.onsubmit = async (event) => {
-        event.preventDefault();
-        const fields = new FormData(inviteForm);
-        const result = document.getElementById("admin-invite-result");
-        const response = await fetch("/api/admin/invites", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            email: fields.get("email") || null,
-            expires_in_days: Number(fields.get("expires_in_days") || 7),
-          }),
-        });
-        const payload = await response.json().catch(() => ({}));
-        if (!response.ok || !payload.token) {
-          toast(payload.error || "Could not create invite");
-          return;
-        }
-        const inviteUrl = new URL("/register?token=" + encodeURIComponent(payload.token), window.location.href).toString();
-        result.hidden = false;
-        result.className = "settings-list-row";
-        result.innerHTML = '<span><strong>Copy this one-time invite</strong><small>' + esc(inviteUrl) + '</small></span><button type="button" class="ico-btn sm" data-copy-invite title="Copy invite link" aria-label="Copy invite link">⧉</button>';
-        result.querySelector("[data-copy-invite]").onclick = async () => {
-          await navigator.clipboard.writeText(inviteUrl);
-          toast("Invite link copied");
-        };
-        inviteForm.reset();
-      };
-    }
     const accountList = document.getElementById("admin-account-list");
     if (accountList) {
       const search = document.getElementById("admin-account-search");
       const role = document.getElementById("admin-account-role");
       const status = document.getElementById("admin-account-status");
-      const refresh = async () => {
-        const params = new URLSearchParams();
-        if (search.value.trim()) params.set("search", search.value.trim());
-        if (role.value) params.set("role", role.value);
-        if (status.value) params.set("status", status.value);
-        const response = await fetch("/api/admin/accounts?" + params.toString());
-        if (!response.ok) return;
-        const data = await response.json();
-        accountList.innerHTML = data.accounts.map((account) =>
-          '<a class="drive-list-row admin-account-row" href="/accounts/' + esc(account.id) + '">' +
-          '<span class="admin-account-identity"><strong class="crm-row-name">' + esc(account.display_name) + '</strong><small class="crm-row-sub">' + esc(account.email) + '</small></span>' +
-          '<span class="crm-org-pill">' + esc(account.role) + (account.is_primary ? " · Primary" : "") +
-          (account.deleted ? " · Deleted" : account.disabled ? " · Disabled" : "") + '</span></a>'
-        ).join("") || '<p class="settings-empty">No accounts match these filters.</p>';
+      const count = document.getElementById("admin-account-count");
+      const empty = document.getElementById("admin-account-empty");
+      const views = document.getElementById("admin-account-views");
+      const savedView = localStorage.getItem("mailgol.accounts.view");
+      let currentView = savedView || (matchMedia("(min-width: 1100px)").matches ? "table" : "list");
+      let accounts = [];
+      const roleLabel = (value) => value === "admin" ? "Admin" : "Member";
+      const stateLabel = (account) => account.deleted ? "Deleted" : account.disabled ? "Disabled" : "Enabled";
+      const initials = (name) => (name || "").trim().split(/\s+/).slice(0, 2).map((part) => part[0] || "").join("").toUpperCase();
+      const render = () => {
+        if (currentView === "table" && innerWidth < 768) currentView = "list";
+        const filtered = accounts.filter((account) => {
+          const text = (account.display_name + " " + account.email).toLowerCase();
+          return (!search.value.trim() || text.includes(search.value.trim().toLowerCase()))
+            && (!role.value || account.role === role.value)
+            && (!status.value || stateLabel(account).toLowerCase() === status.value);
+        });
+        if (count) count.textContent = String(accounts.length);
+        const pills = (account) => '<span class="admin-account-pill">' + esc(roleLabel(account.role)) + '</span><span class="admin-account-pill ' + stateLabel(account).toLowerCase() + '">' + esc(stateLabel(account)) + '</span>' + (account.is_primary ? '<span class="admin-account-pill primary-account">Primary</span>' : "");
+        const identity = (account, showPrimary = false) => '<a class="admin-account-identity" href="/accounts/' + esc(account.id) + '"><span class="admin-account-avatar">' + esc(initials(account.display_name)) + '</span><span class="admin-account-copy"><span class="admin-account-name"><strong>' + esc(account.display_name) + '</strong>' + (showPrimary && account.is_primary ? '<span class="admin-account-pill primary-account">Primary</span>' : '') + '</span><small>' + esc(account.email) + '</small></span></a>';
+        accountList.className = "admin-account-results view-" + currentView;
+        if (currentView === "table") {
+          accountList.innerHTML = '<table class="admin-account-table"><thead><tr><th>Name</th><th>Role</th><th>Status</th></tr></thead><tbody>' + filtered.map((account) => '<tr><td>' + identity(account, true) + '</td><td><span class="admin-account-pill">' + esc(roleLabel(account.role)) + '</span></td><td><span class="admin-account-pill ' + stateLabel(account).toLowerCase() + '">' + esc(stateLabel(account)) + '</span></td></tr>').join("") + '</tbody></table>';
+        } else if (currentView === "cards") {
+          accountList.innerHTML = '<div class="admin-account-cards">' + filtered.map((account) => '<article class="admin-account-card">' + identity(account) + '<div class="admin-account-pills">' + pills(account) + '</div></article>').join("") + '</div>';
+        } else {
+          accountList.innerHTML = '<div class="admin-account-list">' + filtered.map((account) => '<div class="admin-account-list-row">' + identity(account) + '<div class="admin-account-pills">' + pills(account) + '</div></div>').join("") + '</div>';
+        }
+        empty.hidden = filtered.length > 0;
+        accountList.hidden = filtered.length === 0;
+        views.querySelectorAll("[data-account-view]").forEach((button) => {
+          const active = button.dataset.accountView === currentView;
+          button.classList.toggle("selected", active);
+          button.setAttribute("aria-pressed", String(active));
+          button.hidden = button.dataset.accountView === "table" && innerWidth < 768;
+        });
       };
+      const refresh = async () => {
+        const response = await fetch("/api/admin/accounts");
+        if (!response.ok) return;
+        accounts = (await response.json()).accounts || [];
+        render();
+      };
+      const createModal = document.getElementById("admin-create-user-modal");
+      const inviteModal = document.getElementById("admin-invite-modal");
+      document.getElementById("admin-account-new").onclick = () => { createModal.showModal(); createModal.querySelector('[name="display_name"]').focus(); };
+      document.getElementById("admin-account-invite").onclick = () => { inviteModal.showModal(); inviteModal.querySelector('[name="email"]').focus(); };
+      document.querySelectorAll(".app-modal").forEach((modal) => {
+        modal.querySelectorAll("[data-modal-close]").forEach((button) => button.onclick = () => modal.close());
+        modal.addEventListener("click", (event) => { if (event.target === modal) modal.close(); });
+      });
+      createModal.querySelector("form").onsubmit = async (event) => {
+        event.preventDefault();
+        const form = event.currentTarget;
+        const payload = Object.fromEntries(new FormData(form));
+        payload.password = payload.password || null;
+        const response = await fetch("/api/admin/users", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+        const data = await response.json().catch(() => ({}));
+        const error = createModal.querySelector(".admin-modal-error");
+        error.hidden = response.ok;
+        error.textContent = data.error || "Could not create account.";
+        if (response.ok) { createModal.close(); form.reset(); toast("Account created"); await refresh(); }
+      };
+      const inviteForm = inviteModal.querySelector("form");
+      inviteForm.onsubmit = async (event) => {
+        event.preventDefault();
+        const fields = new FormData(inviteForm);
+        const response = await fetch("/api/admin/invites", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ email: fields.get("email") || null, expires_in_days: Number(fields.get("expires_in_days") || 7) }) });
+        const data = await response.json().catch(() => ({}));
+        const error = inviteModal.querySelector(".admin-modal-error");
+        error.hidden = response.ok;
+        error.textContent = data.error || "Could not create invite.";
+        if (!response.ok) return;
+        const link = new URL("/register?token=" + encodeURIComponent(data.token), location.href).toString();
+        inviteModal.querySelector(".admin-invite-link").hidden = false;
+        inviteModal.querySelector("[data-invite-link]").value = link;
+        inviteForm.querySelector('button[type="submit"]').disabled = true;
+        inviteModal.querySelector("[data-copy-invite]").onclick = async () => { await navigator.clipboard.writeText(link); toast("Invite link copied"); };
+        await refreshInvites();
+      };
+      inviteModal.addEventListener("close", () => { inviteForm.reset(); inviteForm.querySelector('button[type="submit"]').disabled = false; inviteModal.querySelector(".admin-invite-link").hidden = true; });
+      async function refreshInvites() {
+        const response = await fetch("/api/admin/invites");
+        if (!response.ok) return;
+        const invites = (await response.json()).invites || [];
+        const section = document.getElementById("admin-pending-invites");
+        const target = document.getElementById("admin-pending-invite-list");
+        section.hidden = invites.length === 0;
+        target.innerHTML = invites.map((invite) => '<div class="admin-invite-row"><span>' + esc(invite.email || "Anyone") + '</span><span>' + new Date(invite.expires_at * 1000).toLocaleDateString() + '</span><span>' + new Date(invite.created_at * 1000).toLocaleDateString() + '</span><button class="icon-btn" type="button" data-revoke-invite="' + esc(invite.id) + '" aria-label="Revoke invite" title="Revoke invite"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"></path></svg></button></div>').join("");
+        target.querySelectorAll("[data-revoke-invite]").forEach((button) => button.onclick = async () => {
+          if (!await appDialog({ title: "Revoke invite?", message: "This registration link will stop working.", confirmLabel: "Revoke", danger: true })) return;
+          const result = await fetch("/api/admin/invites/" + encodeURIComponent(button.dataset.revokeInvite), { method: "DELETE" });
+          if (result.ok) { toast("Invite revoked"); await refreshInvites(); } else toast("Could not revoke invite");
+        });
+      }
+      views.querySelectorAll("[data-account-view]").forEach((button) => button.onclick = () => { currentView = button.dataset.accountView; localStorage.setItem("mailgol.accounts.view", currentView); render(); });
+      document.querySelector("[data-account-clear]").onclick = () => { search.value = ""; role.value = ""; status.value = ""; render(); };
       let timer;
-      search.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(refresh, 160); });
-      role.addEventListener("change", refresh);
-      status.addEventListener("change", refresh);
-      refresh();
+      search.addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(render, 160); });
+      role.addEventListener("change", render);
+      status.addEventListener("change", render);
+      addEventListener("resize", render);
+      refresh().then(refreshInvites);
     }
     const accountProfileForm = document.getElementById("admin-account-profile-form");
     if (accountProfileForm) {

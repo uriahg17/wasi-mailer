@@ -362,6 +362,7 @@ async fn admin_backup_export_restore_and_mbox_import() {
         display_name: "Alice Chen".to_owned(),
         role: UserRole::Admin,
         disabled: false,
+        is_primary: false,
     };
     let restored = restore_backup(&fresh_db, &admin_actor, &doc)
         .await
