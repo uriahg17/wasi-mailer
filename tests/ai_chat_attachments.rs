@@ -341,6 +341,82 @@ async fn png_upload_chat_history_and_download_are_scoped() {
 }
 
 #[tokio::test]
+async fn provider_failure_unlinks_uploads_for_retry() {
+    let harness = support::setup().await;
+    let cookie = login(&harness.app, DEMO_ALICE_EMAIL).await;
+    let headers = [("cookie", cookie.as_str()), ("origin", ORIGIN)];
+    set_provider(&harness, Provider::Anthropic).await;
+    let upload = upload_file(
+        &harness.app,
+        &cookie,
+        "retry.png",
+        "image/png",
+        Bytes::from(png_bytes()),
+    )
+    .await;
+    assert_eq!(upload.status(), StatusCode::OK);
+    let upload_id = response_json(&upload)["id"]
+        .as_str()
+        .expect("upload ID")
+        .to_owned();
+    harness
+        .http
+        .push_response(HttpResponse {
+            status: 400,
+            headers: vec![("content-type".to_owned(), "application/json".to_owned())],
+            body: Bytes::from_static(br#"{"error":{"message":"invalid image"}}"#),
+        })
+        .expect("queue provider failure");
+    let failed = harness
+        .app
+        .post_json(
+            "/api/ai/chat",
+            &serde_json::json!({
+                "mailbox_id":"mb_alice",
+                "prompt":"Describe this",
+                "attachments":[{"kind":"upload","id":upload_id}]
+            }),
+            &headers,
+        )
+        .await;
+    assert_eq!(failed.status(), StatusCode::BAD_GATEWAY);
+    let unlinked = harness
+        .db
+        .query_one(
+            "SELECT message_id, conversation_id FROM agent_chat_attachments WHERE id = ?",
+            &[SqlValue::from(upload_id.as_str())],
+        )
+        .await
+        .expect("unlinked upload query")
+        .expect("unlinked upload row");
+    assert_eq!(unlinked.opt_text("message_id").expect("message ID"), None);
+    assert_eq!(
+        unlinked
+            .opt_text("conversation_id")
+            .expect("conversation ID"),
+        None
+    );
+
+    harness
+        .http
+        .push_response(mock_response(ANTHROPIC_OK))
+        .expect("queue retry response");
+    let retried = harness
+        .app
+        .post_json(
+            "/api/ai/chat",
+            &serde_json::json!({
+                "mailbox_id":"mb_alice",
+                "prompt":"Describe this",
+                "attachments":[{"kind":"upload","id":upload_id}]
+            }),
+            &headers,
+        )
+        .await;
+    assert_eq!(retried.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn uploads_and_chat_refs_reject_invalid_or_foreign_inputs() {
     let harness = support::setup().await;
     let alice_cookie = login(&harness.app, DEMO_ALICE_EMAIL).await;
@@ -641,6 +717,64 @@ async fn mail_attachment_scope_and_provider_payloads_are_preserved() {
             _ => unreachable!("only mockable providers are listed"),
         }
     }
+}
+
+#[tokio::test]
+async fn mail_text_attachment_normalizes_mime_parameters_for_anthropic() {
+    let harness = support::setup().await;
+    let cookie = login(&harness.app, DEMO_ALICE_EMAIL).await;
+    let headers = [("cookie", cookie.as_str()), ("origin", ORIGIN)];
+    set_provider(&harness, Provider::Anthropic).await;
+    add_mail_attachment(
+        &harness,
+        "mb_alice",
+        "att_ai_alice_text_parameters",
+        "agenda.txt",
+        "text/plain; charset=utf-8",
+        b"Discuss the rollout plan.",
+    )
+    .await;
+    harness
+        .http
+        .push_response(mock_response(ANTHROPIC_OK))
+        .expect("queue provider reply");
+    let response = harness
+        .app
+        .post_json(
+            "/api/ai/chat",
+            &serde_json::json!({
+                "mailbox_id":"mb_alice",
+                "prompt":"Summarize this note",
+                "attachments":[{"kind":"mail_attachment","id":"att_ai_alice_text_parameters"}]
+            }),
+            &headers,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let request = harness
+        .http
+        .recorded_requests()
+        .expect("recorded provider requests")
+        .pop()
+        .expect("provider request");
+    let body: Value = serde_json::from_slice(&request.body).expect("provider request JSON");
+    let parts = body["messages"]
+        .as_array()
+        .expect("Anthropic messages")
+        .last()
+        .expect("current user message")["content"]
+        .as_array()
+        .expect("Anthropic content");
+    assert_eq!(parts[0]["type"], "text");
+    assert!(
+        parts[0]["text"]
+            .as_str()
+            .expect("text block")
+            .contains("Discuss the rollout plan.")
+    );
+    assert!(!parts.iter().any(|part| part["type"] == "image"));
+    let stored = response_json(&response);
+    assert_eq!(stored["attachments"][0]["content_type"], "text/plain");
 }
 
 #[tokio::test]

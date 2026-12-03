@@ -319,27 +319,35 @@
     for (const attachment of attachments) {
       const name = String(attachment.filename || attachment.label || "Attachment");
       const contentType = String(attachment.content_type || "");
-      if (contentType.startsWith("image/") && attachment.url) {
+      const mime = contentType.split(";", 1)[0].trim().toLowerCase();
+      const chip = document.createElement("div");
+      chip.className = "ai-chip ai-message-attachment";
+      if (mime.startsWith("image/") && attachment.url) {
         const preview = document.createElement("button");
         preview.type = "button";
         preview.className = "ai-message-image";
         preview.dataset.previewUrl = aiInlineAttachmentUrl(attachment.url);
         preview.dataset.previewName = name;
-        preview.dataset.previewMime = contentType;
+        preview.dataset.previewMime = mime;
         preview.setAttribute("aria-label", `Preview ${name}`);
         const image = document.createElement("img");
+        image.className = "ai-chip-thumb";
         image.src = aiInlineAttachmentUrl(attachment.url);
         image.alt = name;
         image.loading = "lazy";
         preview.appendChild(image);
-        row.appendChild(preview);
-        continue;
+        chip.appendChild(preview);
+      } else {
+        const type = document.createElement("span");
+        type.className = "ai-chip-type";
+        type.textContent = attachment.kind === "quote"
+          ? "Quote"
+          : mime === "application/pdf" ? "PDF" : "File";
+        chip.appendChild(type);
       }
-      const chip = document.createElement("div");
-      chip.className = "ai-message-attachment";
       const title = document.createElement("span");
-      title.className = "ai-message-attachment-name";
-      title.textContent = attachment.kind === "quote" ? `Quote · ${name}` : name;
+      title.className = "ai-chip-label ai-message-attachment-name";
+      title.textContent = name;
       chip.appendChild(title);
       if (attachment.kind === "quote" && attachment.excerpt) {
         const excerpt = document.createElement("span");
@@ -584,13 +592,27 @@
 
   function positionAiMentionPopover() {
     const popover = document.getElementById("ai-mention-popover");
-    const input = document.getElementById("ai-prompt-input");
-    if (!popover || !input || popover.hidden) return;
-    const rect = input.getBoundingClientRect();
-    const width = Math.min(360, window.innerWidth - 24);
+    const form = document.getElementById("ai-chat-form");
+    if (!popover || !form || popover.hidden) return;
+    const rect = form.getBoundingClientRect();
+    const margin = 8;
+    const width = Math.min(rect.width, window.innerWidth - margin * 2);
+    const left = Math.max(
+      margin,
+      Math.min(rect.left, window.innerWidth - width - margin),
+    );
+    const bottom = Math.max(
+      margin,
+      Math.min(window.innerHeight - rect.top + 6, window.innerHeight - margin),
+    );
     popover.style.width = `${width}px`;
-    popover.style.left = `${Math.max(12, Math.min(rect.left, window.innerWidth - width - 12))}px`;
-    popover.style.top = `${Math.max(8, rect.top - popover.offsetHeight - 8)}px`;
+    popover.style.left = `${left}px`;
+    popover.style.bottom = `${bottom}px`;
+    popover.style.top = "auto";
+    popover.style.maxHeight = `${Math.max(
+      0,
+      Math.min(320, window.innerHeight * 0.44, rect.top - margin - 6),
+    )}px`;
   }
 
   function renderAiMentionResults(items, loading = false) {
@@ -692,6 +714,7 @@
     aiMentionActiveIndex = -1;
     popover.hidden = false;
     input.setAttribute("aria-expanded", "true");
+    positionAiMentionPopover();
     renderAiMentionResults([], true);
     const requestId = ++aiMentionRequest;
     clearTimeout(aiMentionTimer);
@@ -1103,6 +1126,7 @@
     });
     promptInput?.addEventListener("input", () => {
       updateAiMention();
+      positionAiMentionPopover();
       renderAiPendingAttachments();
     });
     promptInput?.addEventListener("paste", (event) => {

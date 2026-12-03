@@ -3957,13 +3957,17 @@ impl Middleware for ApiNoStoreMiddleware {
     }
 }
 
-fn ai_attachment_unreadable_reason(content_type: &str, size_bytes: i64) -> Option<&'static str> {
-    let mime = content_type
+fn normalized_mime(content_type: &str) -> String {
+    content_type
         .split(';')
         .next()
         .unwrap_or_default()
         .trim()
-        .to_ascii_lowercase();
+        .to_ascii_lowercase()
+}
+
+fn ai_attachment_unreadable_reason(content_type: &str, size_bytes: i64) -> Option<&'static str> {
+    let mime = normalized_mime(content_type);
     if mime == "application/x-mailer-blocked" {
         return Some("Blocked by workspace policy");
     }
@@ -4066,6 +4070,23 @@ fn local_attachment_context(attachments: &[crate::agent::ChatAttachment]) -> Str
         })
         .collect::<Vec<_>>()
         .join("\n\n")
+}
+
+async fn cleanup_failed_ai_chat_attachments(
+    db: &dyn Database,
+    message_id: &str,
+) -> wasi_forge::Result<()> {
+    db.execute(
+        "UPDATE agent_chat_attachments SET message_id = NULL, conversation_id = NULL WHERE message_id = ? AND kind = 'upload'",
+        &[SqlValue::from(message_id)],
+    )
+    .await?;
+    db.execute(
+        "DELETE FROM agent_chat_attachments WHERE message_id = ? AND kind <> 'upload'",
+        &[SqlValue::from(message_id)],
+    )
+    .await?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -13314,7 +13335,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                             id: attachment_id,
                             kind: "mail_attachment",
                             filename: record.meta.filename,
-                            content_type: record.meta.content_type,
+                            content_type: normalized_mime(&record.meta.content_type),
                             size_bytes: record.meta.size_bytes,
                             storage_key: Some(record.storage_key),
                             source_attachment_id: Some(id.clone()),
@@ -13451,6 +13472,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(id) => id,
                 Err(error) => return error.into_response(),
             };
+            let chat_response = async {
             if let Err(error) = s.db.execute(
                 "INSERT INTO agent_chat_messages (id, conversation_id, role, content, tool_trace_json, created_at) VALUES (?, ?, 'user', ?, '[]', ?)",
                 &[
@@ -14134,6 +14156,16 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 "attachments": response_attachments,
             }))
             .into_response()
+            }
+            .await;
+            if !chat_response.status().is_success()
+                && !resolved_attachments.is_empty()
+                && let Err(error) =
+                    cleanup_failed_ai_chat_attachments(s.db.as_ref(), &user_message_id).await
+            {
+                return error.into_response();
+            }
+            chat_response
         }
     })?;
 

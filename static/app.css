@@ -1540,14 +1540,17 @@ body.ai-expanded .ai-foot-inner {
   margin-top: 7px;
 }
 .ai-message-attachment {
-  display: flex;
-  flex-direction: column;
-  max-width: 220px;
-  gap: 2px;
-  padding: 5px 8px;
+  display: inline-flex;
+  flex-flow: row wrap;
+  align-items: center;
+  max-width: 100%;
+  min-height: 28px;
+  gap: 5px;
+  padding: 2px 4px 2px 6px;
   border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: color-mix(in srgb, var(--accent-soft) 60%, var(--elevated));
+  border-radius: var(--radius-pill);
+  background: var(--elevated);
+  color: var(--text-2);
   font-size: 11px;
 }
 .ai-message-attachment-name {
@@ -1556,7 +1559,9 @@ body.ai-expanded .ai-foot-inner {
   white-space: nowrap;
 }
 .ai-message-attachment-excerpt {
-  max-width: 100%;
+  flex: 1 0 100%;
+  max-width: calc(100% - 33px);
+  margin-left: 33px;
   overflow: hidden;
   color: var(--text-2);
   font-size: 10px;
@@ -1564,9 +1569,9 @@ body.ai-expanded .ai-foot-inner {
   white-space: nowrap;
 }
 .ai-message-image {
-  width: 42px;
-  height: 42px;
-  padding: 3px;
+  width: 32px;
+  height: 32px;
+  padding: 4px;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   background: var(--elevated);
@@ -1574,8 +1579,8 @@ body.ai-expanded .ai-foot-inner {
 }
 .ai-message-image img {
   display: block;
-  width: 100%;
-  height: 100%;
+  width: 22px;
+  height: 22px;
   border-radius: 4px;
   object-fit: cover;
 }
