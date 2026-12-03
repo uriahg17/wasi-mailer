@@ -13037,7 +13037,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 if let Some(detail) = msg_ctx.as_ref() {
                     system.push_str("\n\n");
                     system.push_str(&format!(
-                        "Current message context: From {} <{}>; subject {}; body: {}",
+                        "Current message context (the email the user is viewing now; it takes precedence over earlier emails in this conversation): id {}; from {} <{}>; subject {}; body: {}",
+                        detail.summary.id,
                         detail.summary.sender_name,
                         detail.summary.sender_address,
                         detail.summary.subject,
