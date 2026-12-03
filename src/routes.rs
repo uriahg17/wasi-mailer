@@ -467,12 +467,14 @@ async fn run_agent_connection_test(state: &AppState, req: Request) -> Response {
             content: "You are a connectivity check.".to_owned(),
             tool_calls: None,
             tool_call_id: None,
+            attachments: Vec::new(),
         },
         crate::agent::ChatMessage {
             role: "user".to_owned(),
             content: "Reply with the single word OK.".to_owned(),
             tool_calls: None,
             tool_call_id: None,
+            attachments: Vec::new(),
         },
     ];
     let started = Instant::now();
@@ -3955,9 +3957,151 @@ impl Middleware for ApiNoStoreMiddleware {
     }
 }
 
+fn ai_attachment_unreadable_reason(content_type: &str, size_bytes: i64) -> Option<&'static str> {
+    let mime = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    if mime == "application/x-mailer-blocked" {
+        return Some("Blocked by workspace policy");
+    }
+    let (limit, reason) = match mime.as_str() {
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" => {
+            (5 * 1024 * 1024, "Images must be 5 MiB or smaller")
+        }
+        "application/pdf" => (10 * 1024 * 1024, "PDF files must be 10 MiB or smaller"),
+        "text/plain" | "text/csv" | "text/markdown" | "text/x-markdown" | "application/json" => {
+            (1024 * 1024, "Text files must be 1 MiB or smaller")
+        }
+        _ => return Some("This file type can't be sent to the assistant"),
+    };
+    (size_bytes < 0 || size_bytes > limit).then_some(reason)
+}
+
+fn ai_chat_attachment_json(row: &wasi_forge::db::Row) -> serde_json::Value {
+    let id = row.text("id").unwrap_or_default();
+    let kind = row.text("kind").unwrap_or_default();
+    let mut value = serde_json::json!({
+        "id":id,
+        "kind":kind,
+        "filename":row.text("filename").unwrap_or_default(),
+        "content_type":row.text("content_type").unwrap_or_default(),
+        "size_bytes":row.i64("size_bytes").unwrap_or_default(),
+        "url":if kind == "quote" { serde_json::Value::Null } else {
+            serde_json::Value::String(format!("/api/ai/attachments/{id}"))
+        }
+    });
+    if kind == "quote" {
+        let text = row
+            .opt_text("text_content")
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        value["excerpt"] = serde_json::Value::String(text.chars().take(200).collect());
+    }
+    value
+}
+
+fn ai_mail_attachment_search_json(row: &wasi_forge::db::Row) -> serde_json::Value {
+    let content_type = row.text("content_type").unwrap_or_default();
+    let size_bytes = row.i64("size_bytes").unwrap_or_default();
+    let reason = ai_attachment_unreadable_reason(&content_type, size_bytes);
+    let mut value = serde_json::json!({
+        "id":row.text("id").unwrap_or_default(),
+        "filename":row.text("filename").unwrap_or_default(),
+        "content_type":content_type,
+        "size_bytes":size_bytes,
+        "message_id":row.text("message_id").unwrap_or_default(),
+        "subject":row.text("subject").unwrap_or_default(),
+        "sender":row.text("sender_address").unwrap_or_default(),
+        "readable":reason.is_none(),
+    });
+    if let Some(reason) = reason {
+        value["reason"] = serde_json::Value::String(reason.to_owned());
+    }
+    value
+}
+
+fn estimate_chat_attachment_tokens(attachment: &crate::agent::ChatAttachment) -> u64 {
+    match attachment {
+        crate::agent::ChatAttachment::Image { .. } => 1_600,
+        crate::agent::ChatAttachment::Pdf { data_base64, .. } => {
+            u64::try_from(data_base64.len() / 4).unwrap_or(u64::MAX)
+        }
+        crate::agent::ChatAttachment::Text { text, .. } => {
+            u64::try_from(text.len() / 4).unwrap_or(u64::MAX)
+        }
+    }
+}
+
+fn estimate_resolved_attachment_tokens(attachment: &ResolvedAiChatAttachment) -> u64 {
+    match attachment.content_type.as_str() {
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp" => 1_600,
+        "application/pdf" => u64::try_from(attachment.size_bytes.max(0) / 3).unwrap_or(u64::MAX),
+        _ => {
+            let size = attachment
+                .text_content
+                .as_ref()
+                .map_or_else(|| attachment.size_bytes.max(0) as usize, String::len);
+            u64::try_from(size / 4).unwrap_or(u64::MAX)
+        }
+    }
+}
+
+fn local_attachment_context(attachments: &[crate::agent::ChatAttachment]) -> String {
+    attachments
+        .iter()
+        .map(|attachment| match attachment {
+            crate::agent::ChatAttachment::Text { label, text } => {
+                format!("<attachment name=\"{label}\">\n{text}\n</attachment>")
+            }
+            crate::agent::ChatAttachment::Pdf { filename, .. } => {
+                format!("[Attachment {filename} not supported by this provider]")
+            }
+            crate::agent::ChatAttachment::Image { media_type, .. } => {
+                format!("[Attachment {media_type} not supported by this provider]")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum AiChatAttachmentRef {
+    Upload {
+        id: String,
+    },
+    MailAttachment {
+        id: String,
+    },
+    Quote {
+        text: String,
+        #[serde(default)]
+        source_message_id: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
+    },
+}
+
+struct ResolvedAiChatAttachment {
+    id: String,
+    kind: &'static str,
+    filename: String,
+    content_type: String,
+    size_bytes: i64,
+    storage_key: Option<String>,
+    source_attachment_id: Option<String>,
+    source_message_id: Option<String>,
+    text_content: Option<String>,
+}
+
 /// Builds the complete WASI Mailer [`Router`].
 pub fn build_router(state: Arc<AppState>) -> Result<Router> {
     let router = Router::new()
+        .max_body_bytes_for("/api/ai/uploads", 10 * 1024 * 1024 + 64 * 1024)
         .layer(ApiNoStoreMiddleware)
         .layer(RequestIdMiddleware)
         .layer(SecurityHeadersMiddleware::default())
@@ -12465,6 +12609,22 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(rows) => rows,
                 Err(error) => return error.into_response(),
             };
+            let attachment_rows = match s.db.query(
+                "SELECT id, message_id, kind, filename, content_type, size_bytes, text_content FROM agent_chat_attachments WHERE conversation_id = ? ORDER BY created_at, id",
+                &[SqlValue::from(id)],
+            ).await {
+                Ok(rows) => rows,
+                Err(error) => return error.into_response(),
+            };
+            let mut attachments_by_message = HashMap::<String, Vec<serde_json::Value>>::new();
+            for attachment in &attachment_rows {
+                if let Some(message_id) = attachment.opt_text("message_id").ok().flatten() {
+                    attachments_by_message
+                        .entry(message_id)
+                        .or_default()
+                        .push(ai_chat_attachment_json(attachment));
+                }
+            }
             let approvals = match s.db.query(
                 "SELECT id, request_json, status, created_at FROM agent_send_approvals WHERE conversation_id = ? AND user_id = ? ORDER BY created_at",
                 &[SqlValue::from(id), SqlValue::from(user.id.as_str())],
@@ -12485,13 +12645,16 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 "id":conversation.text("id").unwrap_or_default(),
                 "mailbox_id":conversation.text("mailbox_id").unwrap_or_default(),
                 "title":conversation.text("title").unwrap_or_default(),
-                "messages":rows.iter().map(|row| serde_json::json!({
-                    "id":row.text("id").unwrap_or_default(),
+                "messages":rows.iter().map(|row| {
+                    let message_id = row.text("id").unwrap_or_default();
+                    serde_json::json!({
+                    "id":message_id,
                     "role":row.text("role").unwrap_or_default(),
                     "content":row.text("content").unwrap_or_default(),
                     "tool_trace":row.text("tool_trace_json").ok().and_then(|json| serde_json::from_str::<serde_json::Value>(&json).ok()).unwrap_or_else(|| serde_json::json!([])),
                     "created_at":row.i64("created_at").unwrap_or_default(),
-                })).collect::<Vec<_>>(),
+                    "attachments":attachments_by_message.get(&message_id).cloned().unwrap_or_default(),
+                })}).collect::<Vec<_>>(),
                 "approvals":approvals,
             })).into_response()
         }
@@ -12646,6 +12809,371 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
         }
     })?;
 
+    let s = Arc::clone(&state);
+    let router = router.post("/api/ai/uploads", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Default, Deserialize)]
+            struct UploadQuery {
+                filename: String,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let query: UploadQuery = match req.query() {
+                Ok(query) => query,
+                Err(error) => return error.into_response(),
+            };
+            let filename = query.filename.trim().to_owned();
+            if filename.is_empty() || filename.chars().count() > 255 {
+                return ForgeError::BadRequest("filename must be between 1 and 255 characters".to_owned())
+                    .into_response();
+            }
+            let data = req.body().clone();
+            if data.is_empty() {
+                return ForgeError::BadRequest("file must not be empty".to_owned()).into_response();
+            }
+            let extension = filename
+                .rsplit_once('.')
+                .map(|(_, extension)| extension.to_ascii_lowercase())
+                .unwrap_or_default();
+            let general = match load_general(s.db.as_ref()).await {
+                Ok(settings) => settings,
+                Err(error) => return error.into_response(),
+            };
+            if general
+                .blocked_attachment_extensions
+                .iter()
+                .any(|blocked| blocked.eq_ignore_ascii_case(&extension))
+            {
+                return ForgeError::Forbidden("file extension is blocked by workspace policy".to_owned())
+                    .into_response();
+            }
+            let (content_type, text_content) = if data.starts_with(b"\x89PNG") {
+                ("image/png".to_owned(), None)
+            } else if data.starts_with(b"\xff\xd8\xff") {
+                ("image/jpeg".to_owned(), None)
+            } else if data.starts_with(b"GIF8") {
+                ("image/gif".to_owned(), None)
+            } else if data.len() >= 12
+                && data.starts_with(b"RIFF")
+                && &data[8..12] == b"WEBP"
+            {
+                ("image/webp".to_owned(), None)
+            } else if data.starts_with(b"%PDF-") {
+                ("application/pdf".to_owned(), None)
+            } else {
+                let text_type = match extension.as_str() {
+                    "txt" => Some("text/plain"),
+                    "csv" => Some("text/csv"),
+                    "md" => Some("text/markdown"),
+                    "json" => Some("application/json"),
+                    _ => None,
+                };
+                let Some(text_type) = text_type else {
+                    return ForgeError::BadRequest(
+                        "This file type can't be sent to the assistant".to_owned(),
+                    )
+                    .into_response();
+                };
+                let text = match std::str::from_utf8(&data) {
+                    Ok(text) => text.to_owned(),
+                    Err(_) => {
+                        return ForgeError::BadRequest(
+                            "text files must contain valid UTF-8".to_owned(),
+                        )
+                        .into_response();
+                    }
+                };
+                (text_type.to_owned(), Some(text))
+            };
+            let size_bytes = data.len();
+            let max_bytes = ai_attachment_unreadable_reason(&content_type, size_bytes as i64)
+                .map(|_| match content_type.as_str() {
+                    "image/png" | "image/jpeg" | "image/gif" | "image/webp" => 5 * 1024 * 1024,
+                    "application/pdf" => 10 * 1024 * 1024,
+                    _ => 1024 * 1024,
+                });
+            if let Some(max_bytes) = max_bytes
+                && size_bytes > max_bytes
+            {
+                return ForgeError::PayloadTooLarge { max_bytes }.into_response();
+            }
+            let id = match password::generate_opaque_token("aga") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            let storage_key = format!("ai-chat/{}/{}", user.id, id);
+            if let Err(error) = s
+                .store
+                .put(&storage_key, data, Some(&content_type))
+                .await
+            {
+                return error.into_response();
+            }
+            let text_value = text_content
+                .as_deref()
+                .map(SqlValue::from)
+                .unwrap_or(SqlValue::Null);
+            let result = s.db.execute(
+                "INSERT INTO agent_chat_attachments (id, user_id, kind, filename, content_type, size_bytes, storage_key, text_content, created_at) VALUES (?, ?, 'upload', ?, ?, ?, ?, ?, ?)",
+                &[
+                    SqlValue::from(id.as_str()),
+                    SqlValue::from(user.id.as_str()),
+                    SqlValue::from(filename.as_str()),
+                    SqlValue::from(content_type.as_str()),
+                    SqlValue::from(i64::try_from(size_bytes).unwrap_or(i64::MAX)),
+                    SqlValue::from(storage_key.as_str()),
+                    text_value,
+                    SqlValue::from(s.clock.now_unix()),
+                ],
+            ).await;
+            if let Err(error) = result {
+                let _ = s.store.delete(&storage_key).await;
+                return error.into_response();
+            }
+            Json(serde_json::json!({
+                "id":id,
+                "kind":"upload",
+                "filename":filename,
+                "content_type":content_type,
+                "size_bytes":size_bytes,
+                "url":format!("/api/ai/attachments/{id}")
+            })).into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.delete("/api/ai/uploads/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            let row = match s.db.query_one(
+                "SELECT storage_key FROM agent_chat_attachments WHERE id = ? AND user_id = ? AND kind = 'upload' AND message_id IS NULL",
+                &[SqlValue::from(id), SqlValue::from(user.id.as_str())],
+            ).await {
+                Ok(Some(row)) => row,
+                Ok(None) => return ForgeError::NotFound("upload not found".to_owned()).into_response(),
+                Err(error) => return error.into_response(),
+            };
+            let storage_key = row.text("storage_key").unwrap_or_default();
+            if let Err(error) = s.store.delete(&storage_key).await {
+                return error.into_response();
+            }
+            match s.db.execute(
+                "DELETE FROM agent_chat_attachments WHERE id = ? AND user_id = ? AND kind = 'upload' AND message_id IS NULL",
+                &[SqlValue::from(id), SqlValue::from(user.id.as_str())],
+            ).await {
+                Ok(1..) => Json(serde_json::json!({"deleted":true})).into_response(),
+                Ok(_) => ForgeError::NotFound("upload not found".to_owned()).into_response(),
+                Err(error) => error.into_response(),
+            }
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/ai/attachments/:id", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Default, Deserialize)]
+            struct DispositionQuery {
+                disposition: Option<String>,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let id = match req.path_params().require("id") {
+                Ok(id) => id,
+                Err(error) => return error.into_response(),
+            };
+            let row = match s.db.query_one(
+                "SELECT kind, filename, content_type, storage_key, source_attachment_id FROM agent_chat_attachments WHERE id = ? AND user_id = ?",
+                &[SqlValue::from(id), SqlValue::from(user.id.as_str())],
+            ).await {
+                Ok(Some(row)) => row,
+                Ok(None) => return ForgeError::NotFound("attachment not found".to_owned()).into_response(),
+                Err(error) => return error.into_response(),
+            };
+            let kind = row.text("kind").unwrap_or_default();
+            let filename = row.text("filename").unwrap_or_default();
+            let (content_type, data) = match kind.as_str() {
+                "upload" => {
+                    let content_type = row.text("content_type").unwrap_or_default();
+                    let storage_key = row.text("storage_key").unwrap_or_default();
+                    match s.store.get(&storage_key).await {
+                        Ok(Some(data)) => (content_type, data.bytes),
+                        Ok(None) => return ForgeError::NotFound("attachment object missing".to_owned()).into_response(),
+                        Err(error) => return error.into_response(),
+                    }
+                }
+                "mail_attachment" => {
+                    let scope = match resolve_mailbox_scope(
+                        s.db.as_ref(),
+                        &user.id,
+                        MailboxPermission::ReadOnly,
+                    ).await {
+                        Ok(scope) => scope,
+                        Err(error) => return error.into_response(),
+                    };
+                    let source_id = row.text("source_attachment_id").unwrap_or_default();
+                    let record = match get_attachment(s.db.as_ref(), &scope, &source_id).await {
+                        Ok(Some(record)) => record,
+                        Ok(None) => return ForgeError::NotFound("attachment not found".to_owned()).into_response(),
+                        Err(error) => return error.into_response(),
+                    };
+                    match s.store.get(&record.storage_key).await {
+                        Ok(Some(data)) => (record.meta.content_type, data.bytes),
+                        Ok(None) => return ForgeError::NotFound("attachment object missing".to_owned()).into_response(),
+                        Err(error) => return error.into_response(),
+                    }
+                }
+                _ => return ForgeError::NotFound("attachment not found".to_owned()).into_response(),
+            };
+            if content_type == "application/x-mailer-blocked" {
+                return ForgeError::Forbidden("attachment blocked by workspace policy".to_owned())
+                    .into_response();
+            }
+            let want_inline = req
+                .query::<DispositionQuery>()
+                .unwrap_or_default()
+                .disposition
+                .as_deref()
+                == Some("inline");
+            let disposition = if want_inline && is_safe_inline_mime(&content_type) {
+                "inline"
+            } else {
+                "attachment"
+            };
+            let safe_name = filename.replace(['"', '\r', '\n', '\\'], "_");
+            Binary {
+                content_type,
+                body: data,
+                content_disposition: Some(format!("{disposition}; filename=\"{safe_name}\"")),
+            }
+            .into_response()
+        }
+    })?;
+
+    let s = Arc::clone(&state);
+    let router = router.get("/api/ai/attachment-search", move |req| {
+        let s = Arc::clone(&s);
+        async move {
+            #[derive(Default, Deserialize)]
+            struct SearchQuery {
+                q: String,
+                message_id: Option<String>,
+            }
+            let user = match authenticate(&s, &req).await {
+                Ok(user) => user,
+                Err(error) => return error.into_response(),
+            };
+            let query: SearchQuery = match req.query() {
+                Ok(query) => query,
+                Err(error) => return error.into_response(),
+            };
+            let scope = match resolve_mailbox_scope(
+                s.db.as_ref(),
+                &user.id,
+                MailboxPermission::ReadOnly,
+            )
+            .await
+            {
+                Ok(scope) => scope,
+                Err(error) => return error.into_response(),
+            };
+            if scope.mailbox_ids().is_empty() {
+                return Json(serde_json::json!({"attachments":[]})).into_response();
+            }
+            let placeholders = std::iter::repeat_n("?", scope.mailbox_ids().len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut results = Vec::new();
+            let mut seen = BTreeSet::new();
+            if let Some(message_id) = query.message_id.as_deref() {
+                let mailbox = match s.db.query_one(
+                    "SELECT mailbox_id FROM messages WHERE id = ?",
+                    &[SqlValue::from(message_id)],
+                ).await {
+                    Ok(row) => row,
+                    Err(error) => return error.into_response(),
+                };
+                if mailbox
+                    .as_ref()
+                    .and_then(|row| row.text("mailbox_id").ok())
+                    .is_some_and(|mailbox_id| scope.contains(&mailbox_id))
+                {
+                    let sql = format!(
+                        "SELECT a.id, a.filename, a.content_type, a.size_bytes, a.message_id, m.subject, m.sender_address
+                         FROM attachments a JOIN messages m ON m.id = a.message_id
+                         WHERE a.message_id = ? AND m.mailbox_id IN ({placeholders})
+                         ORDER BY a.id"
+                    );
+                    let mut params = vec![SqlValue::from(message_id)];
+                    params.extend(
+                        scope
+                            .mailbox_ids()
+                            .iter()
+                            .map(|mailbox| SqlValue::from(mailbox.as_str())),
+                    );
+                    let rows = match s.db.query(&sql, &params).await {
+                        Ok(rows) => rows,
+                        Err(error) => return error.into_response(),
+                    };
+                    for row in &rows {
+                        let id = row.text("id").unwrap_or_default();
+                        if seen.insert(id) {
+                            results.push(ai_mail_attachment_search_json(row));
+                        }
+                    }
+                }
+            }
+            let escaped_query = query
+                .q
+                .to_lowercase()
+                .replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_");
+            let pattern = format!("%{escaped_query}%");
+            let escape_clause = match s.db.dialect() {
+                SqlDialect::Sqlite => r"ESCAPE '\'",
+                SqlDialect::Postgres => r"ESCAPE E'\\'",
+                SqlDialect::Mysql => r"ESCAPE '\\'",
+            };
+            let sql = format!(
+                "SELECT a.id, a.filename, a.content_type, a.size_bytes, a.message_id, m.subject, m.sender_address
+                 FROM attachments a JOIN messages m ON m.id = a.message_id
+                 WHERE m.mailbox_id IN ({placeholders}) AND LOWER(a.filename) LIKE ? {escape_clause}
+                 ORDER BY m.received_at DESC LIMIT 20"
+            );
+            let mut params = scope
+                .mailbox_ids()
+                .iter()
+                .map(|mailbox| SqlValue::from(mailbox.as_str()))
+                .collect::<Vec<_>>();
+            params.push(SqlValue::from(pattern.as_str()));
+            let rows = match s.db.query(&sql, &params).await {
+                Ok(rows) => rows,
+                Err(error) => return error.into_response(),
+            };
+            for row in &rows {
+                let id = row.text("id").unwrap_or_default();
+                if seen.insert(id) {
+                    results.push(ai_mail_attachment_search_json(row));
+                }
+            }
+            Json(serde_json::json!({"attachments":results})).into_response()
+        }
+    })?;
+
     // POST /api/ai/chat (provider-backed, mailbox-scoped assistant)
     let s = Arc::clone(&state);
     let router = router.post("/api/ai/chat", move |req| {
@@ -12660,6 +13188,8 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 mailbox_id: Option<String>,
                 #[serde(default)]
                 conversation_id: Option<String>,
+                #[serde(default)]
+                attachments: Vec<AiChatAttachmentRef>,
             }
             let user = match authenticate(&s, &req).await {
                 Ok(u) => u,
@@ -12670,8 +13200,17 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Err(e) => return e.into_response(),
             };
             let prompt = payload.prompt.trim();
-            if prompt.is_empty() || prompt.len() > 20_000 {
+            if (prompt.is_empty() && payload.attachments.is_empty()) || prompt.len() > 20_000 {
                 return ForgeError::BadRequest("prompt is required".to_owned()).into_response();
+            }
+            let prompt = if prompt.is_empty() {
+                "Please review the attached."
+            } else {
+                prompt
+            };
+            if payload.attachments.len() > 5 {
+                return ForgeError::BadRequest("a chat message can include at most five attachments".to_owned())
+                    .into_response();
             }
             let scope = match resolve_mailbox_scope(
                 s.db.as_ref(),
@@ -12710,6 +13249,139 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             if mailbox_id.is_empty() {
                 return ForgeError::Forbidden("no accessible mailbox is available".to_owned())
                     .into_response();
+            }
+            let mut resolved_attachments =
+                Vec::with_capacity(payload.attachments.len());
+            for attachment in &payload.attachments {
+                match attachment {
+                    AiChatAttachmentRef::Upload { id } => {
+                        let row = match s.db.query_one(
+                            "SELECT filename, content_type, size_bytes, storage_key, text_content, message_id FROM agent_chat_attachments WHERE id = ? AND user_id = ? AND kind = 'upload'",
+                            &[SqlValue::from(id.as_str()), SqlValue::from(user.id.as_str())],
+                        ).await {
+                            Ok(Some(row)) => row,
+                            Ok(None) => return ForgeError::NotFound("upload not found".to_owned()).into_response(),
+                            Err(error) => return error.into_response(),
+                        };
+                        if row.opt_text("message_id").ok().flatten().is_some() {
+                            return ForgeError::BadRequest("upload has already been attached to a message".to_owned())
+                                .into_response();
+                        }
+                        let content_type = row.text("content_type").unwrap_or_default();
+                        let size_bytes = row.i64("size_bytes").unwrap_or_default();
+                        if let Some(reason) =
+                            ai_attachment_unreadable_reason(&content_type, size_bytes)
+                        {
+                            return ForgeError::BadRequest(reason.to_owned()).into_response();
+                        }
+                        resolved_attachments.push(ResolvedAiChatAttachment {
+                            id: id.clone(),
+                            kind: "upload",
+                            filename: row.text("filename").unwrap_or_default(),
+                            content_type,
+                            size_bytes,
+                            storage_key: Some(row.text("storage_key").unwrap_or_default()),
+                            source_attachment_id: None,
+                            source_message_id: None,
+                            text_content: row.opt_text("text_content").ok().flatten(),
+                        });
+                    }
+                    AiChatAttachmentRef::MailAttachment { id } => {
+                        let record = match get_attachment(s.db.as_ref(), &scope, id).await {
+                            Ok(Some(record)) => record,
+                            Ok(None) => return ForgeError::NotFound("attachment not found".to_owned()).into_response(),
+                            Err(error) => return error.into_response(),
+                        };
+                        if let Some(reason) = ai_attachment_unreadable_reason(
+                            &record.meta.content_type,
+                            record.meta.size_bytes,
+                        ) {
+                            return ForgeError::BadRequest(reason.to_owned()).into_response();
+                        }
+                        let source_message_id = match s.db.query_one(
+                            "SELECT message_id FROM attachments WHERE id = ? AND mailbox_id = ?",
+                            &[SqlValue::from(id.as_str()), SqlValue::from(record.mailbox_id.as_str())],
+                        ).await {
+                            Ok(Some(row)) => row.text("message_id").unwrap_or_default(),
+                            Ok(None) => return ForgeError::NotFound("attachment not found".to_owned()).into_response(),
+                            Err(error) => return error.into_response(),
+                        };
+                        let attachment_id = match password::generate_opaque_token("aga") {
+                            Ok(id) => id,
+                            Err(error) => return error.into_response(),
+                        };
+                        resolved_attachments.push(ResolvedAiChatAttachment {
+                            id: attachment_id,
+                            kind: "mail_attachment",
+                            filename: record.meta.filename,
+                            content_type: record.meta.content_type,
+                            size_bytes: record.meta.size_bytes,
+                            storage_key: Some(record.storage_key),
+                            source_attachment_id: Some(id.clone()),
+                            source_message_id: Some(source_message_id),
+                            text_content: None,
+                        });
+                    }
+                    AiChatAttachmentRef::Quote {
+                        text,
+                        source_message_id,
+                        label,
+                    } => {
+                        let text = text.trim();
+                        if text.is_empty() || text.chars().count() > 20_000 {
+                            return ForgeError::BadRequest(
+                                "quoted text must contain 1 to 20000 characters".to_owned(),
+                            )
+                            .into_response();
+                        }
+                        let label = label
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|label| !label.is_empty())
+                            .unwrap_or("Quoted text");
+                        if label.chars().count() > 200 {
+                            return ForgeError::BadRequest(
+                                "quote labels must be at most 200 characters".to_owned(),
+                            )
+                            .into_response();
+                        }
+                        if let Some(source_id) = source_message_id.as_deref() {
+                            let placeholders = std::iter::repeat_n("?", scope.mailbox_ids().len())
+                                .collect::<Vec<_>>()
+                                .join(",");
+                            let sql = format!(
+                                "SELECT id FROM messages WHERE id = ? AND mailbox_id IN ({placeholders})"
+                            );
+                            let mut params = vec![SqlValue::from(source_id)];
+                            params.extend(
+                                scope
+                                    .mailbox_ids()
+                                    .iter()
+                                    .map(|mailbox| SqlValue::from(mailbox.as_str())),
+                            );
+                            match s.db.query_one(&sql, &params).await {
+                                Ok(Some(_)) => {}
+                                Ok(None) => return ForgeError::NotFound("source message not found".to_owned()).into_response(),
+                                Err(error) => return error.into_response(),
+                            }
+                        }
+                        let attachment_id = match password::generate_opaque_token("aga") {
+                            Ok(id) => id,
+                            Err(error) => return error.into_response(),
+                        };
+                        resolved_attachments.push(ResolvedAiChatAttachment {
+                            id: attachment_id,
+                            kind: "quote",
+                            filename: label.to_owned(),
+                            content_type: "text/plain".to_owned(),
+                            size_bytes: i64::try_from(text.len()).unwrap_or(i64::MAX),
+                            storage_key: None,
+                            source_attachment_id: None,
+                            source_message_id: source_message_id.clone(),
+                            text_content: Some(text.to_owned()),
+                        });
+                    }
+                }
             }
             let send_scope = match resolve_mailbox_scope(
                 s.db.as_ref(),
@@ -12790,9 +13462,123 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             ).await {
                 return error.into_response();
             }
+            for attachment in &resolved_attachments {
+                if attachment.kind == "upload" {
+                    match s.db.execute(
+                        "UPDATE agent_chat_attachments SET conversation_id = ?, message_id = ? WHERE id = ? AND user_id = ? AND kind = 'upload' AND message_id IS NULL",
+                        &[
+                            SqlValue::from(conversation_id.as_str()),
+                            SqlValue::from(user_message_id.as_str()),
+                            SqlValue::from(attachment.id.as_str()),
+                            SqlValue::from(user.id.as_str()),
+                        ],
+                    ).await {
+                        Ok(1..) => {}
+                        Ok(_) => return ForgeError::BadRequest("upload has already been attached to a message".to_owned()).into_response(),
+                        Err(error) => return error.into_response(),
+                    }
+                } else {
+                    let source_attachment_id = attachment
+                        .source_attachment_id
+                        .as_deref()
+                        .map(SqlValue::from)
+                        .unwrap_or(SqlValue::Null);
+                    let source_message_id = attachment
+                        .source_message_id
+                        .as_deref()
+                        .map(SqlValue::from)
+                        .unwrap_or(SqlValue::Null);
+                    let text_content = attachment
+                        .text_content
+                        .as_deref()
+                        .map(SqlValue::from)
+                        .unwrap_or(SqlValue::Null);
+                    if let Err(error) = s.db.execute(
+                        "INSERT INTO agent_chat_attachments (id, user_id, conversation_id, message_id, kind, filename, content_type, size_bytes, source_attachment_id, source_message_id, text_content, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        &[
+                            SqlValue::from(attachment.id.as_str()),
+                            SqlValue::from(user.id.as_str()),
+                            SqlValue::from(conversation_id.as_str()),
+                            SqlValue::from(user_message_id.as_str()),
+                            SqlValue::from(attachment.kind),
+                            SqlValue::from(attachment.filename.as_str()),
+                            SqlValue::from(attachment.content_type.as_str()),
+                            SqlValue::from(attachment.size_bytes),
+                            source_attachment_id,
+                            source_message_id,
+                            text_content,
+                            SqlValue::from(now),
+                        ],
+                    ).await {
+                        return error.into_response();
+                    }
+                }
+            }
+            let mut provider_attachments =
+                Vec::with_capacity(resolved_attachments.len());
+            for attachment in &resolved_attachments {
+                let is_text = matches!(
+                    attachment.content_type.as_str(),
+                    "text/plain" | "text/csv" | "text/markdown" | "text/x-markdown" | "application/json"
+                );
+                if attachment.kind == "quote" || is_text {
+                    let text = if let Some(text) = attachment.text_content.as_ref() {
+                        text.clone()
+                    } else {
+                        let storage_key = attachment.storage_key.as_deref().unwrap_or_default();
+                        let data = match s.store.get(storage_key).await {
+                            Ok(Some(data)) => data.bytes,
+                            Ok(None) => return ForgeError::NotFound("attachment object missing".to_owned()).into_response(),
+                            Err(error) => return error.into_response(),
+                        };
+                        match std::str::from_utf8(&data) {
+                            Ok(text) => text.to_owned(),
+                            Err(_) => return ForgeError::BadRequest("text attachments must contain valid UTF-8".to_owned()).into_response(),
+                        }
+                    };
+                    let label = if attachment.kind == "quote" {
+                        format!("Quoted from \"{}\"", attachment.filename)
+                    } else {
+                        attachment.filename.clone()
+                    };
+                    provider_attachments.push(crate::agent::ChatAttachment::Text { label, text });
+                } else {
+                    let storage_key = attachment.storage_key.as_deref().unwrap_or_default();
+                    let data = match s.store.get(storage_key).await {
+                        Ok(Some(data)) => data.bytes,
+                        Ok(None) => return ForgeError::NotFound("attachment object missing".to_owned()).into_response(),
+                        Err(error) => return error.into_response(),
+                    };
+                    let data_base64 = STANDARD.encode(data);
+                    if attachment.content_type == "application/pdf" {
+                        provider_attachments.push(crate::agent::ChatAttachment::Pdf {
+                            filename: attachment.filename.clone(),
+                            data_base64,
+                        });
+                    } else {
+                        provider_attachments.push(crate::agent::ChatAttachment::Image {
+                            media_type: attachment.content_type.clone(),
+                            data_base64,
+                        });
+                    }
+                }
+            }
+            let local_attachment_context = local_attachment_context(&provider_attachments);
+            let response_attachment_rows = match s.db.query(
+                "SELECT id, kind, filename, content_type, size_bytes, text_content FROM agent_chat_attachments WHERE message_id = ? ORDER BY created_at, id",
+                &[SqlValue::from(user_message_id.as_str())],
+            ).await {
+                Ok(rows) => rows,
+                Err(error) => return error.into_response(),
+            };
+            let response_attachments = response_attachment_rows
+                .iter()
+                .map(ai_chat_attachment_json)
+                .collect::<Vec<_>>();
             let lower_prompt = prompt.to_ascii_lowercase();
-            if lower_prompt.contains("summarize my unread")
-                || lower_prompt.contains("summarize unread")
+            if payload.attachments.is_empty()
+                && (lower_prompt.contains("summarize my unread")
+                    || lower_prompt.contains("summarize unread"))
             {
                 let stored = match load_stored_agent_config(s.db.as_ref()).await {
                     Ok(stored) => stored,
@@ -12882,6 +13668,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                     "job_id":job_id,
                     "queued":true,
                     "tool_trace":[],
+                    "attachments":response_attachments,
                 })).into_response();
             }
             let msg_ctx = if let Some(ref mid) = payload.message_id {
@@ -12983,6 +13770,14 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 Ok(config) => config,
                 Err(error) => return error.into_response(),
             };
+            if provider_config.provider == crate::agent::Provider::Local
+                && !local_attachment_context.is_empty()
+            {
+                if !reply.is_empty() {
+                    reply.push_str("\n\n");
+                }
+                reply.push_str(&local_attachment_context);
+            }
             if provider_config.provider != crate::agent::Provider::Local {
                 reply.clear();
                 draft_reply = None;
@@ -13001,10 +13796,15 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
             } else {
                 u64::from(provider_config.max_tokens)
             };
+            let attachment_token_estimate = resolved_attachments
+                .iter()
+                .map(estimate_resolved_attachment_tokens)
+                .fold(0_u64, u64::saturating_add);
             let estimated_tokens = u64::try_from(
                 prompt.len().saturating_add(instructions.len()).div_ceil(4),
             )
             .unwrap_or(u64::MAX)
+            .saturating_add(attachment_token_estimate)
             .saturating_add(output_reserve);
             if provider_config.monthly_token_budget > 0
                 && usage.saturating_add(estimated_tokens) > provider_config.monthly_token_budget
@@ -13051,32 +13851,85 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         content: system,
                         tool_calls: None,
                         tool_call_id: None,
+                        attachments: Vec::new(),
                     });
                 }
                 let history = match s.db.query(
-                    "SELECT role, content FROM agent_chat_messages WHERE conversation_id = ? AND id <> ? ORDER BY created_at DESC, CASE WHEN role = 'user' THEN 0 ELSE 1 END DESC, id DESC LIMIT 19",
+                    "SELECT id, role, content FROM agent_chat_messages WHERE conversation_id = ? AND id <> ? ORDER BY created_at DESC, CASE WHEN role = 'user' THEN 0 ELSE 1 END DESC, id DESC LIMIT 19",
                     &[SqlValue::from(conversation_id.as_str()), SqlValue::from(user_message_id.as_str())],
                 ).await {
                     Ok(rows) => rows,
                     Err(error) => return error.into_response(),
                 };
-                messages.extend(history.into_iter().rev().map(|row| crate::agent::ChatMessage {
-                    role: row.text("role").unwrap_or_else(|_| "user".to_owned()),
-                    content: row.text("content").unwrap_or_default(),
-                    tool_calls: None,
-                    tool_call_id: None,
+                let history_attachments = match s.db.query(
+                    "SELECT message_id, kind, filename, text_content FROM agent_chat_attachments WHERE conversation_id = ? AND message_id <> ? ORDER BY created_at, id",
+                    &[SqlValue::from(conversation_id.as_str()), SqlValue::from(user_message_id.as_str())],
+                ).await {
+                    Ok(rows) => rows,
+                    Err(error) => return error.into_response(),
+                };
+                let mut attachment_names = HashMap::<String, Vec<String>>::new();
+                let mut quote_attachments =
+                    HashMap::<String, Vec<crate::agent::ChatAttachment>>::new();
+                for attachment in &history_attachments {
+                    let Some(message_id) =
+                        attachment.opt_text("message_id").ok().flatten()
+                    else {
+                        continue;
+                    };
+                    let filename = attachment.text("filename").unwrap_or_default();
+                    attachment_names
+                        .entry(message_id.clone())
+                        .or_default()
+                        .push(filename.clone());
+                    if attachment.text("kind").unwrap_or_default() == "quote"
+                        && let Some(text) = attachment.opt_text("text_content").ok().flatten()
+                    {
+                        quote_attachments.entry(message_id).or_default().push(
+                            crate::agent::ChatAttachment::Text {
+                                label: format!("Quoted from \"{filename}\""),
+                                text,
+                            },
+                        );
+                    }
+                }
+                messages.extend(history.into_iter().rev().map(|row| {
+                    let id = row.text("id").unwrap_or_default();
+                    let mut content = row.text("content").unwrap_or_default();
+                    if let Some(names) = attachment_names.get(&id)
+                        && !names.is_empty()
+                    {
+                        content.push_str("\n\n[Attached earlier: ");
+                        content.push_str(&names.join(", "));
+                        content.push(']');
+                    }
+                    crate::agent::ChatMessage {
+                        role: row.text("role").unwrap_or_else(|_| "user".to_owned()),
+                        content,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        attachments: quote_attachments.get(&id).cloned().unwrap_or_default(),
+                    }
                 }));
                 messages.push(crate::agent::ChatMessage {
                     role: "user".to_owned(),
                     content: prompt.to_owned(),
                     tool_calls: None,
                     tool_call_id: None,
+                    attachments: provider_attachments,
                 });
                 for _ in 0..4 {
                     let input_reserve = u64::try_from(
                         messages.iter().map(|message| message.content.len()).sum::<usize>().div_ceil(4),
                     )
-                    .unwrap_or(u64::MAX);
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(
+                        messages
+                            .iter()
+                            .flat_map(|message| &message.attachments)
+                            .map(estimate_chat_attachment_tokens)
+                            .fold(0_u64, u64::saturating_add),
+                    );
                     if provider_config.monthly_token_budget > 0
                         && usage.saturating_add(input_reserve)
                             .saturating_add(u64::from(provider_config.max_tokens))
@@ -13146,6 +13999,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                         },
                         tool_calls: Some(completion.tool_calls.clone()),
                         tool_call_id: None,
+                        attachments: Vec::new(),
                     });
                     for call in completion.tool_calls {
                         let tool_result = if !allowed_tools.contains(&call.name) {
@@ -13223,6 +14077,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                             content: tool_result_text.chars().take(6_000).collect::<String>(),
                             tool_calls: None,
                             tool_call_id: Some(call.id.clone()),
+                            attachments: Vec::new(),
                         });
                         let _ = s.events.publish(RealtimeEvent {
                             topic: format!("mailbox:{mailbox_id}"),
@@ -13276,6 +14131,7 @@ pub fn build_router(state: Arc<AppState>) -> Result<Router> {
                 "conversation_id": conversation_id,
                 "tool_trace": tool_trace,
                 "approval": approval_card,
+                "attachments": response_attachments,
             }))
             .into_response()
         }

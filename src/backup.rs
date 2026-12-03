@@ -309,6 +309,24 @@ const ADDITIONAL_BACKUP_TABLES: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "agent_chat_attachments",
+        &[
+            "id",
+            "user_id",
+            "conversation_id",
+            "message_id",
+            "kind",
+            "filename",
+            "content_type",
+            "size_bytes",
+            "storage_key",
+            "source_attachment_id",
+            "source_message_id",
+            "text_content",
+            "created_at",
+        ],
+    ),
+    (
         "agent_send_approvals",
         &[
             "id",

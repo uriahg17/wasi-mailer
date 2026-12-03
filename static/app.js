@@ -79,6 +79,7 @@
     ].map(([key, label, action, chord]) => ({
       group: "Messages", keys: [key], label, chord, action,
     })),
+    { group: "Messages", keys: ["⌘L / Ctrl+L"], label: "Add selected email text to chat", chord: "mod+l", action: "quote" },
     { group: "Composing", keys: ["c"], label: "Compose", chord: "c", action: "compose" },
   ];
 
@@ -89,6 +90,7 @@
     if (chord === "mod+k") return (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k";
     if (chord === "mod+enter") return (event.metaKey || event.ctrlKey) && event.key === "Enter";
     if (chord === "mod+f") return (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f";
+    if (chord === "mod+l") return (event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "l";
     if (chord.startsWith("shift+")) return event.shiftKey && event.key.toLowerCase() === chord.slice(6);
     return chord.split("|").includes(event.key);
   };
@@ -282,6 +284,13 @@
   let aiContext = { id: null, subject: null };
   let aiConversationId = null;
   let aiJobPollTimer = null;
+  let aiPendingAttachments = [];
+  let aiAttachmentCounter = 0;
+  let aiAttachmentFeedback = "";
+  let aiMentionTimer = null;
+  let aiMentionRequest = 0;
+  let aiMentionState = null;
+  let aiMentionActiveIndex = -1;
 
   function setAiContext(id, subject) {
     aiContext = { id, subject };
@@ -295,6 +304,488 @@
         pill.style.display = "none";
       }
     }
+  }
+
+  function aiInlineAttachmentUrl(url) {
+    if (!url) return "";
+    return `${url}${String(url).includes("?") ? "&" : "?"}disposition=inline`;
+  }
+
+  function renderAiMessageAttachments(container, attachments) {
+    container.querySelector(".ai-message-attachments")?.remove();
+    if (!Array.isArray(attachments) || !attachments.length) return;
+    const row = document.createElement("div");
+    row.className = "ai-message-attachments";
+    for (const attachment of attachments) {
+      const name = String(attachment.filename || attachment.label || "Attachment");
+      const contentType = String(attachment.content_type || "");
+      if (contentType.startsWith("image/") && attachment.url) {
+        const preview = document.createElement("button");
+        preview.type = "button";
+        preview.className = "ai-message-image";
+        preview.dataset.previewUrl = aiInlineAttachmentUrl(attachment.url);
+        preview.dataset.previewName = name;
+        preview.dataset.previewMime = contentType;
+        preview.setAttribute("aria-label", `Preview ${name}`);
+        const image = document.createElement("img");
+        image.src = aiInlineAttachmentUrl(attachment.url);
+        image.alt = name;
+        image.loading = "lazy";
+        preview.appendChild(image);
+        row.appendChild(preview);
+        continue;
+      }
+      const chip = document.createElement("div");
+      chip.className = "ai-message-attachment";
+      const title = document.createElement("span");
+      title.className = "ai-message-attachment-name";
+      title.textContent = attachment.kind === "quote" ? `Quote · ${name}` : name;
+      chip.appendChild(title);
+      if (attachment.kind === "quote" && attachment.excerpt) {
+        const excerpt = document.createElement("span");
+        excerpt.className = "ai-message-attachment-excerpt";
+        excerpt.textContent = String(attachment.excerpt);
+        chip.appendChild(excerpt);
+      }
+      row.appendChild(chip);
+    }
+    container.appendChild(row);
+  }
+
+  function renderAiPendingAttachments() {
+    const row = document.getElementById("ai-chips");
+    if (!row) return;
+    row.replaceChildren();
+    if (aiAttachmentFeedback) {
+      const feedback = document.createElement("div");
+      feedback.className = "ai-chip-feedback";
+      feedback.setAttribute("role", "status");
+      feedback.textContent = aiAttachmentFeedback;
+      row.appendChild(feedback);
+    }
+    for (const attachment of aiPendingAttachments) {
+      const chip = document.createElement("div");
+      chip.className = "ai-chip";
+      if (attachment.status === "uploading") chip.classList.add("uploading");
+      if (attachment.status === "error") chip.classList.add("error");
+      const imageUrl = attachment.content_type?.startsWith("image/") && attachment.url
+        ? aiInlineAttachmentUrl(attachment.url)
+        : "";
+      if (imageUrl) {
+        const image = document.createElement("img");
+        image.className = "ai-chip-thumb";
+        image.src = imageUrl;
+        image.alt = "";
+        image.loading = "lazy";
+        chip.appendChild(image);
+      } else {
+        const type = document.createElement("span");
+        type.className = "ai-chip-type";
+        type.textContent = attachment.kind === "quote"
+          ? "Quote"
+          : attachment.content_type === "application/pdf" ? "PDF" : "File";
+        chip.appendChild(type);
+      }
+      const label = document.createElement("span");
+      label.className = "ai-chip-label";
+      label.textContent = attachment.kind === "quote"
+        ? (attachment.label || "Quoted text")
+        : (attachment.filename || "Attachment");
+      chip.appendChild(label);
+      if (attachment.status === "uploading") {
+        const spinner = document.createElement("span");
+        spinner.className = "ai-chip-spinner";
+        spinner.setAttribute("aria-label", "Uploading");
+        chip.appendChild(spinner);
+      } else if (attachment.status === "error") {
+        const error = document.createElement("span");
+        error.className = "ai-chip-error";
+        error.textContent = attachment.error || "Upload failed";
+        chip.appendChild(error);
+      }
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "ai-chip-remove";
+      remove.setAttribute("aria-label", `Remove ${attachment.filename || attachment.label || "attachment"}`);
+      remove.textContent = "×";
+      remove.addEventListener("click", () => removeAiPendingAttachment(attachment.clientId));
+      chip.appendChild(remove);
+      row.appendChild(chip);
+    }
+    row.hidden = !aiAttachmentFeedback && !aiPendingAttachments.length;
+    const form = document.getElementById("ai-chat-form");
+    const input = document.getElementById("ai-prompt-input");
+    const send = form?.querySelector('button[type="submit"]');
+    const busy = aiPendingAttachments.some((attachment) => attachment.status === "uploading");
+    const hasReady = aiPendingAttachments.some((attachment) => attachment.status === "ready");
+    if (send) send.disabled = busy || (!input?.value.trim() && !hasReady);
+  }
+
+  function removeAiPendingAttachment(clientId) {
+    const attachment = aiPendingAttachments.find((item) => item.clientId === clientId);
+    if (!attachment) return;
+    aiPendingAttachments = aiPendingAttachments.filter((item) => item.clientId !== clientId);
+    renderAiPendingAttachments();
+    if (attachment.kind === "upload" && attachment.id) {
+      fetch(`/api/ai/uploads/${encodeURIComponent(attachment.id)}`, { method: "DELETE" });
+    }
+  }
+
+  function clearAiPendingAttachments(deleteUploads) {
+    const previous = aiPendingAttachments;
+    aiPendingAttachments = [];
+    aiAttachmentFeedback = "";
+    const fileInput = document.getElementById("ai-file-input");
+    if (fileInput) fileInput.value = "";
+    renderAiPendingAttachments();
+    if (deleteUploads) {
+      for (const attachment of previous) {
+        if (attachment.kind === "upload" && attachment.id) {
+          fetch(`/api/ai/uploads/${encodeURIComponent(attachment.id)}`, { method: "DELETE" });
+        }
+      }
+    }
+  }
+
+  function aiFileType(file) {
+    const extension = String(file.name || "").toLowerCase().split(".").pop();
+    const imageExtensions = {
+      png: ["image/png", 5 * 1024 * 1024],
+      jpg: ["image/jpeg", 5 * 1024 * 1024],
+      jpeg: ["image/jpeg", 5 * 1024 * 1024],
+      gif: ["image/gif", 5 * 1024 * 1024],
+      webp: ["image/webp", 5 * 1024 * 1024],
+    };
+    const imageMimes = ["image/png", "image/jpeg", "image/gif", "image/webp"];
+    if (imageMimes.includes(file.type) || imageExtensions[extension]) {
+      const expected = imageExtensions[extension];
+      return {
+        contentType: imageMimes.includes(file.type) ? file.type : expected[0],
+        maxBytes: 5 * 1024 * 1024,
+        text: false,
+      };
+    }
+    if (file.type === "application/pdf" || extension === "pdf") {
+      return { contentType: "application/pdf", maxBytes: 10 * 1024 * 1024, text: false };
+    }
+    const textTypes = {
+      txt: "text/plain",
+      csv: "text/csv",
+      md: "text/markdown",
+      json: "application/json",
+    };
+    if (textTypes[extension]) {
+      return { contentType: textTypes[extension], maxBytes: 1024 * 1024, text: true };
+    }
+    return null;
+  }
+
+  async function uploadAiFile(file, clientId, type) {
+    try {
+      if (type.text) {
+        const bytes = await file.arrayBuffer();
+        new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      }
+      if (!aiPendingAttachments.some((item) => item.clientId === clientId)) return;
+      const response = await fetch(`/api/ai/uploads?filename=${encodeURIComponent(file.name)}`, {
+        method: "POST",
+        headers: { "Content-Type": file.type || type.contentType },
+        body: file,
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.message || data.error || "Upload failed");
+      const index = aiPendingAttachments.findIndex((item) => item.clientId === clientId);
+      if (index < 0) {
+        fetch(`/api/ai/uploads/${encodeURIComponent(data.id)}`, { method: "DELETE" });
+        return;
+      }
+      aiPendingAttachments[index] = { ...aiPendingAttachments[index], ...data, kind: "upload", status: "ready" };
+      aiAttachmentFeedback = "";
+      renderAiPendingAttachments();
+    } catch (error) {
+      const attachment = aiPendingAttachments.find((item) => item.clientId === clientId);
+      if (!attachment) return;
+      attachment.status = "error";
+      attachment.error = error instanceof Error ? error.message : "Upload failed";
+      renderAiPendingAttachments();
+    }
+  }
+
+  function addAiFiles(files) {
+    aiAttachmentFeedback = "";
+    for (const file of files) {
+      if (aiPendingAttachments.length >= 5) {
+        aiAttachmentFeedback = "A message can include up to five attachments.";
+        break;
+      }
+      const clientId = `ai-upload-${++aiAttachmentCounter}`;
+      const type = aiFileType(file);
+      if (!type) {
+        aiPendingAttachments.push({
+          clientId,
+          kind: "error",
+          filename: file.name || "Attachment",
+          status: "error",
+          error: "This file type can't be sent to the assistant.",
+        });
+        continue;
+      }
+      if (file.size === 0 || file.size > type.maxBytes) {
+        const limit = type.maxBytes / 1024 / 1024;
+        aiPendingAttachments.push({
+          clientId,
+          kind: "error",
+          filename: file.name || "Attachment",
+          status: "error",
+          error: file.size === 0 ? "The file is empty." : `Maximum size is ${limit} MiB.`,
+        });
+        continue;
+      }
+      aiPendingAttachments.push({
+        clientId,
+        kind: "upload",
+        filename: file.name || "Attachment",
+        content_type: type.contentType,
+        status: "uploading",
+      });
+      void uploadAiFile(file, clientId, type);
+    }
+    renderAiPendingAttachments();
+  }
+
+  function aiAttachmentReferences() {
+    return aiPendingAttachments
+      .filter((attachment) => attachment.status === "ready")
+      .map((attachment) => {
+        if (attachment.kind === "upload") return { kind: "upload", id: attachment.id };
+        if (attachment.kind === "mail_attachment") {
+          return { kind: "mail_attachment", id: attachment.id };
+        }
+        return {
+          kind: "quote",
+          text: attachment.text,
+          source_message_id: attachment.source_message_id || null,
+          label: attachment.label || "Quoted text",
+        };
+      });
+  }
+
+  function closeAiMention() {
+    clearTimeout(aiMentionTimer);
+    aiMentionTimer = null;
+    aiMentionRequest += 1;
+    aiMentionState = null;
+    aiMentionActiveIndex = -1;
+    const popover = document.getElementById("ai-mention-popover");
+    const input = document.getElementById("ai-prompt-input");
+    if (popover) popover.hidden = true;
+    input?.setAttribute("aria-expanded", "false");
+  }
+
+  function positionAiMentionPopover() {
+    const popover = document.getElementById("ai-mention-popover");
+    const input = document.getElementById("ai-prompt-input");
+    if (!popover || !input || popover.hidden) return;
+    const rect = input.getBoundingClientRect();
+    const width = Math.min(360, window.innerWidth - 24);
+    popover.style.width = `${width}px`;
+    popover.style.left = `${Math.max(12, Math.min(rect.left, window.innerWidth - width - 12))}px`;
+    popover.style.top = `${Math.max(8, rect.top - popover.offsetHeight - 8)}px`;
+  }
+
+  function renderAiMentionResults(items, loading = false) {
+    const popover = document.getElementById("ai-mention-popover");
+    if (!popover) return;
+    popover.replaceChildren();
+    if (loading) {
+      const status = document.createElement("div");
+      status.className = "ai-mention-empty";
+      status.textContent = "Searching attachments…";
+      popover.appendChild(status);
+      positionAiMentionPopover();
+      return;
+    }
+    if (!items.length) {
+      const empty = document.createElement("div");
+      empty.className = "ai-mention-empty";
+      empty.textContent = "No matching mail attachments";
+      popover.appendChild(empty);
+      positionAiMentionPopover();
+      return;
+    }
+    items.forEach((item, index) => {
+      const option = document.createElement("button");
+      option.type = "button";
+      option.className = "ai-mention-item";
+      option.setAttribute("role", "option");
+      option.setAttribute("aria-selected", String(index === aiMentionActiveIndex));
+      option.disabled = item.readable !== true;
+      option.dataset.aiMentionIndex = String(index);
+      const copy = document.createElement("span");
+      copy.className = "ai-mention-copy";
+      const filename = document.createElement("strong");
+      filename.className = "ai-mention-name";
+      filename.textContent = item.filename || "Attachment";
+      const context = document.createElement("span");
+      context.className = "ai-mention-context";
+      context.textContent = [item.subject, item.sender].filter(Boolean).join(" · ");
+      copy.append(filename, context);
+      const size = document.createElement("span");
+      size.className = "ai-mention-size";
+      size.textContent = formatBytes(Number(item.size_bytes) || 0);
+      option.append(copy, size);
+      if (item.reason) {
+        const reason = document.createElement("span");
+        reason.className = "ai-mention-reason";
+        reason.textContent = item.reason;
+        option.appendChild(reason);
+      }
+      popover.appendChild(option);
+    });
+    positionAiMentionPopover();
+  }
+
+  function selectAiMention(item) {
+    if (!item || item.readable !== true) return;
+    if (aiPendingAttachments.length >= 5) {
+      aiAttachmentFeedback = "A message can include up to five attachments.";
+      renderAiPendingAttachments();
+      closeAiMention();
+      return;
+    }
+    const input = document.getElementById("ai-prompt-input");
+    if (input && aiMentionState) {
+      input.value =
+        input.value.slice(0, aiMentionState.start) +
+        input.value.slice(aiMentionState.end);
+      input.setSelectionRange(aiMentionState.start, aiMentionState.start);
+    }
+    aiAttachmentFeedback = "";
+    aiPendingAttachments.push({
+      clientId: `ai-mention-${++aiAttachmentCounter}`,
+      kind: "mail_attachment",
+      id: item.id,
+      filename: item.filename || "Attachment",
+      content_type: item.content_type || "",
+      size_bytes: Number(item.size_bytes) || 0,
+      url: `/api/attachments/${encodeURIComponent(item.id)}`,
+      status: "ready",
+    });
+    closeAiMention();
+    renderAiPendingAttachments();
+    input?.focus();
+  }
+
+  function updateAiMention() {
+    const input = document.getElementById("ai-prompt-input");
+    const popover = document.getElementById("ai-mention-popover");
+    if (!input || !popover) return;
+    const cursor = input.selectionStart ?? input.value.length;
+    const prefix = input.value.slice(0, cursor);
+    const match = prefix.match(/(?:^|\s)@([^\s]*)$/);
+    if (!match) {
+      closeAiMention();
+      return;
+    }
+    const start = cursor - match[1].length - 1;
+    aiMentionState = { start, end: cursor, query: match[1], items: [] };
+    aiMentionActiveIndex = -1;
+    popover.hidden = false;
+    input.setAttribute("aria-expanded", "true");
+    renderAiMentionResults([], true);
+    const requestId = ++aiMentionRequest;
+    clearTimeout(aiMentionTimer);
+    aiMentionTimer = setTimeout(async () => {
+      const params = new URLSearchParams({ q: match[1] });
+      if (aiContext.id) params.set("message_id", aiContext.id);
+      try {
+        const response = await fetch(`/api/ai/attachment-search?${params}`);
+        const data = await response.json().catch(() => ({}));
+        if (requestId !== aiMentionRequest || !aiMentionState) return;
+        if (!response.ok) {
+          aiMentionState.items = [];
+          renderAiMentionResults([]);
+          return;
+        }
+        aiMentionState.items = Array.isArray(data.attachments) ? data.attachments : [];
+        renderAiMentionResults(aiMentionState.items);
+      } catch {
+        if (requestId === aiMentionRequest && aiMentionState) {
+          aiMentionState.items = [];
+          renderAiMentionResults([]);
+        }
+      }
+    }, 150);
+  }
+
+  function selectedAiQuote() {
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed || !selection.rangeCount) return null;
+    const range = selection.getRangeAt(0);
+    const ancestor = range.commonAncestorContainer;
+    const element = ancestor.nodeType === Node.ELEMENT_NODE
+      ? ancestor
+      : ancestor.parentElement;
+    const body = element?.closest(".email-body");
+    if (!body || !body.contains(range.startContainer) || !body.contains(range.endContainer)) return null;
+    const text = selection.toString().trim();
+    if (!text) return null;
+    const action = body.closest("#reader-panel, .page-pane")?.querySelector(
+      "#reader-ask-ai, #ai-open-for-msg",
+    ) || document.querySelector("#reader-ask-ai, #ai-open-for-msg");
+    return {
+      text: Array.from(text).slice(0, 20_000).join(""),
+      truncated: Array.from(text).length > 20_000,
+      id: body.dataset.messageId || action?.dataset.msgId || null,
+      subject: body.dataset.messageSubject || action?.dataset.msgSubject || "Quoted text",
+      rect: range.getBoundingClientRect(),
+    };
+  }
+
+  function hideAiQuoteButton() {
+    const button = document.getElementById("ai-quote-btn");
+    if (button) button.hidden = true;
+  }
+
+  function updateAiQuoteButton() {
+    const button = document.getElementById("ai-quote-btn");
+    const quote = selectedAiQuote();
+    if (!button || !quote) {
+      hideAiQuoteButton();
+      return;
+    }
+    const width = Math.min(180, window.innerWidth - 24);
+    button.style.left = `${Math.max(12, Math.min(quote.rect.left, window.innerWidth - width - 12))}px`;
+    button.style.top = `${Math.max(8, Math.min(quote.rect.bottom + 8, window.innerHeight - 48))}px`;
+    button.hidden = false;
+  }
+
+  function addAiQuote(quote = selectedAiQuote()) {
+    if (!quote) return false;
+    if (aiPendingAttachments.length >= 5) {
+      aiAttachmentFeedback = "A message can include up to five attachments.";
+      renderAiPendingAttachments();
+      hideAiQuoteButton();
+      return true;
+    }
+    aiAttachmentFeedback = "";
+    aiPendingAttachments.push({
+      clientId: `ai-quote-${++aiAttachmentCounter}`,
+      kind: "quote",
+      text: quote.text,
+      source_message_id: quote.id,
+      label: quote.subject || "Quoted text",
+      filename: quote.subject || "Quoted text",
+      content_type: "text/plain",
+      status: "ready",
+    });
+    setAiContext(quote.id, quote.subject);
+    renderAiPendingAttachments();
+    hideAiQuoteButton();
+    document.body.classList.add("ai-open");
+    document.getElementById("ai-prompt-input")?.focus();
+    if (quote.truncated) toast("Quote shortened to 20,000 characters.");
+    return true;
   }
 
   function renderAiApproval(approval, container) {
@@ -524,6 +1015,9 @@
     } else {
       item.textContent = message.content || "";
     }
+    if (message.role === "user") {
+      renderAiMessageAttachments(item, message.attachments || []);
+    }
     const trace = Array.isArray(message.tool_trace) ? message.tool_trace : [];
     if (trace.length) {
       const details = document.createElement("details");
@@ -598,6 +1092,96 @@
     const sidebar = document.getElementById("ai-sidebar");
     if (!sidebar || sidebar.dataset.agentInitialized) return;
     sidebar.dataset.agentInitialized = "true";
+    const promptInput = document.getElementById("ai-prompt-input");
+    const fileInput = document.getElementById("ai-file-input");
+    const mentionPopover = document.getElementById("ai-mention-popover");
+    renderAiPendingAttachments();
+    document.getElementById("ai-attach-btn")?.addEventListener("click", () => fileInput?.click());
+    fileInput?.addEventListener("change", () => {
+      addAiFiles(Array.from(fileInput.files || []));
+      fileInput.value = "";
+    });
+    promptInput?.addEventListener("input", () => {
+      updateAiMention();
+      renderAiPendingAttachments();
+    });
+    promptInput?.addEventListener("paste", (event) => {
+      const files = Array.from(event.clipboardData?.files || []);
+      if (!files.length) return;
+      event.preventDefault();
+      addAiFiles(files);
+    });
+    promptInput?.addEventListener("keydown", (event) => {
+      if (!mentionPopover || mentionPopover.hidden || !aiMentionState) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        closeAiMention();
+        return;
+      }
+      const items = aiMentionState.items || [];
+      const readable = items
+        .map((item, index) => item.readable === true ? index : -1)
+        .filter((index) => index >= 0);
+      if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+        if (!readable.length) return;
+        event.preventDefault();
+        const direction = event.key === "ArrowDown" ? 1 : -1;
+        const current = readable.indexOf(aiMentionActiveIndex);
+        aiMentionActiveIndex = readable[
+          (current + direction + readable.length) % readable.length
+        ];
+        renderAiMentionResults(items);
+      } else if (event.key === "Enter" || event.key === "Tab") {
+        const index = readable.includes(aiMentionActiveIndex)
+          ? aiMentionActiveIndex
+          : readable[0];
+        if (index !== undefined) {
+          event.preventDefault();
+          selectAiMention(items[index]);
+        }
+      }
+    });
+    mentionPopover?.addEventListener("click", (event) => {
+      const option = event.target.closest("[data-ai-mention-index]");
+      if (!option || option.disabled || !aiMentionState) return;
+      selectAiMention(aiMentionState.items[Number(option.dataset.aiMentionIndex)]);
+    });
+    document.addEventListener("pointerdown", (event) => {
+      if (
+        !event.target.closest("#ai-mention-popover") &&
+        !event.target.closest("#ai-prompt-input")
+      ) {
+        closeAiMention();
+      }
+    });
+    window.addEventListener("resize", positionAiMentionPopover);
+    sidebar.addEventListener("dragover", (event) => {
+      if (!Array.from(event.dataTransfer?.types || []).includes("Files")) return;
+      event.preventDefault();
+      sidebar.classList.add("ai-drop-active");
+    });
+    sidebar.addEventListener("dragleave", (event) => {
+      if (!sidebar.contains(event.relatedTarget)) sidebar.classList.remove("ai-drop-active");
+    });
+    sidebar.addEventListener("drop", (event) => {
+      const files = Array.from(event.dataTransfer?.files || []);
+      if (!files.length) return;
+      event.preventDefault();
+      sidebar.classList.remove("ai-drop-active");
+      addAiFiles(files);
+    });
+    const quoteButton = document.getElementById("ai-quote-btn");
+    quoteButton?.addEventListener("pointerdown", (event) => event.preventDefault());
+    quoteButton?.addEventListener("click", () => addAiQuote());
+    document.addEventListener("selectionchange", updateAiQuoteButton);
+    window.addEventListener("scroll", hideAiQuoteButton, true);
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") {
+        closeAiMention();
+        hideAiQuoteButton();
+      }
+    });
     const historyButton = document.getElementById("ai-history-btn");
     const historyPopover = document.getElementById("ai-history-popover");
     historyButton?.addEventListener("click", async () => {
@@ -610,6 +1194,7 @@
       if (aiJobPollTimer) clearInterval(aiJobPollTimer);
       aiJobPollTimer = null;
       aiConversationId = null;
+      clearAiPendingAttachments(true);
       const box = document.getElementById("ai-messages");
       const empty = document.getElementById("ai-empty-state");
       if (box) box.replaceChildren();
@@ -647,7 +1232,12 @@
 
   async function sendAiPrompt(promptText) {
     const text = (promptText || "").trim();
-    if (!text) return;
+    const attachments = aiAttachmentReferences();
+    if (
+      aiPendingAttachments.some((attachment) => attachment.status === "uploading") ||
+      (!text && !attachments.length)
+    ) return;
+    const displayText = text || "Please review the attached.";
     const empty = document.getElementById("ai-empty-state");
     const box = document.getElementById("ai-messages");
     if (empty) empty.style.display = "none";
@@ -655,7 +1245,7 @@
 
     const u = document.createElement("div");
     u.className = "ai-msg user";
-    u.textContent = text;
+    u.textContent = displayText;
     box.appendChild(u);
 
     const pending = document.createElement("div");
@@ -673,6 +1263,7 @@
           message_id: aiContext.id,
           mailbox_id: document.body.dataset.mailboxId || undefined,
           conversation_id: aiConversationId || undefined,
+          attachments,
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -681,6 +1272,8 @@
         pending.textContent = data.error || "Could not reach assistant.";
         return;
       }
+      renderAiMessageAttachments(u, data.attachments || []);
+      clearAiPendingAttachments(false);
       renderAiMarkdown(pending, data.reply || "Assistant returned an empty response.");
       if (data.conversation_id) aiConversationId = data.conversation_id;
       if (data.draft_reply && aiContext.id) {
@@ -878,9 +1471,9 @@
       }
 
       if (d.body_html_sanitized && d.body_html_sanitized.trim()) {
-        html += '<div class="email-body">' + d.body_html_sanitized + "</div>";
+        html += '<div class="email-body" data-message-id="' + esc(s.id) + '" data-message-subject="' + esc(s.subject) + '">' + d.body_html_sanitized + "</div>";
       } else {
-        html += '<div class="email-body"><pre>' + esc(d.body_text || s.snippet || "") + "</pre></div>";
+        html += '<div class="email-body" data-message-id="' + esc(s.id) + '" data-message-subject="' + esc(s.subject) + '"><pre>' + esc(d.body_text || s.snippet || "") + "</pre></div>";
       }
 
       if (d.attachments && d.attachments.length) {
@@ -3845,6 +4438,8 @@
 
   /* 11. Zero-Flash PJAX Navigation */
   async function pjaxNavigate(href, push = true) {
+    hideAiQuoteButton();
+    closeAiMention();
     closeSnoozeMenu();
     const bar = document.getElementById("nav-progress");
     if (bar) { bar.classList.remove("done"); bar.classList.add("active"); }
@@ -5945,14 +6540,29 @@
     if (e.target.id === "ai-chat-form") {
       e.preventDefault();
       const inp = document.getElementById("ai-prompt-input");
-      if (inp && inp.value.trim()) {
-        sendAiPrompt(inp.value);
+      const readyAttachments = aiAttachmentReferences();
+      const uploading = aiPendingAttachments.some((attachment) => attachment.status === "uploading");
+      if (inp && !uploading && (inp.value.trim() || readyAttachments.length)) {
+        void sendAiPrompt(inp.value);
         inp.value = "";
+        renderAiPendingAttachments();
       }
     }
   });
 
   document.addEventListener("keydown", (e) => {
+    if (shortcutAction(e) === "quote") {
+      const quote = selectedAiQuote();
+      if (quote) {
+        e.preventDefault();
+        addAiQuote(quote);
+        return;
+      }
+    }
+    if (e.key === "Escape") {
+      closeAiMention();
+      hideAiQuoteButton();
+    }
     const tag = (document.activeElement?.tagName || "").toLowerCase();
     const inInput =
       tag === "input" ||

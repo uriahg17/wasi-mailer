@@ -586,7 +586,11 @@ pub fn render_message_page(
         .as_deref()
         .filter(|h| !h.trim().is_empty())
     {
-        format!(r#"<div class="email-body">{html}</div>"#)
+        format!(
+            r#"<div class="email-body" data-message-id="{}" data-message-subject="{}">{html}</div>"#,
+            encode_text(&s.id),
+            encode_text(&s.subject),
+        )
     } else {
         let txt = if detail.body_text.trim().is_empty() {
             s.snippet.as_str()
@@ -594,7 +598,9 @@ pub fn render_message_page(
             detail.body_text.as_str()
         };
         format!(
-            r#"<div class="email-body"><pre>{}</pre></div>"#,
+            r#"<div class="email-body" data-message-id="{}" data-message-subject="{}"><pre>{}</pre></div>"#,
+            encode_text(&s.id),
+            encode_text(&s.subject),
             encode_text(txt)
         )
     };

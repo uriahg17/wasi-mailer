@@ -119,18 +119,47 @@ fn default_max_tokens() -> u32 {
 }
 
 /// Provider-neutral conversation message.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ChatMessage {
     /// Provider role (`system`, `user`, `assistant`, or `tool`).
     pub role: String,
     /// Message text.
     pub content: String,
+    /// Attachments sent with this message.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<ChatAttachment>,
     /// Normalized assistant tool calls, if this message requests tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
     /// Tool call identifier for a tool result message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+}
+
+/// Provider-neutral image, PDF, or text attachment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ChatAttachment {
+    /// Base64-encoded image data.
+    Image {
+        /// MIME type of the image.
+        media_type: String,
+        /// Base64-encoded image bytes.
+        data_base64: String,
+    },
+    /// Base64-encoded PDF data.
+    Pdf {
+        /// Original filename.
+        filename: String,
+        /// Base64-encoded PDF bytes.
+        data_base64: String,
+    },
+    /// UTF-8 text content.
+    Text {
+        /// Attachment label.
+        label: String,
+        /// Text body.
+        text: String,
+    },
 }
 
 /// A tool invocation returned by a provider.
@@ -190,7 +219,27 @@ pub async fn complete_detailed(
             .iter()
             .rev()
             .find(|message| message.role == "user")
-            .map(|message| message.content.as_str())
+            .map(|message| {
+                let mut prompt = message.content.clone();
+                for attachment in &message.attachments {
+                    let text = match attachment {
+                        ChatAttachment::Text { label, text } => {
+                            format!("<attachment name=\"{label}\">\n{text}\n</attachment>")
+                        }
+                        ChatAttachment::Image { .. } => {
+                            "[Image attachment not supported by this provider]".to_owned()
+                        }
+                        ChatAttachment::Pdf { filename, .. } => {
+                            format!("[Attachment {filename} not supported by this provider]")
+                        }
+                    };
+                    if !prompt.is_empty() {
+                        prompt.push_str("\n\n");
+                    }
+                    prompt.push_str(&text);
+                }
+                prompt
+            })
             .unwrap_or_default();
         return Ok(Completion {
             text: format!(
@@ -302,7 +351,7 @@ pub async fn complete_with_binding(
         config.model.trim()
     };
     let input = serde_json::json!({
-        "messages": openai_messages(messages),
+        "messages": openai_messages(messages, &Provider::WorkersAi),
         "temperature": config.temperature,
         "max_tokens": config.max_tokens,
         "tools": tools,
@@ -314,14 +363,60 @@ pub async fn complete_with_binding(
     parse_response(&Provider::WorkersAi, &payload)
 }
 
-fn openai_messages(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
+fn openai_messages(messages: &[ChatMessage], provider: &Provider) -> Vec<serde_json::Value> {
     messages
         .iter()
         .map(|message| {
-            let mut value = serde_json::json!({
-                "role":message.role,
-                "content":message.content,
-            });
+            let mut value = serde_json::json!({"role":message.role});
+            if message.attachments.is_empty() {
+                value["content"] = serde_json::Value::String(message.content.clone());
+            } else {
+                let mut parts = Vec::new();
+                for attachment in &message.attachments {
+                    match attachment {
+                        ChatAttachment::Image {
+                            media_type,
+                            data_base64,
+                        } if provider != &Provider::WorkersAi => {
+                            parts.push(serde_json::json!({
+                                "type":"image_url",
+                                "image_url":{"url":format!("data:{media_type};base64,{data_base64}")}
+                            }));
+                        }
+                        ChatAttachment::Image { .. } => {
+                            parts.push(serde_json::json!({
+                                "type":"text",
+                                "text":"[Image attachment not supported by this provider]"
+                            }));
+                        }
+                        ChatAttachment::Pdf {
+                            filename,
+                            data_base64,
+                        } if provider == &Provider::OpenAi => {
+                            parts.push(serde_json::json!({
+                                "type":"file",
+                                "file":{"filename":filename,"file_data":format!("data:application/pdf;base64,{data_base64}")}
+                            }));
+                        }
+                        ChatAttachment::Pdf { filename, .. } => {
+                            parts.push(serde_json::json!({
+                                "type":"text",
+                                "text":format!("[PDF attachment {filename} was not sent: this provider only accepts text and images]")
+                            }));
+                        }
+                        ChatAttachment::Text { label, text } => {
+                            parts.push(serde_json::json!({
+                                "type":"text",
+                                "text":format!("<attachment name=\"{label}\">\n{text}\n</attachment>")
+                            }));
+                        }
+                    }
+                }
+                if !message.content.is_empty() {
+                    parts.push(serde_json::json!({"type":"text","text":message.content}));
+                }
+                value["content"] = serde_json::Value::Array(parts);
+            }
             if let Some(tool_calls) = message.tool_calls.as_ref() {
                 value["tool_calls"] = serde_json::Value::Array(
                     tool_calls
@@ -385,11 +480,40 @@ fn anthropic_messages(messages: &[ChatMessage]) -> Vec<serde_json::Value> {
             } else {
                 "user"
             };
-            merge_anthropic_message(
-                &mut converted,
-                role,
-                serde_json::Value::String(message.content.clone()),
-            );
+            if message.attachments.is_empty() {
+                merge_anthropic_message(
+                    &mut converted,
+                    role,
+                    serde_json::Value::String(message.content.clone()),
+                );
+            } else {
+                let mut content = Vec::new();
+                for attachment in &message.attachments {
+                    match attachment {
+                        ChatAttachment::Image {
+                            media_type,
+                            data_base64,
+                        } => content.push(serde_json::json!({
+                            "type":"image",
+                            "source":{"type":"base64","media_type":media_type,"data":data_base64}
+                        })),
+                        ChatAttachment::Pdf {
+                            data_base64, ..
+                        } => content.push(serde_json::json!({
+                            "type":"document",
+                            "source":{"type":"base64","media_type":"application/pdf","data":data_base64}
+                        })),
+                        ChatAttachment::Text { label, text } => content.push(serde_json::json!({
+                            "type":"text",
+                            "text":format!("<attachment name=\"{label}\">\n{text}\n</attachment>")
+                        })),
+                    }
+                }
+                if !message.content.is_empty() {
+                    content.push(serde_json::json!({"type":"text","text":message.content}));
+                }
+                merge_anthropic_message(&mut converted, role, serde_json::Value::Array(content));
+            }
         }
     }
     converted
@@ -534,7 +658,7 @@ fn build_request(
             ));
             let mut value = serde_json::json!({
                 "model": model,
-                "messages": openai_messages(messages),
+                "messages": openai_messages(messages, &config.provider),
                 "temperature": config.temperature,
                 "max_tokens": config.max_tokens,
             });
@@ -609,6 +733,24 @@ fn build_request(
                         "user"
                     };
                     let mut parts = Vec::new();
+                    for attachment in &message.attachments {
+                        match attachment {
+                            ChatAttachment::Image {
+                                media_type,
+                                data_base64,
+                            } => parts.push(serde_json::json!({
+                                "inlineData":{"mimeType":media_type,"data":data_base64}
+                            })),
+                            ChatAttachment::Pdf {
+                                data_base64, ..
+                            } => parts.push(serde_json::json!({
+                                "inlineData":{"mimeType":"application/pdf","data":data_base64}
+                            })),
+                            ChatAttachment::Text { label, text } => parts.push(serde_json::json!({
+                                "text":format!("<attachment name=\"{label}\">\n{text}\n</attachment>")
+                            })),
+                        }
+                    }
                     if !message.content.is_empty() {
                         parts.push(serde_json::json!({"text":message.content}));
                     }
@@ -675,7 +817,7 @@ fn build_request(
                 model
             );
             let value = serde_json::json!({
-                "messages": openai_messages(messages),
+                "messages": openai_messages(messages, &Provider::WorkersAi),
                 "temperature": config.temperature,
                 "max_tokens": config.max_tokens,
                 "tools": tools,
@@ -1296,12 +1438,14 @@ async fn process_queued_job_inner(
                 content: system_prompt,
                 tool_calls: None,
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             ChatMessage {
                 role: "user".to_owned(),
                 content: prompt,
                 tool_calls: None,
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
         ];
         let completion = {
@@ -1444,7 +1588,8 @@ async fn process_queued_job_inner(
 #[cfg(test)]
 mod tests {
     use super::{
-        ChatMessage, Provider, ProviderConfig, calculate_cost_micros, complete, complete_detailed,
+        ChatAttachment, ChatMessage, Provider, ProviderConfig, calculate_cost_micros, complete,
+        complete_detailed, openai_messages,
     };
     use bytes::Bytes;
     use wasi_forge::http_client::{HttpResponse, MemoryHttpClient};
@@ -1471,6 +1616,7 @@ mod tests {
                 content: "summarize my unread".to_owned(),
                 tool_calls: None,
                 tool_call_id: None,
+                attachments: Vec::new(),
             }],
             &[],
         )
@@ -1481,6 +1627,38 @@ mod tests {
                 .recorded_requests()
                 .is_ok_and(|requests| requests.is_empty())
         );
+    }
+
+    #[test]
+    fn workers_ai_omits_binary_data_and_inlines_text_attachments() {
+        let messages = [ChatMessage {
+            role: "user".to_owned(),
+            content: "Review these files".to_owned(),
+            tool_calls: None,
+            tool_call_id: None,
+            attachments: vec![
+                ChatAttachment::Image {
+                    media_type: "image/png".to_owned(),
+                    data_base64: "image-secret-data".to_owned(),
+                },
+                ChatAttachment::Pdf {
+                    filename: "report.pdf".to_owned(),
+                    data_base64: "pdf-secret-data".to_owned(),
+                },
+                ChatAttachment::Text {
+                    label: "notes.txt".to_owned(),
+                    text: "Use the revised schedule.".to_owned(),
+                },
+            ],
+        }];
+        let payload = openai_messages(&messages, &Provider::WorkersAi);
+        let serialized = payload[0]["content"].to_string();
+        assert!(!serialized.contains("image-secret-data"));
+        assert!(!serialized.contains("pdf-secret-data"));
+        assert!(serialized.contains("Image attachment not supported by this provider"));
+        assert!(serialized.contains("report.pdf"));
+        assert!(serialized.contains("Use the revised schedule."));
+        assert!(serialized.contains("Review these files"));
     }
 
     #[tokio::test]
@@ -1499,6 +1677,7 @@ mod tests {
                 content: "find invoice".to_owned(),
                 tool_calls: None,
                 tool_call_id: None,
+                attachments: Vec::new(),
             }],
             &[],
         )
@@ -1540,6 +1719,7 @@ mod tests {
                 content: "read message".to_owned(),
                 tool_calls: None,
                 tool_call_id: None,
+                attachments: Vec::new(),
             }],
             &[],
         )
@@ -1654,6 +1834,7 @@ mod tests {
                 content: "search for an invoice".to_owned(),
                 tool_calls: None,
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             ChatMessage {
                 role: "assistant".to_owned(),
@@ -1664,12 +1845,14 @@ mod tests {
                     arguments: serde_json::json!({"query":"invoice"}),
                 }]),
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             ChatMessage {
                 role: "tool".to_owned(),
                 content: "{\"items\":[]}".to_owned(),
                 tool_calls: None,
                 tool_call_id: Some("call-1".to_owned()),
+                attachments: Vec::new(),
             },
         ];
         let result = complete(&client, &config(Provider::OpenAi), &messages, &[]).await;
@@ -1702,6 +1885,7 @@ mod tests {
                 content: "search for an invoice".to_owned(),
                 tool_calls: None,
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             ChatMessage {
                 role: "assistant".to_owned(),
@@ -1712,12 +1896,14 @@ mod tests {
                     arguments: serde_json::json!({"query":"invoice"}),
                 }]),
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             ChatMessage {
                 role: "tool".to_owned(),
                 content: "{\"items\":[]}".to_owned(),
                 tool_calls: None,
                 tool_call_id: Some("tool-1".to_owned()),
+                attachments: Vec::new(),
             },
         ];
         let result = complete(&client, &config(Provider::Anthropic), &messages, &[]).await;
@@ -1767,12 +1953,14 @@ mod tests {
                 content: "Be concise.".to_owned(),
                 tool_calls: None,
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             ChatMessage {
                 role: "user".to_owned(),
                 content: "Hello".to_owned(),
                 tool_calls: None,
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
         ];
         let completion = complete(&client, &provider_config, &messages, &[])
@@ -1830,30 +2018,35 @@ mod tests {
                 content: "System instruction.".to_owned(),
                 tool_calls: None,
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             ChatMessage {
                 role: "user".to_owned(),
                 content: "First user turn.".to_owned(),
                 tool_calls: None,
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             ChatMessage {
                 role: "user".to_owned(),
                 content: "Second user turn.".to_owned(),
                 tool_calls: None,
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             ChatMessage {
                 role: "assistant".to_owned(),
                 content: "First assistant turn.".to_owned(),
                 tool_calls: None,
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
             ChatMessage {
                 role: "assistant".to_owned(),
                 content: "Second assistant turn.".to_owned(),
                 tool_calls: None,
                 tool_call_id: None,
+                attachments: Vec::new(),
             },
         ];
         let completion = complete(&client, &provider_config, &messages, &[])

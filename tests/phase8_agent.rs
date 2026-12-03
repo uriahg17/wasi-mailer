@@ -450,6 +450,12 @@ async fn local_agent_persists_history_settings_and_usage_report() {
             })
         );
     }
+    assert!(
+        backup
+            .additional_tables
+            .iter()
+            .any(|backup_table| backup_table.table == "agent_chat_attachments")
+    );
 }
 
 #[tokio::test]

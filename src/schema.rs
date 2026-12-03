@@ -2494,7 +2494,79 @@ CREATE TABLE IF NOT EXISTS agent_jobs (
 );
 INSERT IGNORE INTO app_settings (`key`, `value`, updated_at)
 VALUES ('ai_model_prices', '{"gpt-4o-mini":{"input_per_million_micros":150000,"output_per_million_micros":600000},"claude-3-5-haiku-latest":{"input_per_million_micros":800000,"output_per_million_micros":4000000},"@cf/meta/llama-3.1-8b-instruct":{"input_per_million_micros":100000,"output_per_million_micros":100000}}', 0);
- "##,
+"##,
+        ),
+    },
+    Migration {
+        version: "0033",
+        name: "ai_chat_attachments",
+        sqlite_sql: r##"
+CREATE TABLE IF NOT EXISTS agent_chat_attachments (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    conversation_id TEXT REFERENCES agent_conversations(id) ON DELETE CASCADE,
+    message_id TEXT REFERENCES agent_chat_messages(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL,
+    storage_key TEXT,
+    source_attachment_id TEXT,
+    source_message_id TEXT,
+    text_content TEXT,
+    created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_chat_attachments_message
+    ON agent_chat_attachments(message_id);
+CREATE INDEX IF NOT EXISTS idx_agent_chat_attachments_user_created
+    ON agent_chat_attachments(user_id, created_at);
+"##,
+        postgres_sql: Some(
+            r##"
+CREATE TABLE IF NOT EXISTS agent_chat_attachments (
+    id TEXT PRIMARY KEY NOT NULL,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    conversation_id TEXT REFERENCES agent_conversations(id) ON DELETE CASCADE,
+    message_id TEXT REFERENCES agent_chat_messages(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    content_type TEXT NOT NULL,
+    size_bytes BIGINT NOT NULL,
+    storage_key TEXT,
+    source_attachment_id TEXT,
+    source_message_id TEXT,
+    text_content TEXT,
+    created_at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_chat_attachments_message
+    ON agent_chat_attachments(message_id);
+CREATE INDEX IF NOT EXISTS idx_agent_chat_attachments_user_created
+    ON agent_chat_attachments(user_id, created_at);
+"##,
+        ),
+        mysql_sql: Some(
+            r##"
+CREATE TABLE IF NOT EXISTS agent_chat_attachments (
+    id VARCHAR(64) PRIMARY KEY NOT NULL,
+    user_id VARCHAR(64) NOT NULL,
+    conversation_id VARCHAR(64),
+    message_id VARCHAR(64),
+    kind VARCHAR(32) NOT NULL,
+    filename VARCHAR(255) NOT NULL,
+    content_type VARCHAR(128) NOT NULL,
+    size_bytes BIGINT NOT NULL,
+    storage_key VARCHAR(512),
+    source_attachment_id VARCHAR(64),
+    source_message_id VARCHAR(64),
+    text_content LONGTEXT,
+    created_at BIGINT NOT NULL,
+    INDEX idx_agent_chat_attachments_message (message_id),
+    INDEX idx_agent_chat_attachments_user_created (user_id, created_at),
+    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+    FOREIGN KEY (conversation_id) REFERENCES agent_conversations(id) ON DELETE CASCADE,
+    FOREIGN KEY (message_id) REFERENCES agent_chat_messages(id) ON DELETE CASCADE
+);
+"##,
         ),
     },
 ];

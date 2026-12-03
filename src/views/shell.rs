@@ -102,13 +102,18 @@ fn render_ai_sidebar() -> String {
         <span class="ai-ctx-label" id="ai-ctx-label">No email selected</span>
         <button type="button" class="ico-btn sm" id="ai-ctx-clear" style="width:18px;height:18px" aria-label="Clear email context">{ICO_X}</button>
       </div>
+      <div class="ai-chips" id="ai-chips" aria-live="polite" hidden></div>
+      <div class="ai-mention-popover" id="ai-mention-popover" role="listbox" aria-label="Email attachments" hidden></div>
       <form class="ai-input-wrap" id="ai-chat-form">
-        <input class="ai-input" id="ai-prompt-input" type="text" placeholder="Enter a prompt here" autocomplete="off" aria-label="Message the assistant">
+        <input type="file" id="ai-file-input" multiple accept="image/png,image/jpeg,image/gif,image/webp,application/pdf,.txt,.csv,.md,.json" hidden>
+        <button type="button" class="ico-btn sm ai-attach-btn" id="ai-attach-btn" title="Attach files" aria-label="Attach files">{ICO_CLIP}</button>
+        <input class="ai-input" id="ai-prompt-input" type="text" placeholder="Enter a prompt here" autocomplete="off" aria-label="Message the assistant" aria-controls="ai-mention-popover" aria-expanded="false">
         <button type="submit" class="ico-btn sm" title="Send" aria-label="Send prompt">{ICO_SEND}</button>
       </form>
     </div>
   </div>
-</aside>"##
+</aside>
+<button type="button" class="ai-quote-button" id="ai-quote-btn" aria-label="Add selected text to chat" hidden>{ICO_SPARKLE}<span>Add to chat</span></button>"##
     )
 }
 
